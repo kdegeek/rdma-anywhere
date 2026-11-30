@@ -1,0 +1,205 @@
+JACCL (mlx/distributed/jaccl/lib): a failed completion raises instead of counting as done.
+- Every completion JACCL polls (Connection::poll and the poll over a span of connections: every mesh
+  and ring collective, send and recv) is checked. A status other than IBV_WC_SUCCESS, or a negative
+  return of ibv_poll_cq, throws std::runtime_error with the status (named by ibv_wc_status_str when the
+  verbs library has it), the opcode, wr_id, queue pair and peer rank.
+- A collective whose wires run on JACCL's thread pool rethrows what a pool wire threw (dispatch_wires
+  waited for the futures and dropped their exceptions).
+- Config() sets prefer_ring to false, the documented default (it was left uninitialised: from_env sets
+  it, a hand-built Config did not, and two ranks could choose different topologies).
+Upstream: https://github.com/ml-explore/mlx, tag v0.32.4 (commit 36969c094354086e15d2a327a9c50feb20b9cf11).
+Licence: MIT, as upstream (Copyright (c) 2023 Apple Inc.; the licence text is upstream's LICENSE).
+Apply from the root of a checkout of v0.32.4:
+  git apply <this file>      (or: patch -p1 < <this file>)
+It applies alone, or with jaccl-rdmany.patch (applied from mlx/distributed/jaccl/lib), in either order.
+No option: on success the only change is one comparison per completion.
+
+diff --git a/mlx/distributed/jaccl/lib/jaccl/jaccl.cpp b/mlx/distributed/jaccl/lib/jaccl/jaccl.cpp
+index 17bc350..64a662d 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/jaccl.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/jaccl.cpp
+@@ -73,7 +73,7 @@ const char* getenv(First first, Rest... rest) {
+ 
+ namespace jaccl {
+ 
+-Config::Config() : rank_(0), size_(0) {}
++Config::Config() : rank_(0), size_(0), prefer_ring_(false) {}
+ 
+ Config& Config::set_rank(const char* rank_str) {
+   if (rank_str) {
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+index fe856fa..4e77ba7 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh.cpp
+@@ -60,6 +60,7 @@ void MeshGroup::initialize() {
+       if (peer == rank_) {
+         continue;
+       }
++      wire[peer].peer = peer;
+       wire[peer].queue_pair_init();
+     }
+   }
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+index f449d8c..2997500 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.cpp
+@@ -60,6 +60,11 @@ IBVWrapper::IBVWrapper() {
+   LOAD_SYMBOL(ibv_reg_mr, reg_mr);
+   LOAD_SYMBOL(ibv_dereg_mr, dereg_mr);
+ 
++  // Optional: a library without it only loses the status names.
++  wc_status_str =
++      (decltype(wc_status_str))dlsym(librdma_handle_, "ibv_wc_status_str");
++  dlerror();
++
+   // Not really symbols but leaving them here in case they become symbols in
+   // the future.
+   //
+@@ -73,6 +78,31 @@ IBVWrapper& ibv() {
+   return wrapper;
+ }
+ 
++void throw_poll_error(int status, int peer) {
++  std::ostringstream msg;
++  msg << "[jaccl] Polling the completion queue failed with error code "
++      << status << " (peer rank " << peer << ")";
++  throw std::runtime_error(msg.str());
++}
++
++void throw_completion_error(const ibv_wc& wc, int peer) {
++  // Only wr_id, status, qp_num and vendor_err are defined for a failed
++  // completion. The work type comes from wr_id.
++  int work_type = wc.wr_id >> 16;
++  auto name = ibv().wc_status_str ? ibv().wc_status_str(wc.status) : nullptr;
++  std::ostringstream msg;
++  msg << "[jaccl] "
++      << (work_type == SEND_WR       ? "Send"
++              : work_type == RECV_WR ? "Recv"
++                                     : "Work request")
++      << " with peer rank " << peer << " failed: completion status '"
++      << (name ? name : "unknown") << "' (" << wc.status << "), opcode "
++      << wc.opcode << ", wr_id 0x" << std::hex << wc.wr_id << std::dec
++      << ", queue pair " << wc.qp_num << ", vendor error " << wc.vendor_err
++      << ". The peer may have exited or never brought its queue pair up.";
++  throw std::runtime_error(msg.str());
++}
++
+ SharedBuffer::SharedBuffer(size_t num_bytes)
+     : data_(page_aligned_alloc(num_bytes)), num_bytes_(num_bytes) {}
+ 
+@@ -113,7 +143,8 @@ Connection::Connection(ibv_context* ctx_)
+     : ctx(ctx_),
+       protection_domain(nullptr),
+       completion_queue(nullptr),
+-      queue_pair(nullptr) {
++      queue_pair(nullptr),
++      peer(-1) {
+   src.local_id = -1;
+ }
+ 
+@@ -123,6 +154,7 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
+   std::swap(completion_queue, c.completion_queue);
+   std::swap(queue_pair, c.queue_pair);
+   std::swap(src, c.src);
++  std::swap(peer, c.peer);
+ }
+ 
+ Connection::~Connection() {
+diff --git a/mlx/distributed/jaccl/lib/jaccl/rdma.h b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+index 01d9ed3..fcfbe79 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/rdma.h
++++ b/mlx/distributed/jaccl/lib/jaccl/rdma.h
+@@ -77,12 +77,32 @@ struct IBVWrapper {
+   ibv_mr* (*reg_mr)(ibv_pd*, void*, size_t, int);
+   int (*dereg_mr)(ibv_mr*);
+ 
++  // Optional, only used to name a failed completion.
++  const char* (*wc_status_str)(ibv_wc_status) = nullptr;
++
+  private:
+   void* librdma_handle_;
+ };
+ 
+ IBVWrapper& ibv();
+ 
++// Raise for a failed ibv_poll_cq or a work completion that did not succeed.
++// Such a completion carries no data, so it must not count as done.
++[[noreturn]] void throw_poll_error(int status, int peer);
++[[noreturn]] void throw_completion_error(const ibv_wc& wc, int peer);
++
++inline void
++check_completions(int n, const ibv_wc* work_completions, int peer) {
++  if (n < 0) {
++    throw_poll_error(n, peer);
++  }
++  for (int i = 0; i < n; i++) {
++    if (work_completions[i].status != IBV_WC_SUCCESS) {
++      throw_completion_error(work_completions[i], peer);
++    }
++  }
++}
++
+ /**
+  * Contains the information that defines a destination to a remote device.
+  * Basically we can compute our own destination and share it with remote hosts
+@@ -159,6 +179,7 @@ struct Connection {
+   ibv_cq* completion_queue;
+   ibv_qp* queue_pair;
+   Destination src; // holds the local information
++  int peer; // rank at the other end, -1 if not known
+ 
+   Connection(ibv_context* ctx_);
+   Connection(Connection&& c);
+@@ -215,7 +236,9 @@ struct Connection {
+   }
+ 
+   int poll(int num_completions, ibv_wc* work_completions) {
+-    return ibv_poll_cq(completion_queue, num_completions, work_completions);
++    int n = ibv_poll_cq(completion_queue, num_completions, work_completions);
++    check_completions(n, work_completions, peer);
++    return n;
+   }
+ };
+ 
+@@ -239,6 +262,7 @@ inline int poll(
+         c.completion_queue,
+         num_completions - completions,
+         work_completions + completions);
++    check_completions(n, work_completions + completions, c.peer);
+ 
+     completions += n;
+   }
+diff --git a/mlx/distributed/jaccl/lib/jaccl/ring.cpp b/mlx/distributed/jaccl/lib/jaccl/ring.cpp
+index a08035f..79bf6e1 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/ring.cpp
++++ b/mlx/distributed/jaccl/lib/jaccl/ring.cpp
+@@ -79,12 +79,14 @@ void RingGroup::initialize() {
+   int left_peer = (rank_ + size_ - 1) % size_;
+   for (int i = 0; i < left_.size(); i++) {
+     auto peer_info = all_right_infos[left_peer][i];
++    left_[i].peer = left_peer;
+     left_[i].queue_pair_rtr(peer_info);
+     left_[i].queue_pair_rts();
+   }
+   int right_peer = (rank_ + 1) % size_;
+   for (int i = 0; i < right_.size(); i++) {
+     auto peer_info = all_left_infos[right_peer][i];
++    right_[i].peer = right_peer;
+     right_[i].queue_pair_rtr(peer_info);
+     right_[i].queue_pair_rts();
+   }
+diff --git a/mlx/distributed/jaccl/lib/jaccl/threadpool.h b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
+index 6e96152..3d41ab6 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/threadpool.h
++++ b/mlx/distributed/jaccl/lib/jaccl/threadpool.h
+@@ -164,6 +164,10 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
+   for (auto& f : futures) {
+     f.wait();
+   }
++  // Raise what a pool call threw; wait() alone drops it.
++  for (auto& f : futures) {
++    f.get();
++  }
+ }
+ 
+ } // namespace jaccl
