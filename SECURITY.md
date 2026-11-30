@@ -56,7 +56,10 @@ reports (a kernel line and a uevent) for an administrator's tool to act on.
 **In 0.x the host at the other end of a cable is trusted not to be hostile.**
 The engine checks what it receives (sequence, session tags, lengths) and the
 library is written defensively, but no claim is made that a malicious peer
-cannot crash or confuse a process that has queue pairs toward it.
+cannot crash or confuse a process that has queue pairs toward it. "The peer"
+is whoever holds the far end of the cable now: at trust level 0, once the
+legitimate process has freed its lane, that is **any user of the peer
+host**. On a routed link, every relay can do what the peer can.
 
 - **A peer can end a process.** By default a lost link stops every process
   that has queue pairs on it, with a message (`RDMANY_ON_LINK_LOSS=abort`): a
@@ -74,6 +77,46 @@ cannot crash or confuse a process that has queue pairs toward it.
   that carries another session's tag ends the link rather than being
   applied. **A program that is not this engine, sharing a cable with it,
   would see those frames as they are.**
+
+### Writes into memory that held a receive in place (0.1; fixed in 0.1.1)
+
+- **What a cabled peer could do in 0.1.** Once a registered memory region had
+  received one message in place (a receive with one scatter entry whose
+  buffer starts on 64 bytes, on a queue pair toward that cable), the peer
+  could write anywhere in the whole region, not only into posted receive
+  buffers. This lasted after those receives had completed, until the region
+  was deregistered. `IBV_ACCESS_LOCAL_WRITE`, which every receive needs, was
+  enough; no remote access flag was involved. Every queue pair of the process
+  toward that cable was concerned. Host memory that a GPU reads was included
+  (for example `hipHostMalloc` memory on an APU, or a shared `MTLBuffer` on a
+  Mac), as was any library bookkeeping kept in the same registered pool. It
+  held on every cable back end, Linux and macOS, whether zero copy was on or
+  off. Nothing could be read: the wire has no read operation.
+- **Any user of the peer host.** The exposure outlived the peer's process. At
+  trust level 0 any local user of the peer host can claim a lane the
+  legitimate process has freed, say a hello, and write into those regions. A
+  long-lived process, such as a server between clients, stayed exposed to
+  whoever came next on that host.
+- **Fixed in 0.1.1.** A peer's write into application memory now lands only
+  inside the buffer of a receive that is posted and offered to that peer, and
+  only while that receive is open. It closes when its message arrives, when
+  it is flushed, or when its queue pair fails or is destroyed. Everything
+  offered to a peer process is withdrawn when that process stops being the
+  peer (its goodbye, a new process's hello, its process found gone or silent,
+  the link given up), before anything from the next process can land.
+  Anything else is dropped and counted.
+- **If you run 0.1.** Set `RDMANY_DIRECT=0` in every process that uses the
+  library. Every message then goes through the library's own receive area and
+  is copied once more, and no peer writes application memory at all. That
+  area is 8 MiB by default; to receive larger messages also set
+  `RDMANY_BOUNCE_LOG2` to the value of `RDMANY_LINK_WINDOW_LOG2` (25 by
+  default).
+- **Still not covered.** Frames a link has already steered into a receive
+  buffer for zero copy (`RDMANY_LINK_ZC` receive bit) still land if that
+  receive closes meanwhile. A receive posted on a queue pair whose peer has
+  just been replaced, before the library notices, can be written by the new
+  process; that receive is flushed next, and verbs leaves a flushed
+  receive's buffer contents undefined.
 
 ## macOS
 

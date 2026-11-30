@@ -214,6 +214,16 @@ SWEEP="$WRE/(bin|eng|glue|tree/build/bin|prefix/bin)/"
 
 NSTEPS=15; STEP=0
 
+# Descriptors: macOS gives a shell 256 by default, and the engine's scale scenarios open nineteen devices in one
+# process on the simulated cable, about nineteen descriptors each (scale-peer-slots fails at the fourteenth open
+# with 256, passes with 4,096). The soft limit is raised to the hard one, at most 10,240, for every program run here.
+NOFILE_HARD=$(ulimit -Hn)
+case "$NOFILE_HARD" in
+unlimited) NOFILE=10240 ;;
+*) NOFILE=$NOFILE_HARD; [ "$NOFILE" -gt 10240 ] && NOFILE=10240 ;;
+esac
+ulimit -n "$NOFILE" 2>/dev/null || echo "$ME: could not raise the descriptor limit to $NOFILE (it is $(ulimit -n))" >&2
+
 # Time limits, in seconds.
 T_IMPORT=900; T_BUILD=1800; T_CHECK=900; T_ENGINE=3600; T_GLUE=600; T_PROVIDER=1200; T_LINK=600; T_CC=600
 T_OBJECTS=180; T_SCENARIOS=900; T_PAIR=120; T_KILL=90; T_RUN=120

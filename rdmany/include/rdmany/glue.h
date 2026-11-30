@@ -102,8 +102,8 @@ extern unsigned int rdmany_link_keepalive_direct_default;
 extern unsigned int rdmany_link_keepalive_timeout_default_ms;
 
 /* Bench tools only: what the helper threads of this process's cable links measured of themselves (backend_link.c,
- * "The helper thread's memory"), over all of them. The delays and the links given up count since the process
- * started or since the last call with `reset` set; the locked bytes are those of the endpoints open now.
+ * "The helper thread's memory"), over all of them. The delays, the links given up and the writes dropped count since
+ * the process started or since the last call with `reset` set; the locked bytes are those of the endpoints open now.
  * Returns 0. */
 struct rdmany_helper_stats {
 	uint64_t max_gap_us;    /* the longest time between two passes of one helper thread (a pass a millisecond) */
@@ -118,6 +118,9 @@ struct rdmany_helper_stats {
 	uint64_t tx_pending_max;/* the most frames one link held unsent while it was not established with its peer, or
 				 * at a keep-alive look (as the link counts them; 0 where it cannot tell): what an AMD
 				 * router must not be left with when its peer departs */
+	uint64_t stray;         /* writes of a peer's dropped: outside what this host registered, or into caller memory
+				 * mapped for receives where none was open to that peer (a peer that writes where it was
+				 * given no credit, or a later process of the peer into memory offered to an earlier one) */
 };
 int rdmany_debug_helper_stats(struct rdmany_helper_stats *st, int reset);
 

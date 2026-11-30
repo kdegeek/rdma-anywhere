@@ -26,6 +26,7 @@ void rdmanyk_kctl_flush(void);
 
 /* ibdev.c */
 int  rdmanyk_ibdev_add(struct lcore_pos *pos);
+const char *rdmanyk_soft_devname(void);	/* main.c: the software cable's device name format */
 void rdmanyk_ibdev_del(struct lcore_pos *pos);
 
 /* hw_tb.c */

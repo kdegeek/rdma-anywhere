@@ -179,7 +179,9 @@ static uint64_t now_ns(void)
 
 /* ---- configuration ----------------------------------------------------------------- */
 
-/* This node's number and the other members of the fabric. 0, or -1 when unset. */
+/* This node's number and the other members of the fabric. 0; -1 when RDMANY_NODE is unset or out of range; -2 when
+ * RDMANY_NODES holds an entry that is not a node number (said in a line): a member is never dropped without a word.
+ * This node's own number and repeated ones are left out, so at most RDMANY_ROUTE_MAX_NODES remain. */
 static int rdmany_route_config(unsigned *me, unsigned *nodes, int *nnodes)
 {
 	const char *v = getenv("RDMANY_NODE");
@@ -190,16 +192,24 @@ static int rdmany_route_config(unsigned *me, unsigned *nodes, int *nnodes)
 		return -1;
 	*me = (unsigned)m;
 	v = getenv("RDMANY_NODES");
-	while (v && *v && n < RDMANY_ROUTE_MAX_NODES) {
+	while (v && *v) {
 		char *end;
 		unsigned long k = strtoul(v, &end, 0);
-		if (end == v)
-			break;
-		int known = k == m || k < 1 || k > 254;
+		if (end == v || k < 1 || k > 254 || (*end && *end != ',')) {
+			fprintf(stderr, "rdmany: RDMANY_NODES: '%.*s' is not a node number (1 to 254): no routed link is "
+				"opened\n", (int)strcspn(v, ","), v);
+			return -2;
+		}
+		int known = k == m;
 		for (int i = 0; i < n; i++)
 			known |= nodes[i] == k;
-		if (!known)
+		if (!known) {
+			if (n == RDMANY_ROUTE_MAX_NODES) {               /* cannot happen: there are no more numbers */
+				fprintf(stderr, "rdmany: RDMANY_NODES: more than %d other nodes\n", RDMANY_ROUTE_MAX_NODES);
+				return -2;
+			}
 			nodes[n++] = (unsigned)k;
+		}
 		v = *end == ',' ? end + 1 : end;
 	}
 	*nnodes = n;
@@ -245,11 +255,16 @@ static int rdmany_route_enumerate(const struct rdmany_link_ops *lower, char spec
 	unsigned me, nodes[RDMANY_ROUTE_MAX_NODES];
 	int nn = 0, n = 0;
 
-	if (rdmany_route_config(&me, nodes, &nn)) {
-		fprintf(stderr, "rdmany: routed links need RDMANY_NODE=<1..254> (this node) and RDMANY_NODES=<the fabric's nodes>\n");
+	int rc = rdmany_route_config(&me, nodes, &nn);
+	if (rc) {
+		if (rc == -1)
+			fprintf(stderr, "rdmany: routed links need RDMANY_NODE=<1..254> (this node) and RDMANY_NODES=<the fabric's nodes>\n");
 		return 0;
 	}
 	int nc = lower->enumerate(low, RDMANY_ROUTE_MAX_CABLES);
+	if (nc > 0 && (long)nc * nn > max)
+		fprintf(stderr, "rdmany: route node %u: %d cables and %d other nodes make %d virtual links, and the caller "
+			"lists %d: the links from c%dn%u on are not listed\n", me, nc, nn, nc * nn, max, max / nn, nodes[max % nn]);
 	for (int c = 0; c < nc; c++)
 		for (int k = 0; k < nn && n < max; k++)
 			snprintf(specs[n++], RDMANY_SPEC_MAX, "c%dn%u", c, nodes[k]);

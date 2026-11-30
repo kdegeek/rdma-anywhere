@@ -73,6 +73,20 @@
  * counted against its window, which exists only for links that reuse receive
  * slots blindly.
  *
+ * What a peer may write. Its writes land in this end's receive area (the
+ * transport's rings and its bounce arena: that peer's own channels only), and
+ * in caller memory mapped for direct placement only inside the place of a
+ * message open now: from the transport's credit of direct placement for it
+ * (lb_rx_open, before the credit leaves) until that receive is done (the
+ * message arrived, the receive was flushed, its channel closed or died:
+ * lb_rx_close). A write, or a raw store, must lie whole inside one such
+ * place. When the peer's process is no longer the peer (a hello of a new
+ * session, its goodbye, its process found gone or silent, the link given up:
+ * lb_peer_reset), every place opened to it is closed, under the lock and
+ * before any write of a new session can land: at trust level 0 any user of the
+ * peer's host may claim the lane next. Anything else is dropped and counted
+ * (lb_stray). Nothing is ever read on a peer's behalf.
+ *
  *   RDMANY_BACKEND=sim      the simulated link (link_sim.c)
  *   RDMANY_BACKEND=tb         macOS: the TBDirect kernel extension (tb_link_macos.c)
  *   RDMANY_BACKEND=sim-route     several hosts on simulated cables, a peer per (cable, host),
@@ -101,6 +115,14 @@
  *                              link's own, if it has one)
  *   RDMANY_LINK_HELPER_PIN      0: the helper thread runs on the system's default stack
  *                              and nothing is locked for it (default 1: see below)
+ *   RDMANY_TEST_WIN_KEEP_PEER the suite's build only (RDMANY_TESTING, below), 1: what
+ *                              was opened to the peer's process stays open to whoever
+ *                              comes next (the behaviour of 0.1), so that the suite
+ *                              sees its scenarios fail
+ *   RDMANY_TEST_WIN_ANYWHERE  the same, 1: a write into caller memory mapped for
+ *                              receives lands anywhere in the mapping (0.1's rule)
+ *                              A library built any other way has neither switch: the
+ *                              environment cannot take the protection away.
  *
  * The helper thread's memory. When the application does not call, the helper
  * alone keeps the link alive and applies the peer's writes; a page of its that
@@ -147,6 +169,8 @@
 #define LB_HELLO_BLIND_NS 1000000000ull  /* the same, unasked, on a link that cannot say whether the last hello left (lb_rx) */
 #define LB_RX_BUDGET    2048             /* frames applied per call */
 #define LB_MAX_MAPS     256
+#define LB_MAX_OPEN     1024u            /* places of messages open at once: the transport's 7 channels of 124 credits */
+#define LB_OPEN_CHAINS  2048u            /* chains of open places by their first byte (lb_open_chain: 11 bits) */
 #define LB_BUS_DEFAULT  0x8000000000ull
 
 #define LB_HELPER_STACK (256u * 1024u)   /* the helper's own stack (its deepest path, a lost link's messages, needs a
@@ -164,6 +188,14 @@ struct lb_map {
 	size_t len;
 	uint8_t *va;
 	int zc;                         /* registered with the link for receiving: 0 not tried, 1 yes, -1 refused */
+};
+
+struct lb_open {                        /* the place of one message the peer may write now (lb_rx_open) */
+	uint64_t bus;
+	uint8_t *va;                    /* its first byte in this process */
+	uint32_t len;                   /* 0: the slot is free */
+	uint32_t gen;                   /* uses of the slot so far: a handle names one of them */
+	uint32_t next;                  /* the next slot of its chain, or of the free list, plus one; 0: none */
 };
 
 struct lb_src {                         /* caller memory that large stores come from (mem_note) */
@@ -196,6 +228,11 @@ struct lb_ep {
 	struct lb_map maps[LB_MAX_MAPS];
 	unsigned nmaps, map_hint;
 	int area_zc;
+	uint32_t open_free, open_top, open_hint, nopen;  /* the places of messages open: opens[], at the end */
+#ifdef RDMANY_TESTING
+	int win_keep;                   /* RDMANY_TEST_WIN_KEEP_PEER=1 */
+	int win_anywhere;               /* RDMANY_TEST_WIN_ANYWHERE=1 */
+#endif
 
 	/* zero copy */
 	unsigned zc;
@@ -274,7 +311,14 @@ struct lb_ep {
 					 * peer (st_close_looked: the link told) */
 	int st_close_looked;
 	uint64_t st_bursts, st_tx_frames, st_rx_frames, st_ctl, st_waits, st_stray, st_helper;
+	uint64_t st_stray_shut;         /* of st_stray: into caller memory mapped for receives, not open to the peer then */
+	uint64_t st_open_scan, st_open_full;    /* places found only by a look at all of them; places refused (no room) */
 	uint64_t st_raw_ops, st_raw_tx_direct, st_raw_tx_copy, st_raw_rx_ops, st_raw_rx_direct, st_raw_rx_copy;
+
+	/* the places of messages the peer may write now, in that caller memory (see "What a peer may write"); last, so
+	 * that the fields every frame touches stay on the pages they were on */
+	uint32_t open_chain[LB_OPEN_CHAINS];    /* slot plus one; 0: an empty chain */
+	struct lb_open opens[LB_MAX_OPEN];
 };
 
 /* The same, for the whole process (rdmany_debug_helper_stats): the helpers' delays, the links given up and the peers
@@ -284,6 +328,7 @@ static _Atomic uint64_t lb_g_max_gap, lb_g_late, lb_g_very_late, lb_g_given_up, 
 static _Atomic uint64_t lb_g_peers_lost, lb_g_peers_lost_ns;
 static _Atomic uint64_t lb_g_pending_max;
 static _Atomic uint64_t lb_g_pin_asked, lb_g_pin_locked;
+static _Atomic uint64_t lb_g_stray;
 
 /* Frames toward the peer are held back by the link itself: its window does not count. */
 static inline int lb_hwfc(const struct lb_ep *t)
@@ -414,6 +459,7 @@ int rdmany_debug_helper_stats(struct rdmany_helper_stats *st, int reset)
 	st->peers_lost = LB_TAKE(lb_g_peers_lost);
 	st->peers_lost_ns = LB_TAKE(lb_g_peers_lost_ns);
 	st->tx_pending_max = LB_TAKE(lb_g_pending_max);
+	st->stray = LB_TAKE(lb_g_stray);
 	st->pin_asked = atomic_load_explicit(&lb_g_pin_asked, memory_order_relaxed);
 	st->pin_locked = atomic_load_explicit(&lb_g_pin_locked, memory_order_relaxed);
 #undef LB_TAKE
@@ -456,9 +502,100 @@ static void lb_unlock(struct lb_ep *t)
 
 static void lb_rx(struct lb_ep *t);
 
-/* The peer is gone or new: nothing of the earlier exchange holds. */
+/* ---- the places of messages the peer may write (see "What a peer may write" at the top) ------------- */
+
+/* The tests' switches that put 0.1's rule back (RDMANY_TEST_WIN_*): compiled into the engine suite's own copy of
+ * the library only (rdmany/engine/Makefile, RDMANY_TESTING), never into a library built to be used. */
+#ifdef RDMANY_TESTING
+#define LB_WIN_KEEP(t)          ((t)->win_keep)
+#define LB_WIN_ANYWHERE(t)      ((t)->win_anywhere)
+#else
+#define LB_WIN_KEEP(t)          0
+#define LB_WIN_ANYWHERE(t)      0
+#endif
+
+/* The chain of a place's first byte. Places begin on 64 bytes (the transport's credit unit). */
+static inline uint32_t lb_open_chain(uint64_t bus)
+{
+	_Static_assert(LB_OPEN_CHAINS == 1u << 11, "lb_open_chain gives 11 bits");
+	return (uint32_t)(((bus >> 6) * 0x9E3779B97F4A7C15ull) >> 53);
+}
+
+static inline int lb_open_holds(const struct lb_open *o, uint64_t bus, uint64_t len)
+{
+	return o->len && bus >= o->bus && bus - o->bus < o->len && len <= o->len - (bus - o->bus);
+}
+
+/* Is [bus, bus + len) inside one place open now? The place hit last first (the rest of a message), then those that
+ * begin there (a message's first store), then every place (a message's second store after another message's, or a
+ * write where nothing is open: rare, and refused). Lock held. */
+static int lb_open_find(struct lb_ep *t, uint64_t bus, uint64_t len)
+{
+	uint32_t i = t->open_hint;
+
+	if (i && lb_open_holds(&t->opens[i - 1], bus, len))
+		return 1;
+	for (i = t->open_chain[lb_open_chain(bus)]; i; i = t->opens[i - 1].next)
+		if (lb_open_holds(&t->opens[i - 1], bus, len))
+			goto hit;
+	for (i = 1; i <= t->open_top; i++)
+		if (lb_open_holds(&t->opens[i - 1], bus, len)) {
+			t->st_open_scan++;
+			goto hit;
+		}
+	return 0;
+hit:
+	t->open_hint = i;
+	return 1;
+}
+
+/* Slot i (plus one) closes, and goes back to the free list; a write under way into its place stops landing (what the
+ * link already steered there lands: link.h, rx_place). Lock held. */
+static void lb_open_drop(struct lb_ep *t, uint32_t i)
+{
+	struct lb_open *o = &t->opens[i - 1];
+	uint32_t *p = &t->open_chain[lb_open_chain(o->bus)];
+
+	while (*p && *p != i)
+		p = &t->opens[*p - 1].next;
+	if (*p)
+		*p = o->next;
+	if (t->op_dst >= o->va && t->op_dst < o->va + o->len)
+		t->op_dst = NULL;
+	if (t->raw_dst >= o->va && t->raw_dst < o->va + o->len) {
+		t->raw_dst = NULL;
+		if (t->lops->rx_place)
+			t->lops->rx_place(t->link, NULL, 0);
+	}
+	o->len = 0;
+	o->next = t->open_free;
+	t->open_free = i;
+	if (t->open_hint == i)
+		t->open_hint = 0;
+	t->nopen--;
+}
+
+/* Every place inside [bus, bus + len) closes; len 0: every place. Lock held. */
+static void lb_open_drop_range(struct lb_ep *t, uint64_t bus, uint64_t len)
+{
+	for (uint32_t i = 1; i <= t->open_top && t->nopen; i++) {
+		const struct lb_open *o = &t->opens[i - 1];
+		if (o->len && (!len || (o->bus >= bus && o->bus - bus < len)))
+			lb_open_drop(t, i);
+	}
+}
+
+/* The peer is gone or new: nothing of the earlier exchange holds. The places of messages opened to its process close
+ * with it: whoever is the peer next (at trust level 0 any user of the peer's host may claim the lane) writes into
+ * none of them, and into no caller memory until this end offers it a place there (lb_rx_open). Every way a peer's
+ * process stops being the peer comes here, under the lock, before any write of a new session can land
+ * (lb_void_header). Lock held. */
 static void lb_peer_reset(struct lb_ep *t)
 {
+	if (t->nopen && !LB_WIN_KEEP(t)) {
+		TBDBG(t, "%u place(s) of messages opened to the peer's process are closed with it", t->nopen);
+		lb_open_drop_range(t, 0, 0);
+	}
 	t->established = 0;
 	t->peer_area_log2 = 0;
 	t->rx_frames_left = 0;
@@ -881,27 +1018,61 @@ static void lb_write(struct lb_ep *t, uint64_t off, const uint8_t *src, size_t n
 
 /* ---- receive ----------------------------------------------------------------------- */
 
+#define LB_SHUT (-2)                    /* lb_target's *which: caller memory mapped for receives, not open to the peer */
+
 /* Where a write to window offset off lands on this host, or NULL. *which: -1
- * the receive area, else the index of the caller memory it lands in. */
+ * the receive area, else the index of the caller memory it lands in; with NULL,
+ * LB_SHUT when it falls in caller memory the peer may not write now (see "What
+ * a peer may write" at the top), else -1. */
 static uint8_t *lb_target(struct lb_ep *t, uint64_t off, uint64_t len, int *which)
 {
+	*which = -1;
 	if (!t->area || !(t->rx_ctrl & RDMANY_RX_COMMIT) || len > t->window || off > t->window - len)
 		return NULL;
-	if (off < t->area_len && len <= t->area_len - off) {
-		*which = -1;
+	if (off < t->area_len && len <= t->area_len - off)
 		return t->area + off;
-	}
 	uint64_t bus = t->area_bus + off;
 	for (unsigned k = 0; k < t->nmaps; k++) {
 		unsigned i = (t->map_hint + k) % t->nmaps;
 		const struct lb_map *m = &t->maps[i];
 		if (bus >= m->bus && bus - m->bus < m->len && len <= m->len - (bus - m->bus)) {
+			if (!LB_WIN_ANYWHERE(t) && !lb_open_find(t, bus, len)) {
+				*which = LB_SHUT;
+				return NULL;
+			}
 			t->map_hint = i;
 			*which = (int)i;
 			return m->va + (bus - m->bus);
 		}
 	}
 	return NULL;
+}
+
+/* A write of the peer's outside what this host registered, before its receive area was committed, or into caller
+ * memory mapped for receives where none is open to that peer (which, from lb_target): dropped and counted (the close
+ * line's "writes outside the registered memory"; rdmany_debug_helper_stats). The first one of each kind is said under
+ * RDMANY_DEBUG with its place, so that a count at close can be told apart: one before the commit at set-up, or one
+ * into memory this host has already let go at its end, from one in the middle of the exchange, and those from a
+ * write into caller memory that the peer was not offered (a peer that writes where it has no credit, or a later
+ * process of the peer's into memory offered to an earlier one). */
+static void lb_stray(struct lb_ep *t, uint64_t off, uint64_t len, const char *what, int which)
+{
+	t->st_stray++;
+	atomic_fetch_add_explicit(&lb_g_stray, 1, memory_order_relaxed);
+	if (which == LB_SHUT) {
+		if (!t->st_stray_shut++)
+			TBDBG(t, "a %s of the peer's into caller memory mapped for receives where none is open to it, dropped: "
+			      "window offset 0x%llx, %llu bytes; %u registrations, %u places of messages open; %llu frames "
+			      "received before it", what, (unsigned long long)off, (unsigned long long)len, t->nmaps, t->nopen,
+			      (unsigned long long)t->st_rx_frames);
+		return;
+	}
+	if (t->st_stray - t->st_stray_shut == 1)
+		TBDBG(t, "a %s of the peer's outside the registered memory, dropped: window offset 0x%llx, %llu bytes; receive "
+		      "area %s, %llu bytes, %u other registrations; %llu frames received before it", what,
+		      (unsigned long long)off, (unsigned long long)len,
+		      !t->area ? "absent" : (t->rx_ctrl & RDMANY_RX_COMMIT) ? "committed" : "not yet committed",
+		      (unsigned long long)t->area_len, t->nmaps, (unsigned long long)t->st_rx_frames);
 }
 
 /* A raw operation was read: len bytes for window offset off follow as raw
@@ -915,7 +1086,7 @@ static void lb_raw_begin(struct lb_ep *t, uint64_t off, uint32_t len)
 	t->raw_dst = lb_target(t, off, len, &which);
 	t->st_raw_rx_ops++;
 	if (!t->raw_dst) {
-		t->st_stray++;
+		lb_stray(t, off, len, "raw", which);
 		return;
 	}
 	if (!(t->zc & LB_ZC_RX) || !(t->link->caps & RDMANY_LINK_CAP_PLACE) || !t->lops->rx_place || len < 2 * RDMANY_LINK_FRAME)
@@ -1150,8 +1321,8 @@ static void lb_frame(struct lb_ep *t, const uint8_t *d, uint32_t len)
 			}
 			int which;
 			t->op_dst = lb_target(t, op.off, op.len, &which);
-			if (!t->op_dst)
-				t->st_stray++;  /* outside what this host registered: dropped, as an IOMMU would refuse it */
+			if (!t->op_dst)         /* outside what this host opened to the peer: dropped, as an IOMMU would refuse it */
+				lb_stray(t, op.off, op.len, "write", which);
 			t->op_left = op.len;
 			t->op_pad = (16 - (op.len & 15)) & 15;
 			continue;
@@ -1788,7 +1959,7 @@ static int lb_rx_map_user(struct rdmany_ep *ep, void *va, size_t len, uint64_t b
 	if (t->nmaps == LB_MAX_MAPS || bus < t->area_bus + t->area_len || bus - t->area_bus > t->window - len)
 		rc = -ENOSPC;
 	else
-		t->maps[t->nmaps++] = (struct lb_map){ bus, len, va, 0 };
+		t->maps[t->nmaps++] = (struct lb_map){ bus, len, va, 0 };      /* written only where lb_rx_open opens it */
 	if (held)
 		lb_unlock(t);
 	return rc;
@@ -1803,7 +1974,9 @@ static int lb_rx_unmap_user(struct rdmany_ep *ep, void *va, size_t len, uint64_t
 	int held = lb_lock(t) == 0;
 	for (unsigned i = 0; i < t->nmaps; i++) {
 		if (t->maps[i].va == va && t->maps[i].bus == bus) {
-			/* a write under way toward it stops landing: its remainder is dropped */
+			/* the places open in it close (their handles are then ignored); a write under way toward it stops
+			 * landing: its remainder is dropped */
+			lb_open_drop_range(t, t->maps[i].bus, t->maps[i].len);
 			if (t->op_dst >= t->maps[i].va && t->op_dst < t->maps[i].va + t->maps[i].len)
 				t->op_dst = NULL;
 			if (t->raw_dst >= t->maps[i].va && t->raw_dst < t->maps[i].va + t->maps[i].len) {
@@ -1822,6 +1995,69 @@ static int lb_rx_unmap_user(struct rdmany_ep *ep, void *va, size_t len, uint64_t
 	if (held)
 		lb_unlock(t);
 	return rc;
+}
+
+/* The transport is about to offer the peer [bus, bus + len) as the place of a message: the peer may write it from now
+ * until lb_rx_close with *handle (see "What a peer may write" at the top). 0; -ENOENT: no mapping holds it; -ENOSPC:
+ * no room; -EBUSY: this thread holds the lock already (a signal handler that calls the library). On an error the
+ * transport places the message elsewhere (the bounce arena). */
+static int lb_rx_open(struct rdmany_ep *ep, uint64_t bus, size_t len, uint64_t *handle)
+{
+	struct lb_ep *t = (struct lb_ep *)ep;
+	int rc = -ENOENT;
+
+	*handle = 0;
+	if (!len || len > UINT32_MAX)
+		return -EINVAL;
+	if (lb_lock(t))
+		return -EBUSY;
+	for (unsigned k = 0; k < t->nmaps; k++) {
+		unsigned mi = (t->map_hint + k) % t->nmaps;
+		const struct lb_map *m = &t->maps[mi];
+		if (bus < m->bus || bus - m->bus >= m->len || len > m->len - (bus - m->bus))
+			continue;
+		uint32_t i = t->open_free;
+		if (i)
+			t->open_free = t->opens[i - 1].next;
+		else if (t->open_top < LB_MAX_OPEN)
+			i = ++t->open_top;
+		if (!i) {
+			rc = -ENOSPC;
+			if (!t->st_open_full++)
+				TBDBG(t, "%u places of messages open toward the peer already: a receive is bounced instead", t->nopen);
+			break;
+		}
+		struct lb_open *o = &t->opens[i - 1];
+		uint32_t c = lb_open_chain(bus);
+		o->bus = bus;
+		o->va = m->va + (bus - m->bus);
+		o->len = (uint32_t)len;
+		o->gen++;
+		o->next = t->open_chain[c];
+		t->open_chain[c] = i;
+		t->nopen++;
+		t->map_hint = mi;
+		*handle = (uint64_t)o->gen << 32 | i;
+		rc = 0;
+		break;
+	}
+	lb_unlock(t);
+	return rc;
+}
+
+/* The place a handle of lb_rx_open names closes: its message arrived, or its receive was flushed, or its channel
+ * closed or died. A write under way into it stops landing. A handle whose place is gone already (its mapping went, or
+ * the peer's process changed) is ignored. */
+static void lb_rx_close(struct rdmany_ep *ep, uint64_t handle)
+{
+	struct lb_ep *t = (struct lb_ep *)ep;
+	uint32_t i = (uint32_t)handle;
+
+	if (lb_lock(t))
+		return;                         /* a signal handler: the place stays open until its mapping goes */
+	if (i && i <= t->open_top && t->opens[i - 1].len && t->opens[i - 1].gen == (uint32_t)(handle >> 32))
+		lb_open_drop(t, i);
+	lb_unlock(t);
 }
 
 /* add: the stores this thread makes until its tx_mark come from [va, va + len), which stays unchanged
@@ -1934,17 +2170,23 @@ static void lb_close(struct rdmany_ep *ep)
 		}
 	}
 	TBDBG(t, "closing: %llu bursts, %llu frames sent, %llu frames received, %llu hello/ack frames, %llu waits for room, "
-	      "%llu writes outside the registered memory, %llu passes of the helper thread with frames; the helper's longest "
+	      "%llu writes outside the registered memory (%llu of them into caller memory where no receive was open to the "
+	      "peer), %llu passes of the helper thread with frames; the helper's longest "
 	      "time between two passes %llu us, %llu passes later than 100 ms, %llu later than 1 s; memory locked for it "
 	      "%llu of %llu bytes asked%s",
 	      (unsigned long long)t->st_bursts, (unsigned long long)t->st_tx_frames,
 	      (unsigned long long)t->st_rx_frames, (unsigned long long)t->st_ctl, (unsigned long long)t->st_waits,
-	      (unsigned long long)t->st_stray, (unsigned long long)t->st_helper, (unsigned long long)(t->hp_max_gap / 1000),
+	      (unsigned long long)t->st_stray, (unsigned long long)t->st_stray_shut, (unsigned long long)t->st_helper,
+	      (unsigned long long)(t->hp_max_gap / 1000),
 	      (unsigned long long)t->hp_late, (unsigned long long)t->hp_very_late, (unsigned long long)t->st_pin_locked,
 	      (unsigned long long)t->st_pin_asked, t->pin_on ? "" : " (RDMANY_LINK_HELPER_PIN=0)");
 	if (t->st_silent)
 		TBDBG(t, "peers taken for lost after the keep-alive's silence, the link kept: %llu",
 		      (unsigned long long)t->st_silent);
+	if (t->st_open_scan || t->st_open_full || t->nopen)
+		TBDBG(t, "places of messages: %u still open at close, %llu writes found theirs only by a look at all of them, "
+		      "%llu receives bounced for want of room", t->nopen, (unsigned long long)t->st_open_scan,
+		      (unsigned long long)t->st_open_full);
 	if (t->st_pending_max)
 		TBDBG(t, "the most frames of this end seen waiting in the link while not established or at a keep-alive "
 		      "look: %u", t->st_pending_max);
@@ -2021,6 +2263,10 @@ static int lb_open_on(const struct rdmany_link_ops *lops, const struct rdmany_ba
 	t->window = 1ull << t->window_log2;
 	t->force_window = (v = getenv("RDMANY_LINK_PEER_WINDOW")) && *v ? (uint32_t)strtoul(v, NULL, 0) : 0;
 	t->stall_ns = ((v = getenv("RDMANY_LINK_STALL_MS")) && *v ? strtoull(v, NULL, 0) : 30000ull) * 1000000ull;
+#ifdef RDMANY_TESTING
+	t->win_keep = (v = getenv("RDMANY_TEST_WIN_KEEP_PEER")) && *v && atoi(v) != 0;
+	t->win_anywhere = (v = getenv("RDMANY_TEST_WIN_ANYWHERE")) && *v && atoi(v) != 0;
+#endif
 	t->zc = (v = getenv("RDMANY_LINK_ZC")) && *v ? (unsigned)strtoul(v, NULL, 0) & 7 : 0;
 	t->zc_min = (v = getenv("RDMANY_LINK_ZC_MIN")) && *v ? (size_t)strtoull(v, NULL, 0) : 32768;
 	t->ka_period_ns = ((v = getenv("RDMANY_LINK_KEEPALIVE_MS")) && *v ? strtoull(v, NULL, 0) : 200ull) * 1000000ull;
@@ -2078,6 +2324,7 @@ static int lb_open_on(const struct rdmany_link_ops *lops, const struct rdmany_ba
 		.ctl_read32 = lb_ctl_read32, .ctl_write32 = lb_ctl_write32, \
 		.map_uc = lb_map_bar, .map_wc = lb_map_bar, .unmap = lb_unmap, \
 		.rx_alloc = lb_rx_alloc, .rx_free = lb_rx_free, .rx_map_user = lb_rx_map_user, .rx_unmap_user = lb_rx_unmap_user, \
+		.rx_open = lb_rx_open, .rx_close = lb_rx_close, \
 		.wc_copy = lb_wc_copy, .fence = lb_fence, .uc_store64 = lb_uc_store64, .uc_store32 = lb_uc_store32, \
 		.progress = lb_progress, .mem_note = lb_mem_note, .tx_mark = lb_tx_mark, .tx_done = lb_tx_done, \
 	}; \

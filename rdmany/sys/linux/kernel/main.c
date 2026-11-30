@@ -33,6 +33,18 @@ static unsigned int rdmanyk_soft;
 module_param_named(soft, rdmanyk_soft, uint, 0444);
 MODULE_PARM_DESC(soft, "N: also register N software cables (each two devices joined in memory, no controller), 4 at most");
 
+static char *rdmanyk_soft_name = "";
+module_param_named(soft_name, rdmanyk_soft_name, charp, 0444);
+MODULE_PARM_DESC(soft_name, "the software cable's device names, before their number: empty (the default) gives rdmanys when host interfaces are looked at (tb=1), so that a software cable sits beside the routers' rdmany0, rdmany1 without taking their names, and rdmany with tb=0, as before; otherwise up to 16 of a-z, 0-9 and _");
+
+/* the format the software cable's devices are registered under (rdmanyk_soft_devname()), set at load */
+static char rdmanyk_soft_fmt[24] = "rdmany%d";
+
+const char *rdmanyk_soft_devname(void)
+{
+	return rdmanyk_soft_fmt;
+}
+
 static unsigned int rdmanyk_soft_listen;
 module_param_named(soft_listen, rdmanyk_soft_listen, uint, 0444);
 MODULE_PARM_DESC(soft_listen, "bit i set: the software cable's position i may not send a lane's first frame (as on an AMD router)");
@@ -386,8 +398,20 @@ static int __init rdmanyk_init(void)
 	rdmanyk_reset_wq = alloc_ordered_workqueue("rdmany_tb_reset", 0);
 	if (!rdmanyk_reset_wq)
 		return -ENOMEM;
-	if (rdmanyk_soft)
-		ret = rdmanyk_soft_init();
+	if (rdmanyk_soft) {
+		const char *n = rdmanyk_soft_name && *rdmanyk_soft_name ? rdmanyk_soft_name : rdmanyk_tb ? "rdmanys" : "rdmany";
+		size_t i, l = strlen(n);
+
+		for (i = 0; i < l && ((n[i] >= 'a' && n[i] <= 'z') || (n[i] >= '0' && n[i] <= '9') || n[i] == '_'); i++)
+			;
+		if (!l || l > 16 || i != l) {
+			pr_err("rdmany_tb: soft_name \"%s\": up to 16 of a-z, 0-9 and _\n", n);
+			ret = -EINVAL;
+		} else {
+			snprintf(rdmanyk_soft_fmt, sizeof(rdmanyk_soft_fmt), "%s%%d", n);
+			ret = rdmanyk_soft_init();
+		}
+	}
 	if (!ret && rdmanyk_tb) {
 		ret = rdmanyk_tb_init();
 		if (ret && rdmanyk_soft)

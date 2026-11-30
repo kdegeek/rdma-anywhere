@@ -6,8 +6,8 @@ Linux and macOS. It was written for distributed AI inference (llama.cpp's
 RPC, MLX through JACCL), and is meant for any program written for
 rdma-core.
 
-**Status: 0.x, experimental: a first, temporary version, shared as it is
-and to be improved and stabilised.** The interfaces, the wire format and the
+**Version 0.1.1. Status: 0.x, experimental: a first, temporary version,
+shared as it is and to be improved and stabilised.** The interfaces, the wire format and the
 names of settings may change in any release before 1.0. Read `SECURITY.md`
 and `docs/semantics.md` before using it on a machine you care about.
 
@@ -147,6 +147,26 @@ conditions and how to run them):
   install target (`packaging/README.md`); nothing is signed for distribution.
 - Windows is not started. Its places are reserved: `rdma-core/windows/`,
   `rdmany/sys/windows/`, `phy/<layer>/windows/`.
+
+## Changes in 0.1.1
+
+- **Security fix**: in 0.1 a cabled peer, and at trust level 0 any user of
+  the peer host, could write anywhere in a registered region that had once
+  received a message in place. A peer's write now lands only inside a
+  receive that is posted and offered to it, while that receive is open.
+  `SECURITY.md` has the details and the workaround for 0.1
+  (`RDMANY_DIRECT=0`).
+- A peer whose transport header has another version or layout is refused,
+  with one line naming both, instead of being misread.
+- Larger tables, each refusing with a line when full: 120 peer slots, 512
+  devices and 256 routed peers per process.
+- 1,024 queue pairs per device, as the Linux module and the macOS side
+  report it, are now held: the 1,025th is refused with `ENOMEM`.
+- `integrations/jaccl/` holds a patch that makes JACCL raise on a failed
+  completion (published after 0.1).
+- Known issue: on macOS the default limit of 256 open files makes one engine
+  scenario (`scale-peer-slots`) fail in a plain `make check`; raise it first
+  with `ulimit -n 4096` (`make check-macos` raises it itself).
 
 ## The tree
 

@@ -44,6 +44,24 @@ e8_slack() {
   echo "20 runs ok"
 }
 run "an eighth queue pair refused, with a Mac's timer slack, 20 runs" e8_slack
+# Scale: limits that must hold, or fail loudly, never silently (the scale- scenarios, engine only)
+run "scale: forty nodes left open are all detached at exit" "$OUT/test_verbs" scale-nodes-detached-at-exit
+run "scale: forty members in RDMANY_NODES all listed; a bad entry refused" "$OUT/test_verbs" scale-route-nodes
+run "scale: nineteen peer slots on one endpoint, nineteen devices in one process" "$OUT/test_verbs" scale-peer-slots
+run "scale: nineteen peer slots, bounce placement only" env RDMANY_SIM_CAPS=nodirect "$OUT/test_verbs" scale-peer-slots
+run "scale: a glue's devices past 288, and a full table refuses" "$OUT/test_verbs" scale-devices
+run "scale: max_qp queue pairs made, the next refused (ENOMEM)" "$OUT/test_verbs" scale-max-qp
+run "scale: max_qp on the simulated cable" env RDMANY_TEST_BACKEND=sim "$OUT/test_verbs" scale-max-qp
+# A peer of another release (its header's version or layout word differs): refused at both ends, never misread, the
+# policy told once; on the write window, the simulated cable, a routed link and a striped one, under no policy
+# (the engine alone) and the provider's two
+for be in sim sim sim-route sim-lanes; do
+  for pol in none error abort; do
+    run "scale: a peer of another release refused, backend $be, policy $pol" \
+      env RDMANY_TEST_BACKEND=$be RDMANY_TEST_ON_LINK_LOSS=$([ $pol = none ] || echo $pol) "$OUT/test_verbs" \
+      scale-header-version scale-header-layout
+  done
+done
 run "scenarios, nodirect" env RDMANY_SIM_CAPS=nodirect "$OUT/test_verbs"
 run "scenarios, nochoose" env RDMANY_SIM_CAPS=nochoose "$OUT/test_verbs"
 run "scenarios, no write-combining model" env RDMANY_SIM_MODEL=none "$OUT/test_verbs"
@@ -197,6 +215,44 @@ run "cable backend, zero copy: every frame steered, small stores too" perf_env "
 run "cable backend, zero copy: raw frames copied at both ends" perf_env "PERF_BACKEND=sim RDMANY_LINK_ZC=4" lat -n 2000 -v -s 65536,1048576,8000000
 run "cable backend, zero copy: streaming" perf_env "PERF_BACKEND=sim $ZC" bw -n 4000 -s 4096,65536,1048576
 run "cable backend, zero copy: ping-pong with eager credits" perf_env "PERF_BACKEND=sim RDMANY_EAGER=2 $ZC" lat -n 2000 -v -s 8,4096,16384,524288
+
+# What a peer may write (backend_link.c, "What a peer may write"; docs, section 14.8). win-session*: a later process of
+# the peer's, after the first one left in order or was killed, writes into a region the first one was offered receives
+# in (the place of one completed, of one still posted, elsewhere, a large store): nothing lands, each write is counted.
+# win-stray: the same peer, after its receive completed, into that place, elsewhere, across the end of the receive
+# open, a large store: nothing lands, each write is counted, the first is said under RDMANY_DEBUG. win-legit: two
+# queue pairs, two sending threads, each message in two stores, receives in place in one region: every message whole,
+# nothing dropped. On the simulated cable, the striped one and a routed link; with raw frames copied, with zero copy,
+# and with every frame steered into place. With the rule off (RDMANY_TEST_WIN_KEEP_PEER=1, RDMANY_TEST_WIN_ANYWHERE=1:
+# 0.1's behaviour back) the scenarios of a hostile peer must fail, each on a write that landed. Those switches exist
+# only in test_verbs's own copy of the library (rdmany/engine/Makefile, RDMANY_TESTING): test_verbs_plain, the same program on
+# the library as built to be used, must ignore them, the writes dropped as without them.
+WIN="win-session win-session-killed win-stray win-legit"
+win_must_fail() {
+  n="$1"; shift
+  base="${RDMANY_TEST_DIR:-/dev/shm}"; [ -w "$base" ] || base=/tmp
+  log="$base/rdmany-winfail-$$.log"
+  if "$@" > "$log" 2>&1; then echo "the scenarios passed with the rule off"; cat "$log"; rm -f "$log"; return 1; fi
+  got=$(grep -c "a write landed where this end offered nothing" "$log")
+  if [ "$got" -lt "$n" ]; then
+    echo "$got of the $n scenarios failed on a write that landed:"; cat "$log"; rm -f "$log"; return 1
+  fi
+  echo "the $n scenarios failed, as they must, each on a write that landed"; rm -f "$log"
+}
+for be in sim sim-lanes sim-route; do
+  run "cable backend $be: what a peer may write" env RDMANY_TEST_BACKEND=$be "$OUT/test_verbs" $WIN
+  run "cable backend $be: what a peer may write, kept open past the peer's process: must fail" \
+    win_must_fail 2 env RDMANY_TEST_WIN_KEEP_PEER=1 RDMANY_TEST_BACKEND=$be "$OUT/test_verbs" win-session win-session-killed
+  run "cable backend $be: what a peer may write, anywhere in a mapping: must fail" \
+    win_must_fail 1 env RDMANY_TEST_WIN_ANYWHERE=1 RDMANY_TEST_BACKEND=$be "$OUT/test_verbs" win-stray
+done
+run "cable backend: what a peer may write, raw frames copied" env RDMANY_TEST_BACKEND=sim RDMANY_LINK_ZC=4 "$OUT/test_verbs" $WIN
+run "cable backend, zero copy: what a peer may write" env RDMANY_TEST_BACKEND=sim $ZC "$OUT/test_verbs" $WIN
+run "cable backend, zero copy: what a peer may write, every frame steered" \
+  env RDMANY_TEST_BACKEND=sim $ZC RDMANY_SIM_POSTED=0 RDMANY_LINK_ZC_MIN=8192 "$OUT/test_verbs" win-stray win-legit
+run "striped link, raw operations: what a peer may write" env RDMANY_TEST_BACKEND=sim-lanes RDMANY_LINK_ZC=4 "$OUT/test_verbs" $WIN
+run "cable backend: the library as built to be used has no switch that puts 0.1's rule back" \
+  env RDMANY_TEST_WIN_KEEP_PEER=1 RDMANY_TEST_WIN_ANYWHERE=1 RDMANY_TEST_BACKEND=sim "$OUT/test_verbs_plain" win-session win-stray
 
 # Routed links (docs, section 15): several hosts on cables, a device per (cable, far
 # node), bursts passed on by the hosts in between (backend sim-route: link_route.c

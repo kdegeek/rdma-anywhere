@@ -40,6 +40,10 @@ runs, in this order:
    the shared link core compiled in place; plus a compile of the core
    through the Mac kernel's shim against stand-in declarations.
 
+On macOS raise the limit of open files first (`ulimit -n 4096`): with the
+default 256 one engine scenario (`scale-peer-slots`) fails;
+`make check-macos` raises it itself.
+
 No kernel module is loaded, no device is touched, no privilege is needed.
 The suites use `/dev/shm` (or `/tmp`) for their simulated cables
 (`RDMANY_TEST_DIR` changes it), `taskset` where present for the scenarios

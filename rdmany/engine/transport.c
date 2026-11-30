@@ -32,6 +32,7 @@
 #define RDMANY_SLOW_PERIOD_MS     1000             /* control page look while idle (RDMANY_SLOW_CHECK_MS) */
 #define RDMANY_ATTACH_PERIOD_NS   2000000ull       /* control page look while connecting */
 #define RDMANY_MAX_REGIONS        256
+#define RDMANY_LAYOUT_OURS        (RDMANY_RING_LEN | (RDMANY_NCHAN << 8))   /* the header's layout word (RDMANY_HDR_LAYOUT) */
 
 enum { P_NONE = 0, P_REGISTERED, P_UP };
 enum { C_INIT = 0, C_OPEN, C_UP, C_DEAD };
@@ -71,6 +72,7 @@ struct rdmany_rq_entry {
 	uint32_t ealen, ecap;
 	void *region;         /* the registered region that holds iov[0], or NULL */
 	size_t region_len;
+	uint64_t xh;          /* the backend's handle of the place of a direct placement (rx_open), until closed; 0: none */
 };
 
 /* state, remote_session and epoch (and the node's mgr_epoch) change under the node lock only, and are read without
@@ -95,6 +97,8 @@ struct rdmany_peer {
 	unsigned epoch;           /* incremented when the peer is seen gone or its session changes */
 	uint32_t gen[RDMANY_NCHAN + 1];
 	struct rdmany_chan *chans[RDMANY_NCHAN + 1];
+	uint64_t refused_session;  /* a session whose header has another version or layout (peer_header_ours); 0: none */
+	char refused_why[160];     /* why, in the words a queue pair's failure is told with */
 	atomic_flag lock;         /* allocators and regions */
 	struct rdmany_alloc bounce, direct;
 	struct rdmany_region regions[RDMANY_MAX_REGIONS];
@@ -144,6 +148,8 @@ struct rdmany_chan {
 	uint64_t stall_since_ns;        /* no credit out and none can be placed, since then (advertise) */
 	int stall_said;
 	int peer_closed;                /* the channel died because the peer closed in order (rdmany_chan_peer_closed) */
+	char refused[160];              /* "": not refused; else it died because its peer runs another release of the
+	                                 * library (rdmany_chan_refused) */
 	uint64_t slow_rx_mark;    /* messages received when the control page was last due */
 	uint64_t slow_tx_mark;    /* and messages sent */
 	struct rdmany_stats stats;
@@ -162,6 +168,8 @@ struct rdmany_node {
 	size_t max_msg;
 	unsigned connect_timeout_ms;
 	int no_taken;             /* tests: behave as a library that does not acknowledge (RDMANY_TEST_NO_TAKEN=<port>) */
+	uint32_t hdr_version;     /* the header's version and layout this library writes and accepts: RDMANY_HDR_VERSION_VALUE */
+	uint32_t hdr_layout;      /* and RDMANY_LAYOUT_OURS (tests: RDMANY_TEST_HDR_VERSION, RDMANY_TEST_HDR_LAYOUT) */
 	long slow_check_ms;
 	int lazy_credits;
 	unsigned eager;           /* RDMANY_EAGER */
@@ -170,8 +178,9 @@ struct rdmany_node {
 	int qos;                  /* RDMANY_QOS: 0 leave, 1 user-interactive, 2 user-initiated, 3 background */
 	int detached;
 	unsigned mgr_epoch;       /* incremented when the manager is seen to have restarted (as struct rdmany_peer's epoch) */
+	struct rdmany_node *next_open;     /* the list of open nodes, detached at exit (node_track); under g_nodes_lock */
 	pthread_mutex_t lock;
-	struct rdmany_peer peers[RDMANY_CTL_MAX_SLOTS];
+	struct rdmany_peer *peers;   /* nslots of them, as the control page's LAYOUT announces (at most RDMANY_CTL_MAX_SLOTS) */
 };
 
 static uint64_t now_ns(void)
@@ -558,12 +567,12 @@ static void write_header(struct rdmany_peer *p, int fresh)
 	uint8_t *h = p->win_uc;
 	if (fresh)
 		rdmany_uc_store32(ep, h + RDMANY_HDR_MAGIC, 0);
-	rdmany_uc_store32(ep, h + RDMANY_HDR_VERSION, RDMANY_HDR_VERSION_VALUE);
+	rdmany_uc_store32(ep, h + RDMANY_HDR_VERSION, n->hdr_version);
 	rdmany_uc_store64(ep, h + RDMANY_HDR_SESSION, n->session);
 	rdmany_uc_store32(ep, h + RDMANY_HDR_STATE, RDMANY_STATE_READY);
 	rdmany_uc_store32(ep, h + RDMANY_HDR_OWNER_PORT, n->port);
 	rdmany_uc_store32(ep, h + RDMANY_HDR_PEER_PORT, p->port);
-	rdmany_uc_store32(ep, h + RDMANY_HDR_LAYOUT, RDMANY_RING_LEN | (RDMANY_NCHAN << 8));
+	rdmany_uc_store32(ep, h + RDMANY_HDR_LAYOUT, n->hdr_layout);
 	rdmany_uc_store32(ep, h + RDMANY_HDR_FEATURES, RDMANY_FEAT_EAGER | (n->no_taken ? 0 : RDMANY_FEAT_TAKEN));
 	rdmany_uc_store32(ep, h + RDMANY_HDR_MAGIC, RDMANY_HDR_MAGIC_VALUE);
 }
@@ -617,8 +626,64 @@ static void peer_forget(struct rdmany_peer *p, const char *why)
 		peer_set_state(p, P_REGISTERED);
 }
 
+/*
+ * Is the peer's header, of session s, in this library's format: its version and its layout word (ring length,
+ * channel slots) the ones this library writes? 1 yes. 0 no: the peer runs another release of the library, whose
+ * outbound block this one would misread (and it this one's), so it is refused: its session is never learnt and no
+ * channel comes up toward it. Said once per session, in one line that names both values of both words; the reason
+ * is kept for the channels that die of it (rdmany_chan_refused). Read whole: version and layout are read after the
+ * magic's second look, so they are of a header at least as new as the one whose magic was seen. Node lock held.
+ */
+static int peer_header_ours(struct rdmany_peer *p, uint64_t s, uint32_t version, uint32_t layout)
+{
+	struct rdmany_node *n = p->node;
+
+	if (version == n->hdr_version && layout == n->hdr_layout)
+		return 1;
+	if (p->refused_session != s) {
+		p->refused_session = s;
+		if (version != n->hdr_version && layout != n->hdr_layout)
+			snprintf(p->refused_why, sizeof(p->refused_why), "its peer runs another release of the library "
+				 "(its header is version %u, layout 0x%08x; this library's is version %u, layout 0x%08x)",
+				 version, layout, n->hdr_version, n->hdr_layout);
+		else if (version != n->hdr_version)
+			snprintf(p->refused_why, sizeof(p->refused_why), "its peer runs another release of the library "
+				 "(its header is version %u; this library's is version %u)", version, n->hdr_version);
+		else
+			snprintf(p->refused_why, sizeof(p->refused_why), "its peer runs another release of the library "
+				 "(its header's layout is 0x%08x; this library's is 0x%08x)", layout, n->hdr_layout);
+		fprintf(stderr, "rdmany: port %u: the peer at port %u runs another release of the library: its header "
+			"is version %u, layout 0x%08x, and this library's is version %u, layout 0x%08x; that peer is "
+			"refused and no queue pair connects to it\n", n->port, p->port, version, layout, n->hdr_version,
+			n->hdr_layout);
+	}
+	return 0;
+}
+
+/* The header in my memory now is one that was refused (peer_header_ours), and no session is known. Node lock held. */
+static int peer_refused(const struct rdmany_peer *p)
+{
+	return p->refused_session && !p->remote_session &&
+	       rdmany_load32(p->area + RDMANY_HDR_MAGIC) == RDMANY_HDR_MAGIC_VALUE &&
+	       rdmany_load64(p->area + RDMANY_HDR_SESSION) == p->refused_session;
+}
+
+/* A look at the peer's header that learns nothing, for an open that has brought the window up: a peer of another
+ * release is said at once, even by a process that makes no queue pair. Node lock held. */
+static void peer_check_header(struct rdmany_peer *p)
+{
+	const uint8_t *in = p->area;
+
+	if (rdmany_load32(in + RDMANY_HDR_MAGIC) != RDMANY_HDR_MAGIC_VALUE)
+		return;
+	uint64_t s = rdmany_load64(in + RDMANY_HDR_SESSION);
+	if (!s || rdmany_load32(in + RDMANY_HDR_STATE) != RDMANY_STATE_READY || rdmany_load32(in + RDMANY_HDR_MAGIC) != RDMANY_HDR_MAGIC_VALUE)
+		return;
+	peer_header_ours(p, s, rdmany_load32(in + RDMANY_HDR_VERSION), rdmany_load32(in + RDMANY_HDR_LAYOUT));
+}
+
 /* Learn or re-learn the peer's session from its header in my memory; give it up when the header says the peer is
- * gone. Node lock held. */
+ * gone. A header of another release is refused (peer_header_ours). Node lock held. */
 static void peer_sync_session(struct rdmany_peer *p)
 {
 	const uint8_t *in = p->area;
@@ -632,9 +697,12 @@ static void peer_sync_session(struct rdmany_peer *p)
 	uint32_t state = rdmany_load32(in + RDMANY_HDR_STATE);
 	if (!s || rdmany_load32(in + RDMANY_HDR_MAGIC) != RDMANY_HDR_MAGIC_VALUE)
 		return;
+	uint32_t version = rdmany_load32(in + RDMANY_HDR_VERSION), layout = rdmany_load32(in + RDMANY_HDR_LAYOUT);
 	if (!p->remote_session) {
 		if (state != RDMANY_STATE_READY)
 			return;         /* a closed header is a process that left, not a sight of the peer */
+		if (!peer_header_ours(p, s, version, layout))
+			return;         /* refused: its session is not learnt, so no channel comes up toward it */
 		/* First sight of the peer's header: its area is mapped now for sure.
 		 * A header of mine written earlier may have gone nowhere (a window
 		 * left installed toward an area the peer had not mapped yet, after
@@ -646,6 +714,12 @@ static void peer_sync_session(struct rdmany_peer *p)
 	} else if (s != p->remote_session) {
 		/* The peer restarted: its memory is new, my block there is gone. */
 		DBG("port %u: peer %u restarted (session changed)", p->node->port, p->port);
+		if (!peer_header_ours(p, s, version, layout)) {
+			/* with another release: the earlier process's channels die, and none comes up toward this one */
+			peer_set_session(p, 0);
+			peer_next_epoch(p);
+			return;
+		}
 		peer_set_session(p, s);
 		peer_next_epoch(p);
 		if (p->state == P_UP)
@@ -738,6 +812,20 @@ static uint64_t random_session(void)
 	return s ? s : 1;
 }
 
+/* Tests only: RDMANY_TEST_HDR_VERSION=<port>:<n> and RDMANY_TEST_HDR_LAYOUT=<port>:<word> make the library at
+ * that port write and accept that header word, as another release of the library would. */
+static void test_hdr_word(const char *name, uint32_t port, uint32_t *word)
+{
+	const char *v = getenv(name);
+	char *end;
+
+	if (!v || !*v)
+		return;
+	unsigned long at = strtoul(v, &end, 0);
+	if (*end == ':' && at == port)
+		*word = (uint32_t)strtoul(end + 1, NULL, 0);
+}
+
 int rdmany_node_open(const struct rdmany_backend_ops *ops, const char *spec, struct rdmany_node **out)
 {
 	struct rdmany_node *n = calloc(1, sizeof(*n));
@@ -773,20 +861,26 @@ int rdmany_node_open(const struct rdmany_backend_ops *ops, const char *spec, str
 	    (rc = ctl_rd(n, RDMANY_CTL_LAYOUT, &v)))
 		goto fail;
 	n->window_log2 = v & 0xFF;
-	n->nslots = (v >> 8) & 0xFF;
-	if (n->window_log2 < 16 || n->window_log2 > 31 || n->nslots > RDMANY_CTL_MAX_SLOTS ||
-	    ((v >> 16) & 0xFF) != 14) {
-		fprintf(stderr, "rdmany: control page layout 0x%08x not supported\n", v);
+	unsigned nslots = (v >> 8) & 0xFF;
+	if (n->window_log2 < 16 || n->window_log2 > 31 || nslots > RDMANY_CTL_MAX_SLOTS || ((v >> 16) & 0xFF) != 14) {
+		fprintf(stderr, "rdmany: control page layout 0x%08x not supported (window 2^16 to 2^31, at most %u peer "
+			"slots, a block of 2^14)\n", v, (unsigned)RDMANY_CTL_MAX_SLOTS);
 		rc = -EPROTO;
 		goto fail;
 	}
 	n->window = 1ull << n->window_log2;
-	if (n->ep->info.bar_size < (uint64_t)(n->nslots + 1) * n->window) {
+	if (n->ep->info.bar_size < (uint64_t)(nslots + 1) * n->window) {
 		fprintf(stderr, "rdmany: BAR of %llu bytes is smaller than %u windows of %llu\n",
-			(unsigned long long)n->ep->info.bar_size, n->nslots + 1, (unsigned long long)n->window);
+			(unsigned long long)n->ep->info.bar_size, nslots + 1, (unsigned long long)n->window);
 		rc = -EPROTO;
 		goto fail;
 	}
+	/* one peer record per slot announced, and only those: the loops over nslots never see a slot without one */
+	if (!(n->peers = calloc(nslots ? nslots : 1, sizeof(*n->peers)))) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	n->nslots = nslots;
 	n->session = random_session();
 	n->bus_base = (uint64_t)strtoull(getenv("RDMANY_BUS_BASE") ? getenv("RDMANY_BUS_BASE") : "0", NULL, 0);
 	if (!n->bus_base)
@@ -800,6 +894,10 @@ int rdmany_node_open(const struct rdmany_backend_ops *ops, const char *spec, str
 		n->bounce_log2 = n->direct ? n->window_log2 - 1 : n->window_log2;
 	n->connect_timeout_ms = (unsigned)env_long("RDMANY_CONNECT_TIMEOUT_MS", rdmany_connect_timeout_default_ms);
 	n->no_taken = env_long("RDMANY_TEST_NO_TAKEN", 0) == (long)n->port && n->port;
+	n->hdr_version = RDMANY_HDR_VERSION_VALUE;
+	n->hdr_layout = RDMANY_LAYOUT_OURS;
+	test_hdr_word("RDMANY_TEST_HDR_VERSION", n->port, &n->hdr_version);
+	test_hdr_word("RDMANY_TEST_HDR_LAYOUT", n->port, &n->hdr_layout);
 	n->slow_check_ms = env_long("RDMANY_SLOW_CHECK_MS", RDMANY_SLOW_PERIOD_MS);
 	/* RDMANY_LAZY_CREDITS=1: the credit of a posted receive is stored at the
 	 * next send or poll on the channel instead of at once, so that a caller
@@ -889,7 +987,14 @@ int rdmany_node_open(const struct rdmany_backend_ops *ops, const char *spec, str
 				continue;
 			}
 			if (v & RDMANY_PS_WINDOW) {
-				peer_up(p, 1);
+				/* the peer was here first: its header may be in this end's memory already, and a peer
+				 * of another release is said now, queue pair or not (what arrived applied first, outside
+				 * the node lock as the channels do) */
+				rdmany_progress(n->ep, 0);
+				pthread_mutex_lock(&n->lock);
+				if (!peer_up(p, 1))
+					peer_check_header(p);
+				pthread_mutex_unlock(&n->lock);
 				break;
 			}
 			struct timespec nap = { 0, 5000000 };
@@ -907,8 +1012,9 @@ fail:
 	return rc;
 }
 
-#define RDMANY_MAX_NODES 16
-static struct rdmany_node *g_nodes[RDMANY_MAX_NODES];
+/* Every open node, however many a process opens: a node left off this list would never be detached at exit, and the
+ * windows aimed at its memory would stay installed (a table of 16 did that past its sixteenth node, silently). */
+static struct rdmany_node *g_nodes;
 static pthread_mutex_t g_nodes_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Tell the peers, then the manager, that this endpoint leaves: before any
@@ -959,10 +1065,7 @@ static void nodes_detach_at_exit(void)
 {
 	int listed = lock_at_exit(&g_nodes_lock);
 
-	for (int i = 0; i < RDMANY_MAX_NODES; i++) {
-		struct rdmany_node *n = g_nodes[i];
-		if (!n)
-			continue;
+	for (struct rdmany_node *n = g_nodes; n; n = n->next_open) {
 		int held = lock_at_exit(&n->lock);
 		/* channels the application never closed: their profile is due now */
 		if (n->prof && held)
@@ -986,13 +1089,15 @@ static void node_track(struct rdmany_node *n, int add)
 		registered = 1;
 		atexit(nodes_detach_at_exit);
 	}
-	for (int i = 0; i < RDMANY_MAX_NODES; i++) {
-		if (add && !g_nodes[i]) {
-			g_nodes[i] = n;
-			break;
-		}
-		if (!add && g_nodes[i] == n)
-			g_nodes[i] = NULL;
+	if (add) {
+		n->next_open = g_nodes;
+		g_nodes = n;
+	} else {
+		for (struct rdmany_node **pp = &g_nodes; *pp; pp = &(*pp)->next_open)
+			if (*pp == n) {
+				*pp = n->next_open;
+				break;
+			}
 	}
 	pthread_mutex_unlock(&g_nodes_lock);
 }
@@ -1022,6 +1127,7 @@ void rdmany_node_close(struct rdmany_node *n)
 		n->ops->close(n->ep);
 	}
 	pthread_mutex_destroy(&n->lock);
+	free(n->peers);
 	free(n);
 }
 
@@ -1123,12 +1229,39 @@ static struct rdmany_peer *find_peer(struct rdmany_node *n, uint32_t port)
 	return NULL;
 }
 
+/* The place of a receive's direct placement closes: the peer may write it no more (backend.h, rx_close). */
+static void place_close(struct rdmany_chan *c, struct rdmany_rq_entry *e)
+{
+	if (e->xh) {
+		if (c->node->ops->rx_close)
+			c->node->ops->rx_close(c->node->ep, e->xh);
+		e->xh = 0;
+	}
+}
+
+/* A dead channel takes nothing more: the places of its receives close at once, not when they are flushed. */
 static void chan_dead(struct rdmany_chan *c, const char *why)
 {
-	if (c->state != C_DEAD)
+	if (c->state != C_DEAD) {
 		DBG("port %u: channel qp %u -> port %u qp %u is dead: %s", c->node->port, c->src_qpn,
 		    c->peer->port, c->dst_qpn, why);
+		for (uint64_t i = c->rq_done; i < c->rq_adv; i++)
+			place_close(c, &c->rq[i % c->rq_cap]);
+	}
 	c->state = C_DEAD;
+}
+
+/* The channel's peer runs another release of the library (peer_header_ours said it, once for the peer): the channel
+ * dies, and keeps the reason for its queue pair (rdmany_chan_refused). Node lock held. */
+static void chan_refuse(struct rdmany_chan *c)
+{
+	snprintf(c->refused, sizeof(c->refused), "%s", c->peer->refused_why);
+	chan_dead(c, "its peer runs another release of the library");
+}
+
+const char *rdmany_chan_refused(const struct rdmany_chan *c)
+{
+	return c->state == C_DEAD && c->refused[0] ? c->refused : NULL;
 }
 
 /* Set-up steps of a channel. Node lock held. */
@@ -1152,6 +1285,10 @@ static void chan_slow(struct rdmany_chan *c, int force)
 	peer_sync_session(p);
 	if (c->epoch != p->epoch) {
 		chan_dead(c, "the peer restarted");
+		return;
+	}
+	if (peer_refused(p)) {
+		chan_refuse(c);         /* before anything of this channel is written into that peer's memory */
 		return;
 	}
 	if (c->state == C_INIT) {
@@ -1184,8 +1321,11 @@ static void chan_slow(struct rdmany_chan *c, int force)
 			chan_dead(c, "the peer restarted");
 			return;
 		}
-		if (!p->remote_session)
+		if (!p->remote_session) {
+			if (peer_refused(p))
+				chan_refuse(c);
 			return;
+		}
 		for (unsigned r = 1; r <= RDMANY_NCHAN; r++) {
 			const uint8_t *s = in + (size_t)r * RDMANY_SLOT_SIZE;
 			if (rdmany_load32(s + RDMANY_CH_STATE) == RDMANY_CH_OPEN &&
@@ -1493,8 +1633,11 @@ int rdmany_chan_open_flags(struct rdmany_node *n, uint32_t peer_port, uint32_t s
 	return 0;
 }
 
+/* A receive is done (its message arrived, it was flushed, or its channel closes): what was taken for its credits goes
+ * back, and the place of its direct placement closes. */
 static void bounce_release(struct rdmany_chan *c, struct rdmany_rq_entry *e)
 {
+	place_close(c, e);
 	if ((e->direct || !e->alen) && !e->ealen)
 		return;
 	spin_lock(&c->peer->lock);
@@ -1601,10 +1744,16 @@ static int place(struct rdmany_chan *c, struct rdmany_rq_entry *e)
 	spin_lock(&p->lock);
 	if (n->direct && e->niov == 1 && e->region && want && !((uintptr_t)e->iov[0].base & (RDMANY_CRED_UNIT - 1))) {
 		int64_t base = region_offset(p, e->region, e->region_len);
-		if (base >= 0) {
+		uint64_t off = (uint64_t)base + (uint64_t)((uint8_t *)e->iov[0].base - (uint8_t *)e->region), h = 0;
+		uint32_t cap = want > RDMANY_CRED_CAP_MAX ? RDMANY_CRED_CAP_MAX : (uint32_t)want;
+		/* a backend that applies its peer's writes itself lets the peer write only the places it was offered
+		 * (rx_open), each until its receive is done (bounce_release, chan_dead): opened before the credit leaves */
+		place_close(c, e);              /* (none is open here: an entry is placed once) */
+		if (base >= 0 && (!n->ops->rx_open || n->ops->rx_open(n->ep, p->area_bus + off, cap, &h) == 0)) {
+			e->xh = h;
 			e->direct = 1;
-			e->off = (uint64_t)base + (uint64_t)((uint8_t *)e->iov[0].base - (uint8_t *)e->region);
-			e->cap = want > RDMANY_CRED_CAP_MAX ? RDMANY_CRED_CAP_MAX : (uint32_t)want;
+			e->off = off;
+			e->cap = cap;
 			e->alen = 0;
 			placed = 1;
 		}
@@ -2032,4 +2181,21 @@ int rdmany_chan_debug_area(struct rdmany_chan *c, void **area, size_t *area_len,
 	*area_len = c->peer->area_len;
 	*bus = c->peer->area_bus;
 	return c->peer->area ? 0 : -EAGAIN;
+}
+
+/* Tests only: n bytes from src stored at window offset off toward the channel's peer, as the library's own stores
+ * go, wherever the credits say or not (a peer that does not follow them), then committed. */
+int rdmany_chan_debug_store(struct rdmany_chan *c, uint64_t off, const void *src, size_t n)
+{
+	struct rdmany_ep *ep = c->node->ep;
+	uint8_t *wc = __atomic_load_n(&c->peer->win_wc, __ATOMIC_ACQUIRE);
+
+	if (!wc)
+		return -EAGAIN;
+	if (off < RDMANY_BLOCK_SIZE || n > c->node->window || off > c->node->window - n)
+		return -EINVAL;
+	rdmany_wc_copy(ep, wc + (off - RDMANY_BLOCK_SIZE), src, n);
+	rdmany_fence(ep);
+	rdmany_progress(ep, 1);
+	return 0;
 }

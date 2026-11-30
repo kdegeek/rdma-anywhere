@@ -74,6 +74,12 @@ int eng_ibv_destroy_qp(struct ibv_qp *qp);
 int eng_ibv_query_port(struct ibv_context *context, uint8_t port_num, struct ibv_port_attr *port_attr);
 
 #define RDMANY_MAX_CABLES	4	/* the route layer's limit (RDMANY_ROUTE_MAX_CABLES) */
+/* Routed peers this process reaches: (one of the node's cables, a far node) pairs, an engine device each (a fabric of
+ * 24 nodes over two cables needs 46). The engine holds that many devices and more (RDMANY_VERBS_MAX_DEVS, 512). */
+#define RDMANY_MAX_FAR		256
+/* The engine's links: one per cable position or join the process holds (32 is far more than a host has) and one
+ * per routed peer. A device whose link finds no entry is refused with a line: a loss on it would go untold. */
+#define RDMANY_MAX_LINKS	(32 + RDMANY_MAX_FAR)
 
 struct rdmany_device {
 	struct verbs_device vdev;
@@ -112,7 +118,7 @@ struct rdmany_far {
 
 /* The engine's links this process has opened (rdmany_links.h). */
 _Static_assert(RDMANY_LINK_LABEL_MAX >= IBV_SYSFS_NAME_MAX + 16, "a link's label holds a device's name");
-static struct rdmany_link g_links[RDMANY_MAX_CABLES + 32];
+static struct rdmany_link g_links[RDMANY_MAX_LINKS];
 #define G_NLINKS (sizeof(g_links) / sizeof(g_links[0]))
 static int g_on_loss_error;		/* RDMANY_ON_LINK_LOSS=error; the default is to stop the process */
 
@@ -143,7 +149,7 @@ static struct {
 	unsigned int me;		/* 0: no routing */
 	int ncables, refs;
 	struct rdmany_trunk *cable[RDMANY_MAX_CABLES];
-	struct rdmany_far far[32];
+	struct rdmany_far far[RDMANY_MAX_FAR];
 	int nfar;
 } g_route;
 
@@ -240,7 +246,11 @@ struct rdmany_sys_ctx *rdmany_context_sys(struct ibv_context *context)
 
 static struct rdmany_link *link_get(const char *spec, const char *label)
 {
-	return rdmany_links_get(g_links, G_NLINKS, spec, label);
+	struct rdmany_link *l = rdmany_links_get(g_links, G_NLINKS, spec, label);
+
+	if (!l)
+		fprintf(stderr, "rdmany: %s: the table of links is full (%zu): the device is refused\n", label, G_NLINKS);
+	return l;
 }
 
 static void link_put(struct rdmany_link *l)
@@ -602,10 +612,8 @@ static struct ibv_device *trunk_device(struct rdmany_trunk *t)
 	const char *lanes = getenv("RDMANY_LANES");
 	int striped = t->ncables > 1 ? RDMANY_SYS_JOINED : !lanes || !*lanes || strchr(lanes, ',') != NULL;
 
-	if (!t->eng_dev) {
-		t->link = link_get(t->spec, t->name);
+	if (!t->eng_dev && (t->link || (t->link = link_get(t->spec, t->name))))
 		t->eng_dev = rdmany_verbs_device_add(rdmany_sys_backend(t->cable[0], striped), t->spec, t->name);
-	}
 	if (!t->eng_dev)
 		errno = ENOMEM;
 	return t->eng_dev;
@@ -707,7 +715,9 @@ static struct ibv_device *route_device(const char *name, unsigned int node, stru
 			*link = g_route.far[i].link;
 			return g_route.far[i].eng_dev;
 		}
-	if (g_route.nfar == (int)(sizeof(g_route.far) / sizeof(g_route.far[0]))) {
+	if (g_route.nfar == RDMANY_MAX_FAR) {
+		fprintf(stderr, "rdmany: %s: node %u is not reached: this process reaches %d routed peers already, the "
+			"most it can\n", name, node, RDMANY_MAX_FAR);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -720,6 +730,11 @@ static struct ibv_device *route_device(const char *name, unsigned int node, stru
 		return NULL;
 	}
 	f->link = link_get(spec, label);
+	if (!f->link) {
+		rdmany_verbs_device_del(f->eng_dev);
+		errno = ENOMEM;
+		return NULL;
+	}
 	f->cable = cable;
 	f->node = node;
 	g_route.nfar++;

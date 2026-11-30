@@ -191,7 +191,8 @@ for it; the keep-alive that tells a lost peer is separate and unchanged.
   peer as room frees, and the library says so when a queue pair has none
   offered.
 - Largest message 16,773,120 bytes; 256 bytes inline; 4 scatter entries;
-  4096 work requests per queue.
+  4096 work requests per queue; 1,024 queue pairs per device (the 1,025th is
+  refused with `ENOMEM`).
 
 ## Lanes
 

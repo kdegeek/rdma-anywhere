@@ -35,7 +35,9 @@
 
 #define RDMANY_CTL_MAGIC_VALUE     0x434D4452u      /* bytes "RDMC" */
 #define RDMANY_CTL_VERSION_VALUE   0x00010000u
-#define RDMANY_CTL_MAX_SLOTS       7u
+/* Peer slots a control page can hold: every entry from RDMANY_CTL_PEER_BASE to the page's end (120). The manager
+ * announces how many it serves (LAYOUT); the library accepts any number the page holds. */
+#define RDMANY_CTL_MAX_SLOTS       ((RDMANY_CTL_SIZE - RDMANY_CTL_PEER_BASE) / RDMANY_CTL_PEER_STRIDE)
 #define RDMANY_PEER_NONE           0xFFFFFFFFu
 
 #define RDMANY_LINK_SPEED(v)       ((v) & 0xFu)          /* 1 = 2.5, 2 = 5, 3 = 8, 4 = 16 GT/s */

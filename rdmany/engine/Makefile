@@ -60,7 +60,7 @@ HDRS := $(wildcard $(INC)/rdmany/*.h $(INC)/infiniband/*.h $(LINK)/*.h)
 DIAG := $(TOP)/tools/diag
 TESTSRC := $(TOP)/tests/rdmany/engine
 TOOLS := $(OUT)/rdmany_perf $(OUT)/rdmany_info $(OUT)/rdmany_relay
-TESTS := $(OUT)/test_verbs $(OUT)/test_layout $(OUT)/test_races
+TESTS := $(OUT)/test_verbs $(OUT)/test_verbs_plain $(OUT)/test_layout $(OUT)/test_races
 vpath %.c . $(TOP)/phy/sim $(LINK)
 
 .PHONY: all check races static clean
@@ -96,6 +96,25 @@ $(OUT)/rdmany_relay: $(DIAG)/rdmany_relay.c $(OUT)/librdmany-engine.a $(HDRS)
 	$(CC) $(CFLAGS) $< $(OUT)/librdmany-engine.a -o $@ $(LDLIBS)
 
 $(OUT)/test_%: $(TESTSRC)/test_%.c $(OUT)/librdmany-engine.a $(HDRS)
+	$(CC) $(CFLAGS) $< $(OUT)/librdmany-engine.a -o $@ $(LDLIBS)
+
+# The scenarios link a copy of the library whose cable back end also reads the tests' switches
+# (RDMANY_TEST_WIN_*: 0.1's rule back, for the runs that must fail; backend_link.c, RDMANY_TESTING).
+# Every other program, and the libraries themselves, are built without them: there the environment
+# cannot take the protection away.
+TEST_LIB := $(OUT)/librdmany-engine-testing.a
+$(OUT)/obj-testing/backend_link.o: backend_link.c $(HDRS) $(INC_DEP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DRDMANY_TESTING -c $< -o $@
+
+$(TEST_LIB): $(filter-out $(OUT)/obj/backend_link.o,$(OBJS)) $(OUT)/obj-testing/backend_link.o
+	$(AR) rcs $@ $^
+
+$(OUT)/test_verbs: $(TESTSRC)/test_verbs.c $(TEST_LIB) $(HDRS)
+	$(CC) $(CFLAGS) $< $(TEST_LIB) -o $@ $(LDLIBS)
+
+# the same scenarios on the library as built to be used: the runner checks there that the switches do nothing
+$(OUT)/test_verbs_plain: $(TESTSRC)/test_verbs.c $(OUT)/librdmany-engine.a $(HDRS)
 	$(CC) $(CFLAGS) $< $(OUT)/librdmany-engine.a -o $@ $(LDLIBS)
 
 static: $(OUT)/rdmany_perf.static $(OUT)/rdmany_info.static

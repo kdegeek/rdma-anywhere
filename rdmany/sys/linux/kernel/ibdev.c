@@ -60,6 +60,8 @@ struct rdmanyk_ibdev {
 	union ib_gid gid[RDMANY_TB_GID_TBL_LEN];
 	unsigned int trust_max;
 	atomic_t contexts;		/* made, not freed: the users the automatic reset awaits */
+	atomic_t qps;			/* queue pairs made and not destroyed: at most RDMANY_TB_MAX_QP, the figure
+					 * query_device reports */
 };
 
 struct rdmanyk_ulane;
@@ -999,13 +1001,20 @@ static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, s
 	    init->cap.max_send_sge > RDMANY_TB_MAX_SGE || init->cap.max_recv_sge > RDMANY_TB_MAX_SGE ||
 	    init->cap.max_inline_data > RDMANY_TB_MAX_INLINE)
 		return -EINVAL;
+	/* the device's figure (max_qp) holds: past it, ENOMEM, as for a device out of queue pairs */
+	if (atomic_inc_return(&dev->qps) > RDMANY_TB_MAX_QP) {
+		atomic_dec(&dev->qps);
+		return -ENOMEM;
+	}
 	if (ucmd.qpn) {
 		/* the engine's own number: it is what the peer was told, the kernel only records it */
 		qpn = ucmd.qpn;
 	} else {
 		qpn = ida_alloc_range(&dev->qpns, 2, 0xFFFFFF, GFP_KERNEL);
-		if (qpn < 0)
+		if (qpn < 0) {
+			atomic_dec(&dev->qps);
 			return qpn;
+		}
 		qp->own_qpn = true;
 	}
 	init->cap.max_inline_data = RDMANY_TB_MAX_INLINE;
@@ -1018,6 +1027,7 @@ static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, s
 	if (udata->outlen && ib_copy_to_udata(udata, &resp, min(sizeof(resp), udata->outlen))) {
 		if (qp->own_qpn)
 			ida_free(&dev->qpns, qpn);
+		atomic_dec(&dev->qps);
 		return -EFAULT;
 	}
 	return 0;
@@ -1098,8 +1108,11 @@ static int rdmanyk_query_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int mas
 
 static int rdmanyk_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 {
+	struct rdmanyk_ibdev *dev = to_rdev(ibqp->device);
+
 	if (container_of(ibqp, struct rdmanyk_qp, ibqp)->own_qpn)
-		ida_free(&to_rdev(ibqp->device)->qpns, ibqp->qp_num);
+		ida_free(&dev->qpns, ibqp->qp_num);
+	atomic_dec(&dev->qps);
 	return 0;
 }
 
@@ -1869,7 +1882,7 @@ int rdmanyk_ibdev_add(struct lcore_pos *pos)
 	dev->ibdev.dev.parent = &dev->parent->dev;
 	dev->ibdev.driver_def = rdmanyk_uapi_defs;
 	ib_set_device_ops(&dev->ibdev, &rdmanyk_dev_ops);
-	ret = ib_register_device(&dev->ibdev, "rdmany%d", dma_dev);
+	ret = ib_register_device(&dev->ibdev, pos->soft ? rdmanyk_soft_devname() : "rdmany%d", dma_dev);
 	if (ret) {
 		/* dealloc_driver is set: it undoes the parent */
 		ib_dealloc_device(&dev->ibdev);

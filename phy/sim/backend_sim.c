@@ -53,9 +53,9 @@
 #include "rdmany/ctlpage.h"
 #include "rdmany/rxpool.h"
 
-#define SIM_MAGIC      0x4D495359u   /* "YSIM": layout with the buffer table */
-#define SIM_MAX_PORTS  8
-#define SIM_MAX_BUFS   16            /* DMA buffers listed per port */
+#define SIM_MAGIC      0x4D49535Au   /* "ZSIM": layout with the buffer table, 24 ports */
+#define SIM_MAX_PORTS  24            /* ports of a fabric: up to 23 peer slots each */
+#define SIM_MAX_BUFS   64            /* DMA buffers listed per port */
 #define SIM_MAC_PAGE   0x4000u
 #define SIM_MAC_MAX_BUF 0x4000000u   /* the driver's limit per buffer (64 MiB) */
 #define SIM_WC_BUFFERS 12            /* dirty pieces kept before random eviction */
@@ -242,6 +242,9 @@ static struct sim_table *table_open(const char *dir)
 			f->ports[i].port = (uint32_t)p;
 			g = *end == ',' ? end + 1 : end;
 		}
+		if (*g && f->nports == SIM_MAX_PORTS)
+			fprintf(stderr, "rdmany sim: RDMANY_SIM_GROUP names more than %d ports: '%s' left out\n",
+				SIM_MAX_PORTS, g);
 		f->window_log2 = w && *w ? (uint32_t)strtoul(w, NULL, 0) : 25;
 		f->generation = (uint32_t)now_ns() | 1;
 		atomic_store(&f->magic, SIM_MAGIC);

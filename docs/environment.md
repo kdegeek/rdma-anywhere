@@ -14,12 +14,12 @@ before 1.0, and no older name is read as a fallback.
 | `RDMANY_BOUNCE_ROTATE` | `rdmany/engine/transport.c` |  |
 | `RDMANY_BUS_BASE` | `rdmany/engine/transport.c` |  |
 | `RDMANY_CONNECT_TIMEOUT_MS` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_DEBUG` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/engine/link_route.c`, `rdmany/engine/link_stripe.c`, `rdmany/engine/transport.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c` |  |
+| `RDMANY_DEBUG` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/engine/link_route.c`, `rdmany/engine/link_stripe.c`, `rdmany/engine/transport.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c` | `tests/rdmany/engine/test_verbs.c` |
 | `RDMANY_DESIGNATED` | `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/provider_macos.c`, `tests/rdmany/sys/macos/test_objects.c` |  |
 | `RDMANY_DEVICES` | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/sys/macos/provider_macos.c` |  |
 | `RDMANY_DEVTEST_DLID0` | `tools/diag/rdmany_devtest.c` |  |
 | `RDMANY_DIRECT` | `rdmany/engine/transport.c` |  |
-| `RDMANY_EAGER` | `rdmany/engine/transport.c` |  |
+| `RDMANY_EAGER` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
 | `RDMANY_EAGER_MAX_BYTES` | `rdmany/engine/transport.c` |  |
 | `RDMANY_JOIN` | `rdmany/verbs/provider.c` |  |
 | `RDMANY_JOIN_DEVICES` | `rdmany/verbs/provider.c`, `tests/rdmany/verbs/test_join.c` |  |
@@ -122,9 +122,13 @@ before 1.0, and no older name is read as a fallback.
 | `RDMANY_TEST_BACKEND` | `tests/rdmany/engine/test_verbs.c`, `tests/rdmany/verbs/scenarios.c` |  |
 | `RDMANY_TEST_DIR` | `tests/rdmany/engine/test_races.c`, `tests/rdmany/engine/test_verbs.c` |  |
 | `RDMANY_TEST_GLUE_EVENT_COUNT` | `rdmany/verbs/provider.c` | `tools/diag/rdmany_devtest.c` |
+| `RDMANY_TEST_HDR_LAYOUT` | `rdmany/engine/transport.c` |  |
+| `RDMANY_TEST_HDR_VERSION` | `rdmany/engine/transport.c` |  |
 | `RDMANY_TEST_NO_OPEN_BRINGUP` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
 | `RDMANY_TEST_NO_TAKEN` | `rdmany/engine/transport.c`, `tests/rdmany/verbs/scenarios.c` | `tools/diag/rdmany_devtest.c` |
 | `RDMANY_TEST_ON_LINK_LOSS` | `tests/rdmany/engine/test_verbs.c` |  |
 | `RDMANY_TEST_TIMER_SLACK_NS` | `tests/rdmany/engine/test_verbs.c` |  |
+| `RDMANY_TEST_WIN_ANYWHERE` | `rdmany/engine/backend_link.c` |  |
+| `RDMANY_TEST_WIN_KEEP_PEER` | `rdmany/engine/backend_link.c` |  |
 
-117 variables.
+121 variables.

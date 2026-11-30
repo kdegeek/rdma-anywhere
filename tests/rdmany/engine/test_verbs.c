@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1629,12 +1630,13 @@ static void policy_qp_stop(uint32_t qp_num, uint32_t peer_qpn, unsigned int wait
 }
 
 static unsigned int g_qp_told, g_qp_told_ms;
+static char g_qp_told_why[256];         /* the words of the last call (a scenario on one thread reads them) */
 
 static void policy_qp_note(uint32_t qp_num, uint32_t peer_qpn, unsigned int waited_ms, const char *why)
 {
 	(void)qp_num;
 	(void)peer_qpn;
-	(void)why;
+	snprintf(g_qp_told_why, sizeof(g_qp_told_why), "%s", why ? why : "");
 	__atomic_add_fetch(&g_qp_told, 1, __ATOMIC_RELAXED);
 	__atomic_store_n(&g_qp_told_ms, waited_ms, __ATOMIC_RELAXED);
 }
@@ -2562,6 +2564,489 @@ static void threads_side(uint32_t peer, int leader)
 static void sc_threads_a(void) { threads_side(2, 1); }
 static void sc_threads_b(void) { threads_side(1, 0); }
 
+/* ---- what a peer may write ------------------------------------------------------------------------- */
+
+/*
+ * A peer's writes land in this host's caller memory only where this host offered it the place of a message (a credit
+ * of direct placement), and only to the peer process it was offered to (backend_link.c, "What a peer may write"; docs
+ * section 14.8). In 0.1 a region that once held a receive in place stayed writable by the peer at any offset, by any
+ * later process of the peer's too, until it was deregistered. The peer here is the test's own process, which writes
+ * into the window where no credit says (rdmany_debug_qp_store) as a hostile peer would. A cable back end only: the card's
+ * window is hardware (the simulation's model of it maps the area for the peer). The engine's own build only (the
+ * debug entry points are not the provider's): elsewhere these scenarios say so and pass.
+ */
+#define WIN_REGION   (64u * 1024u)               /* the victim's region: its receives in place, the rest a pattern */
+#define WIN_PATTERN  0xA5
+#define WIN_SENTINEL 0x5EA77E57C0FFEE01ull       /* the writer's last store, into the victim's receive area */
+
+#ifndef main
+#include <fcntl.h>
+
+#include "rdmany/transport.h"
+extern int rdmany_debug_qp_area(struct ibv_qp *qp, void **area, size_t *area_len, uint64_t *bus);
+extern int rdmany_debug_qp_store(struct ibv_qp *qp, uint64_t off, const void *src, size_t n);
+
+/* At the writer: the window offset and capacity of the peer's credit number seq on its queue pair toward l, as the
+ * peer stored it in this end's memory (its outbound block here), once it is there. A credit of direct placement: its
+ * place is caller memory, beyond the receive area. */
+static void win_credit(struct link *l, uint64_t seq, uint64_t *off, uint32_t *cap)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, end = now_ms() + 10000;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	for (;;) {
+		for (unsigned s = 1; s <= RDMANY_NCHAN; s++) {
+			const uint8_t *slot = (const uint8_t *)area + s * RDMANY_SLOT_SIZE;
+			if (__atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) != RDMANY_CH_OPEN ||
+			    __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_DST_QPN), __ATOMIC_RELAXED) != l->qp->qp_num)
+				continue;
+			uint64_t v = __atomic_load_n((const uint64_t *)(const void *)(slot + RDMANY_CH_CRED + 8 * (seq % RDMANY_RING_LEN)),
+						     __ATOMIC_ACQUIRE);
+			if (!(v & RDMANY_CRED_VALID) || RDMANY_CRED_SEQ(v) != (seq & RDMANY_CRED_SEQ_MASK))
+				continue;
+			CHECK(!(v & RDMANY_CRED_EAGER) && RDMANY_CRED_OFF(v) >= len, "credit %llu is not one of direct placement "
+			      "(window offset 0x%llx, receive area %zu bytes)", (unsigned long long)seq,
+			      (unsigned long long)RDMANY_CRED_OFF(v), len);
+			*off = RDMANY_CRED_OFF(v);
+			*cap = RDMANY_CRED_CAP(v);
+			return;
+		}
+		CHECK(now_ms() < end, "no credit %llu from the peer after 10 s", (unsigned long long)seq);
+		nap_ms(1);
+	}
+}
+
+/* At the writer: n bytes of `byte` at window offset off of the peer, where no credit says. */
+static void win_store(struct link *l, uint64_t off, uint32_t n, uint8_t byte)
+{
+	uint8_t *b = malloc(n);
+
+	CHECK(b != NULL, "out of memory");
+	memset(b, byte, n);
+	CHECK(rdmany_debug_qp_store(l->qp, off, b, n) == 0, "a store at window offset 0x%llx", (unsigned long long)off);
+	free(b);
+}
+
+/* At the writer, after its other stores: the sentinel, at the end of the peer's receive area (its bounce arena, unused
+ * here), whose size is this end's. The peer applies a writer's stores in order: once it sees the sentinel, every store
+ * before it has been applied or dropped. */
+static void win_store_sentinel(struct link *l)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, s = WIN_SENTINEL;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	CHECK(rdmany_debug_qp_store(l->qp, len - 64, &s, sizeof(s)) == 0, "the sentinel");
+}
+
+/* At the victim, with no call into the library (its link's helper thread applies what comes): wait for the sentinel. */
+static void win_wait_sentinel(struct link *l, long tmo_ms)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, end = now_ms() + (uint64_t)tmo_ms;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	const uint64_t *s = (const uint64_t *)(const void *)((uint8_t *)area + len - 64);
+	while (__atomic_load_n(s, __ATOMIC_ACQUIRE) != WIN_SENTINEL) {
+		CHECK(now_ms() < end, "the writer's sentinel never came");
+		nap_ms(1);
+	}
+}
+
+/* The region's bytes from `from` on are still the pattern: nothing of a write dropped landed. */
+static void win_pattern_check(const uint8_t *buf, uint32_t from, uint32_t to, const char *who)
+{
+	for (uint32_t i = from; i < to; i++)
+		CHECK(buf[i] == WIN_PATTERN, "byte %u of the region was written by %s (0x%02x): a write landed where this end "
+		      "offered nothing", i, who, buf[i]);
+}
+
+/* The writes dropped since the last reset of the counter (rdmany_debug_helper_stats). */
+static uint64_t win_strays(int reset)
+{
+	struct rdmany_helper_stats st;
+
+	rdmany_debug_helper_stats(&st, reset);
+	return st.stray;
+}
+
+/*
+ * After a change of the peer's process. The victim, a server between clients: its region held a receive of the first
+ * process of port 2, completed, and holds a second one for it, never completed; then the victim makes no call into
+ * the library while that process leaves (in order, or killed) and another takes the port. The new process brings its
+ * window up with no queue pair of the victim's (any user of the peer's host can, at trust level 0) and writes into the
+ * place of either receive, elsewhere in the region, and a large store. Nothing lands, and each write is counted.
+ */
+#define WIN_SESSION_WRITES 4u
+
+static void win_session_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_EAGER", "0", 1);        /* a credit per receive, each in place */
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(WIN_REGION);
+	memset(buf, WIN_PATTERN, WIN_REGION);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, WIN_REGION, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 777 && same(buf, 777, 1),
+	      "the first process's message (status %d)", wc.status);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+	win_strays(1);                          /* counted from here */
+	oob_put("win-victim-ready", 1);
+	win_wait_sentinel(&l, 30000);
+	uint64_t strays = win_strays(0);
+	CHECK(same(buf, 777, 1), "the completed receive's message was overwritten by the next process of the peer: a write "
+	      "landed where this end offered nothing");
+	win_pattern_check(buf, 777, WIN_REGION, "the next process of the peer");
+	CHECK(strays >= WIN_SESSION_WRITES, "%llu writes counted as dropped, %u at least expected",
+	      (unsigned long long)strays, WIN_SESSION_WRITES);
+	oob_put("win-victim-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void win_session_b(int killed)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint64_t x1 = 0, x2 = 0;
+	uint32_t cap = 0;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 777, 1);
+	CHECK(post_send(&l, mr, buf, 777, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "first send (status %d)", wc.status);
+	oob_get("win-victim-ready", 20000);
+	win_credit(&l, 1, &x1, &cap);
+	win_credit(&l, 2, &x2, &cap);
+	CHECK(x2 == x1 + 4096 && cap == 4096, "the victim's two receives are not where expected (0x%llx, 0x%llx, %u bytes)",
+	      (unsigned long long)x1, (unsigned long long)x2, cap);
+	oob_put("win-x1", (uint32_t)x1);
+	if (killed) {
+		oob_put("win-a-gone", 1);
+		_exit(0);                       /* no close: as a process that dies */
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	oob_put("win-a-gone", 1);
+}
+
+static void win_session_c(void)
+{
+	struct host h;
+	struct link l;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	oob_get("win-a-gone", 20000);
+	nap_ms(300);                            /* after the first process of the port is gone */
+	uint64_t x1 = oob_get("win-x1", 1000);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(link_connect_to(&l, 0xBAD) == 0, "a window toward the victim, toward no queue pair of its");
+	win_store(&l, x1, 777, 0x11);           /* the place of the completed receive */
+	win_store(&l, x1 + 4096, 64, 0x22);     /* the place of the receive still posted for the first process */
+	win_store(&l, x1 + 8192, 64, 0x33);     /* elsewhere in the region */
+	win_store(&l, x1 + 16384, 32768, 0x44); /* a large store (raw frames where they are on) */
+	win_store_sentinel(&l);
+	oob_get("win-victim-done", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/* This process's stderr into a file of the scenario's directory while the engine speaks (RDMANY_DEBUG), so that its
+ * lines can be read back; a check that fails meanwhile is said on the real stderr when the process exits. */
+static int g_win_saved = -1;
+static char g_win_log[256];
+
+static void win_log_restore(void)
+{
+	if (g_win_saved < 0)
+		return;
+	fflush(stderr);
+	dup2(g_win_saved, 2);
+	close(g_win_saved);
+	g_win_saved = -1;
+}
+
+static void win_log_at_exit(void)
+{
+	char line[1024];
+	FILE *f;
+
+	if (g_win_saved < 0)
+		return;                         /* given back already: the scenario reached its checks */
+	win_log_restore();
+	if (!(f = fopen(g_win_log, "r")))
+		return;
+	while (fgets(line, sizeof(line), f))
+		if (strstr(line, "FAIL"))
+			fputs(line, stderr);
+	fclose(f);
+}
+
+static void win_log_to_file(void)
+{
+	snprintf(g_win_log, sizeof(g_win_log), "%s/win-log-%u", g_dir, g_port);
+	int fd = open(g_win_log, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	CHECK(fd >= 0, "%s", g_win_log);
+	fflush(stderr);
+	g_win_saved = dup(2);
+	CHECK(g_win_saved >= 0 && dup2(fd, 2) == 2, "stderr into %s", g_win_log);
+	close(fd);
+	atexit(win_log_at_exit);
+}
+
+/* Is there a line of the file that holds both pieces? */
+static int win_log_has(const char *a, const char *b)
+{
+	char line[2048];
+	FILE *f = fopen(g_win_log, "r");
+	int found = 0;
+
+	if (!f)
+		return 0;
+	while (!found && fgets(line, sizeof(line), f))
+		found = strstr(line, a) && strstr(line, b);
+	fclose(f);
+	return found;
+}
+
+/*
+ * In one session, after the receive completed. The victim's region held a receive of its peer's, completed, and holds
+ * a second one, open. The peer writes into the place of the completed one, elsewhere in the region, across the end of
+ * the open one, and a large store (raw frames where they are on); then it sends its next message as the credits say.
+ * The message lands whole in the open receive and nothing else lands; each write is counted, and the first is said
+ * under RDMANY_DEBUG with its window offset.
+ */
+#define WIN_STRAY_WRITES 4u
+#define WIN_RX2          49152u         /* the second receive's place in the region */
+
+static void win_stray_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char off[64];
+
+	setenv("RDMANY_EAGER", "0", 1);        /* a credit per receive, each in place */
+	setenv("RDMANY_DEBUG", "1", 1);
+	win_log_to_file();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(WIN_REGION);
+	memset(buf, WIN_PATTERN, WIN_REGION);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, WIN_REGION, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 777 && same(buf, 777, 1),
+	      "the peer's first message (status %d)", wc.status);
+	CHECK(post_recv(&l, mr, buf + WIN_RX2, 4096, 2) == 0, "post_recv");
+	win_strays(1);                          /* counted from here */
+	oob_put("win-victim-ready", 1);
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2,
+	      "the peer's second message (status %d)", wc.status);
+	uint64_t strays = win_strays(0);
+	win_log_restore();
+	CHECK(wc.byte_len == 1000 && same(buf + WIN_RX2, 1000, 2), "the peer's second message (%u bytes) is not what it sent",
+	      wc.byte_len);
+	CHECK(same(buf, 777, 1), "the completed receive's message was overwritten by its peer: a write landed where this "
+	      "end offered nothing");
+	win_pattern_check(buf, 777, WIN_RX2, "the peer");
+	win_pattern_check(buf, WIN_RX2 + 1000, WIN_REGION, "the peer");
+	CHECK(strays >= WIN_STRAY_WRITES, "%llu writes counted as dropped, %u at least expected", (unsigned long long)strays,
+	      WIN_STRAY_WRITES);
+	snprintf(off, sizeof(off), "window offset 0x%llx,", (unsigned long long)oob_get("win-x1", 1000));
+	CHECK(win_log_has("where none is open to it, dropped", off), "no line under RDMANY_DEBUG for the first write "
+	      "dropped (\"... where none is open to it, dropped: %s ...\")", off);
+	oob_put("win-victim-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void win_stray_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint64_t x1 = 0, x2 = 0;
+	uint32_t cap = 0;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 777, 1);
+	CHECK(post_send(&l, mr, buf, 777, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "first send (status %d)", wc.status);
+	oob_get("win-victim-ready", 20000);
+	win_credit(&l, 1, &x1, &cap);
+	win_credit(&l, 2, &x2, &cap);
+	CHECK(x2 == x1 + WIN_RX2 && cap == 4096, "the victim's two receives are not where expected (0x%llx, 0x%llx, %u bytes)",
+	      (unsigned long long)x1, (unsigned long long)x2, cap);
+	oob_put("win-x1", (uint32_t)x1);
+	win_store(&l, x1, 777, 0x11);           /* the place of the completed receive (said under RDMANY_DEBUG) */
+	win_store(&l, x1 + 8192, 64, 0x33);     /* elsewhere in the region */
+	win_store(&l, x2 + 4096 - 32, 64, 0x55);/* across the end of the open receive */
+	win_store(&l, x1 + 12288, 32768, 0x44); /* a large store */
+	fill(buf, 1000, 2);
+	CHECK(post_send(&l, mr, buf, 1000, 2) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "second send (status %d)", wc.status);
+	oob_get("win-victim-done", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * Messages that a peer writes where it was offered them land whole, and nothing of them is counted as dropped. Two
+ * queue pairs between the same two ends, their receives in place in one region (eight posted on each); messages of 64
+ * bytes to 70 KB from two threads, each message in two stores (two entries), so that a store of one thread falls
+ * between the two of the other's (backend_link.c, tb_open_find: a place is looked up by its first byte, then among all).
+ */
+#define WIN_LEGIT_SLOT  (72u * 1024u)
+#define WIN_LEGIT_DEPTH 8u
+#define WIN_LEGIT_MSGS  1500u
+
+static uint32_t win_legit_len(uint32_t q, uint32_t i)
+{
+	return 64u + (i * 7919u + q * 104729u) % 70000u;
+}
+
+static void win_legit_a(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_wc wc;
+	uint32_t got[2] = { 0, 0 };
+
+	host_open(&h);
+	uint8_t *buf = page_alloc(2 * WIN_LEGIT_DEPTH * WIN_LEGIT_SLOT);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * WIN_LEGIT_DEPTH * WIN_LEGIT_SLOT, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t q = 0; q < 2; q++) {
+		link_create(&l[q], &h, 2, 4, WIN_LEGIT_DEPTH, 2 * WIN_LEGIT_DEPTH + 4);
+		for (uint32_t k = 0; k < WIN_LEGIT_DEPTH; k++)
+			CHECK(post_recv(&l[q], mr, buf + (q * WIN_LEGIT_DEPTH + k) * WIN_LEGIT_SLOT, WIN_LEGIT_SLOT, k) == 0,
+			      "post_recv");
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect %u", q);
+	}
+	win_strays(1);                          /* counted from here: nothing before the peer's traffic */
+	uint64_t end = now_ms() + 60000;
+	while (got[0] < WIN_LEGIT_MSGS || got[1] < WIN_LEGIT_MSGS) {
+		for (uint32_t q = 0; q < 2; q++) {
+			if (got[q] == WIN_LEGIT_MSGS || ibv_poll_cq(l[q].cq, 1, &wc) != 1)
+				continue;
+			uint32_t i = got[q]++, k = i % WIN_LEGIT_DEPTH, len = win_legit_len(q, i);
+			uint8_t *slot = buf + (q * WIN_LEGIT_DEPTH + k) * WIN_LEGIT_SLOT;
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV && wc.wr_id == k,
+			      "queue pair %u, message %u: status %d, wr_id %llu", q, i, wc.status, (unsigned long long)wc.wr_id);
+			CHECK(wc.byte_len == len && same(slot, len, q * 100000u + i), "queue pair %u, message %u (%u bytes): the "
+			      "payload is not what was sent", q, i, len);
+			CHECK(post_recv(&l[q], mr, slot, WIN_LEGIT_SLOT, k) == 0, "post_recv");
+		}
+		CHECK(now_ms() < end, "%u and %u messages of %u after 60 s", got[0], got[1], WIN_LEGIT_MSGS);
+	}
+	uint64_t strays = win_strays(0);
+	CHECK(strays == 0, "%llu writes of the peer's were dropped in the middle of its legitimate traffic",
+	      (unsigned long long)strays);
+	oob_put("win-legit-done", 1);
+	for (uint32_t q = 0; q < 2; q++)
+		link_destroy(&l[q]);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+struct win_sender {
+	struct link *l;
+	struct ibv_mr *mr;
+	uint8_t *buf;
+	uint32_t q;
+};
+
+static void *win_legit_send(void *arg)
+{
+	struct win_sender *s = arg;
+	struct ibv_wc wc;
+
+	for (uint32_t i = 0; i < WIN_LEGIT_MSGS; i++) {
+		uint32_t len = win_legit_len(s->q, i);
+		fill(s->buf, len, s->q * 100000u + i);
+		CHECK(post_send2(s->l, s->mr, s->buf, len, i, len / 2) == 0, "post_send");
+		CHECK(poll_one(s->l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND,
+		      "queue pair %u, send %u (status %d)", s->q, i, wc.status);
+	}
+	return NULL;
+}
+
+static void win_legit_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct win_sender s[2];
+	pthread_t tid[2];
+
+	host_open(&h);
+	uint8_t *buf = page_alloc(2 * WIN_LEGIT_SLOT);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * WIN_LEGIT_SLOT, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t q = 0; q < 2; q++) {
+		link_create(&l[q], &h, 1, 4, 4, 16);
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect %u", q);
+		s[q] = (struct win_sender){ &l[q], mr, buf + q * WIN_LEGIT_SLOT, q };
+	}
+	for (uint32_t q = 0; q < 2; q++)
+		pthread_create(&tid[q], NULL, win_legit_send, &s[q]);
+	for (uint32_t q = 0; q < 2; q++)
+		pthread_join(tid[q], NULL);
+	oob_get("win-legit-done", 60000);
+	for (uint32_t q = 0; q < 2; q++)
+		link_destroy(&l[q]);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+#else
+/* through the provider: the debug entry points are the engine's own */
+static void win_skip(void)
+{
+	printf("  (what a peer may write: the engine's own build only)\n");
+}
+
+static void win_session_a(void) { win_skip(); }
+static void win_session_b(int killed) { (void)killed; }
+static void win_session_c(void) { }
+static void win_stray_a(void) { win_skip(); }
+static void win_stray_b(void) { }
+static void win_legit_a(void) { win_skip(); }
+static void win_legit_b(void) { }
+#endif
+
+static void sc_win_session_a(void) { win_session_a(); }
+static void sc_win_session_b(void) { win_session_b(0); }
+static void sc_win_session_killed_b(void) { win_session_b(1); }
+static void sc_win_session_c(void) { win_session_c(); }
+static void sc_win_stray_a(void) { win_stray_a(); }
+static void sc_win_stray_b(void) { win_stray_b(); }
+static void sc_win_legit_a(void) { win_legit_a(); }
+static void sc_win_legit_b(void) { win_legit_b(); }
+
 /* The ports of the scenario's fabric (RDMANY_SIM_GROUP), at most 3. */
 static int group_ports(uint32_t *ports)
 {
@@ -3209,6 +3694,382 @@ static void sc_ring_kill_relay_again(void)
 	rdmany_route_release();
 }
 
+/* ---- scale: limits that must hold or fail loudly (prefix scale-) ----------------------------------------------
+ *
+ * Engine scenarios only: they reach the transport and the route layer directly, which a program built against the
+ * provider cannot (tests/rdmany/verbs/scenarios.c includes this file; there they fail at once, and they are not
+ * in its list). */
+
+#ifndef main
+#include "rdmany/ctlpage.h"
+#include "rdmany/glue.h"
+#include "rdmany/transport.h"
+
+/* A backend with a control page and nothing behind it: a node with no peer slot, which records what the transport
+ * writes into its HOST_STATE register, in memory shared with the scenario's process (0x100 | the value last written,
+ * per node). */
+#define SCALE_FAKE_NODES 40
+static uint32_t *g_fake_host_state;
+
+static int fake_open(const char *spec, struct rdmany_ep **out)
+{
+	struct rdmany_ep *ep = calloc(1, sizeof(*ep));
+
+	if (!ep)
+		return -ENOMEM;
+	snprintf(ep->info.spec, sizeof(ep->info.spec), "%s", spec);
+	ep->info.bar_size = 1u << 21;
+	ep->info.dma_page = 4096;
+	*out = ep;
+	return 0;
+}
+
+static void fake_close(struct rdmany_ep *ep)
+{
+	free(ep);
+}
+
+static int fake_ctl_read32(struct rdmany_ep *ep, uint32_t off, uint32_t *v)
+{
+	switch (off) {
+	case RDMANY_CTL_MAGIC: *v = RDMANY_CTL_MAGIC_VALUE; break;
+	case RDMANY_CTL_VERSION: *v = RDMANY_CTL_VERSION_VALUE; break;
+	case RDMANY_CTL_PORT: *v = (uint32_t)atoi(ep->info.spec) & 0xFF; break;
+	case RDMANY_CTL_GENERATION: *v = 1; break;
+	case RDMANY_CTL_LAYOUT: *v = 20u | (0u << 8) | (14u << 16); break;    /* window 2^20, no peer slot, block 2^14 */
+	default: *v = 0; break;
+	}
+	return 0;
+}
+
+static int fake_ctl_write32(struct rdmany_ep *ep, uint32_t off, uint32_t v)
+{
+	int i = atoi(ep->info.spec);
+
+	if (off == RDMANY_CTL_HOST_STATE && g_fake_host_state && i >= 0 && i < SCALE_FAKE_NODES)
+		__atomic_store_n(&g_fake_host_state[i], 0x100u | v, __ATOMIC_RELAXED);
+	return 0;
+}
+
+static const struct rdmany_backend_ops fake_ops = {
+	.name = "scale-fake", .open = fake_open, .close = fake_close,
+	.ctl_read32 = fake_ctl_read32, .ctl_write32 = fake_ctl_write32,
+};
+#endif
+
+/* A process that opens many nodes and exits without closing them: the exit handler detaches every one (its
+ * HOST_STATE written 0, its peers told and its registrations withdrawn). A table of sixteen used to leave the
+ * seventeenth and later attached, without a word. */
+static void sc_scale_nodes_exit(void)
+{
+#ifdef main
+	CHECK(0, "an engine scenario: it does not run through the provider");
+#else
+	uint32_t *st = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	int status = 0;
+	unsigned attached = 0, detached = 0;
+
+	CHECK(st != MAP_FAILED, "mmap");
+	pid_t pid = fork();
+	CHECK(pid >= 0, "fork");
+	if (pid == 0) {
+		g_fake_host_state = st;
+		for (int i = 0; i < SCALE_FAKE_NODES; i++) {
+			char spec[16];
+			struct rdmany_node *n = NULL;
+
+			snprintf(spec, sizeof(spec), "%d", i);
+			CHECK(rdmany_node_open(&fake_ops, spec, &n) == 0, "node %d does not open", i);
+		}
+		exit(0);                        /* the nodes left open: the transport's exit handler must detach them */
+	}
+	CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, "the opener failed");
+	for (int i = 0; i < SCALE_FAKE_NODES; i++) {
+		uint32_t v = __atomic_load_n(&st[i], __ATOMIC_RELAXED);
+		attached += v != 0;
+		detached += v == 0x100u;
+	}
+	CHECK(attached == SCALE_FAKE_NODES, "%u of %u nodes were attached", attached, SCALE_FAKE_NODES);
+	CHECK(detached == SCALE_FAKE_NODES, "%u of %u nodes left open were detached at exit", detached, SCALE_FAKE_NODES);
+	munmap(st, 4096);
+#endif
+}
+
+/*
+ * scale-header-version, scale-header-layout: port 2's library is of another release (the scenario's
+ * RDMANY_TEST_HDR_VERSION or RDMANY_TEST_HDR_LAYOUT makes it write and accept another version or layout word).
+ * Each end refuses the other, never misreads it: a send fails instead of completing or waiting, and the policy is
+ * told once, with words that name both values (under abort the process stops there; under error the hook is told
+ * once; unset, the engine alone, the send fails all the same). Port 1 binds first, so that port 2 finds 1's
+ * header at its own binding and refuses before writing anything; 1 finds 2's header at its send. Port 2 sends
+ * only once 1 is done, so that what 1 meets does not depend on 2's end. Before the readers checked the two
+ * words, the send succeeded.
+ */
+static void header_refused_side(const char *ours, const char *theirs)
+{
+#ifdef main
+	(void)ours;
+	(void)theirs;
+	CHECK(0, "an engine scenario: it does not run through the provider");
+#else
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char key[64];
+	uint32_t peer = g_port == 1 ? 2 : 1;
+
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, peer, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 2048, 2048, 2) == 0, "post_recv");
+	if (g_port == 2) {
+		key2(key, sizeof(key), "qpn", g_port, peer, 0);
+		oob_put(key, l.qp->qp_num);
+		oob_get("hdr-bound-1", 20000);
+		nap_ms(50);                     /* 1's header applied in this end's memory (a cable's helper: 1 ms) */
+	}
+	CHECK(link_connect(&l, 0) == 0, "the binding itself succeeds: the refusal is the channel's");
+	if (g_port == 1) {
+		oob_put("hdr-bound-1", 1);
+		oob_get("hdr-bound-2", 20000);
+		nap_ms(50);
+	} else {
+		oob_put("hdr-bound-2", 1);
+		oob_get(policy_abort() ? "qp-failed-1" : "hdr-done-1", 20000);
+	}
+	if (policy_abort())
+		policy_stop_expected();
+	fill(buf, 100, 1);
+	CHECK(post_send(&l, mr, buf, 100, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1, "no completion in 10 s: a send toward a peer of another release must fail");
+	CHECK(wc.status != IBV_WC_SUCCESS && wc.wr_id == 1, "a send toward a peer of another release: status %d, wr_id %llu",
+	      wc.status, (unsigned long long)wc.wr_id);
+	policy_told_check(1, 0);
+	if (policy_error())
+		CHECK(strstr(g_qp_told_why, "another release") && strstr(g_qp_told_why, ours) &&
+		      strstr(g_qp_told_why, theirs), "the policy was told \"%s\", not both values (%s, %s)", g_qp_told_why,
+		      ours, theirs);
+	if (g_port == 1)
+		oob_put("hdr-done-1", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+#endif
+}
+
+static void sc_scale_hdr_version(void)
+{
+	header_refused_side(g_port == 1 ? "version 1" : "version 2", g_port == 1 ? "version 2" : "version 1");
+}
+
+static void sc_scale_hdr_layout(void)
+{
+	header_refused_side(g_port == 1 ? "0x0000077c" : "0x0000087c", g_port == 1 ? "0x0000087c" : "0x0000077c");
+}
+
+/* The route layer's members (RDMANY_NODES): forty nodes, this one among them, give a virtual link per cable to each
+ * of the 39 others (a table of sixteen kept fifteen, the rest dropped without a word); a list with an entry that is
+ * no node number is refused with a line, not read as far as it goes. The links are only listed, not opened. */
+static void sc_scale_route_nodes(void)
+{
+#ifdef main
+	CHECK(0, "an engine scenario: it does not run through the provider");
+#else
+	static char specs[512][RDMANY_SPEC_MAX];
+	char env[256], nodes[256];
+	int len = 0, n, seen40 = 0, seen17 = 0;
+
+	snprintf(env, sizeof(env), "%s:10,11", g_dir);           /* two cables */
+	setenv("RDMANY_SIM", env, 1);
+	setenv("RDMANY_NODE", "1", 1);
+	for (int k = 1; k <= 40; k++)
+		len += snprintf(nodes + len, sizeof(nodes) - (size_t)len, "%s%d", k > 1 ? "," : "", k);
+	setenv("RDMANY_NODES", nodes, 1);
+	n = rdmany_backend_sim_route.enumerate(specs, 512);
+	CHECK(n == 2 * 39, "%d virtual links listed for two cables and 39 other nodes, not 78", n);
+	for (int i = 0; i < n; i++) {
+		seen40 += !strcmp(specs[i], "c0n40") || !strcmp(specs[i], "c1n40");
+		seen17 += !strcmp(specs[i], "c0n17") || !strcmp(specs[i], "c1n17");
+	}
+	CHECK(seen40 == 2 && seen17 == 2, "nodes 17 and 40 are not listed on both cables");
+	/* an entry that is not a node number: nothing listed (and a line), where the list used to be read up to it */
+	setenv("RDMANY_NODES", "1,2,300,4", 1);
+	CHECK(rdmany_backend_sim_route.enumerate(specs, 512) == 0, "a list with node 300 must be refused");
+	setenv("RDMANY_NODES", "1,2,x,4", 1);
+	CHECK(rdmany_backend_sim_route.enumerate(specs, 512) == 0, "a list with 'x' must be refused");
+	/* repeated numbers and this node's own are left out without a word, as before */
+	setenv("RDMANY_NODES", "1,2,2,3,1", 1);
+	CHECK(rdmany_backend_sim_route.enumerate(specs, 512) == 2 * 2, "nodes 2 and 3 on two cables");
+#endif
+}
+
+/*
+ * scale-peer-slots: twenty endpoints on one write window (the simulation's control page announces 19 peer slots
+ * each; the library took at most 7). Port 1 binds one queue pair to each of the 19 others, all of them endpoints of
+ * the second process (19 devices in one process: the engine's own list held 16). Every pair carries a message each
+ * way, payload checked.
+ */
+#define SLOTS_N 20
+static void sc_scale_slots_a(void)
+{
+	struct host h;
+	struct link l[SLOTS_N - 1];
+	struct ibv_wc wc;
+	uint8_t *buf = page_alloc((SLOTS_N - 1) * 8192);
+
+	host_open(&h);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (SLOTS_N - 1) * 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		link_create(&l[i], &h, (uint32_t)(i + 2), 4, 4, 8);
+		CHECK(post_recv(&l[i], mr, buf + 8192 * i + 4096, 4096, 2) == 0, "post_recv toward port %d", i + 2);
+	}
+	for (int i = 0; i < SLOTS_N - 1; i++)
+		CHECK(link_connect(&l[i], 0) == 0, "binding toward port %d (peer slot %d)", i + 2, i);
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		fill(buf + 8192 * i, 300, 1000u + (uint32_t)i);
+		CHECK(post_send(&l[i], mr, buf + 8192 * i, 300, 1) == 0, "post_send toward port %d", i + 2);
+	}
+	for (int i = 0; i < SLOTS_N - 1; i++)
+		for (int k = 0; k < 2; k++) {
+			CHECK(poll_one(&l[i], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "port %d: completion %d, status %d",
+			      i + 2, k, wc.status);
+			if (wc.wr_id == 2)
+				CHECK(wc.byte_len == 300 && same(buf + 8192 * i + 4096, 300, 2000u + (uint32_t)i),
+				      "the message from port %d", i + 2);
+		}
+	oob_put("slots-done-1", 1);
+	oob_get("slots-done-2", 20000);
+	for (int i = 0; i < SLOTS_N - 1; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_scale_slots_b(void)
+{
+	char env[256];
+	int len = snprintf(env, sizeof(env), "%s:", g_dir), n = 0;
+	struct host h[SLOTS_N - 1];
+	struct link l[SLOTS_N - 1];
+	struct ibv_mr *mr[SLOTS_N - 1];
+	struct ibv_wc wc;
+	uint8_t *buf = page_alloc((SLOTS_N - 1) * 8192);
+
+	for (int p = 2; p <= SLOTS_N; p++)
+		len += snprintf(env + len, sizeof(env) - (size_t)len, "%s%d", p > 2 ? "," : "", p);
+	setenv("RDMANY_SIM", env, 1);          /* this process owns ports 2 to 20 */
+	struct ibv_device **list = ibv_get_device_list(&n);
+	CHECK(list && n == SLOTS_N - 1, "%d devices listed for the %d ports of this process", n, SLOTS_N - 1);
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		struct ibv_port_attr pa;
+
+		g_port = (uint32_t)(i + 2);
+		h[i].ctx = ibv_open_device(list[i]);
+		CHECK(h[i].ctx != NULL, "open %s: %s", ibv_get_device_name(list[i]), strerror(errno));
+		h[i].pd = ibv_alloc_pd(h[i].ctx);
+		CHECK(ibv_query_port(h[i].ctx, 1, &pa) == 0 && pa.lid == g_port + 1, "device %d is not port %u", i, g_port);
+		CHECK(ibv_query_gid(h[i].ctx, 1, 1, &h[i].gid) == 0, "query_gid");
+		mr[i] = ibv_reg_mr(h[i].pd, buf + 8192 * i, 8192, IBV_ACCESS_LOCAL_WRITE);
+		link_create(&l[i], &h[i], 1, 4, 4, 8);
+		CHECK(post_recv(&l[i], mr[i], buf + 8192 * i + 4096, 4096, 2) == 0, "post_recv");
+	}
+	ibv_free_device_list(list);
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		g_port = (uint32_t)(i + 2);
+		CHECK(link_connect(&l[i], 0) == 0, "binding of port %u toward port 1", g_port);
+	}
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		fill(buf + 8192 * i, 300, 2000u + (uint32_t)i);
+		CHECK(post_send(&l[i], mr[i], buf + 8192 * i, 300, 1) == 0, "post_send");
+	}
+	for (int i = 0; i < SLOTS_N - 1; i++)
+		for (int k = 0; k < 2; k++) {
+			g_port = (uint32_t)(i + 2);
+			CHECK(poll_one(&l[i], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "completion %d, status %d", k,
+			      wc.status);
+			if (wc.wr_id == 2)
+				CHECK(wc.byte_len == 300 && same(buf + 8192 * i + 4096, 300, 1000u + (uint32_t)i),
+				      "the message from port 1");
+		}
+	g_port = 2;
+	oob_put("slots-done-2", 1);
+	oob_get("slots-done-1", 20000);
+	for (int i = 0; i < SLOTS_N - 1; i++) {
+		link_destroy(&l[i]);
+		ibv_dereg_mr(mr[i]);
+		host_close(&h[i]);
+	}
+}
+
+/* scale-max-qp: the device's max_qp is what it holds: exactly that many queue pairs are made, the next is refused with
+ * ENOMEM, and one destroyed makes room for one more. Through the provider the kernel's record holds it (the module's
+ * RDMANY_TB_MAX_QP, device-wide: run alone on the device). Before, the engine reported 7 and made any number, and the
+ * module reported 1,024 and made any number. */
+static void sc_scale_max_qp(void)
+{
+	struct host h;
+	struct ibv_device_attr da;
+	struct ibv_qp_init_attr init;
+	struct ibv_qp **qps;
+	int n = 0;
+
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0 && da.max_qp > 0, "query_device");
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	CHECK(cq != NULL, "create_cq");
+	qps = calloc((size_t)da.max_qp + 64, sizeof(*qps));
+	CHECK(qps != NULL, "out of memory");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = cq;
+	init.recv_cq = cq;
+	init.cap.max_send_wr = 1;
+	init.cap.max_recv_wr = 1;
+	init.cap.max_send_sge = 1;
+	init.cap.max_recv_sge = 1;
+	init.qp_type = IBV_QPT_UC;
+	errno = 0;
+	while (n < da.max_qp + 64 && (qps[n] = ibv_create_qp(h.pd, &init)) != NULL)
+		n++;
+	CHECK(n == da.max_qp, "%d queue pairs made on a device whose max_qp is %d", n, da.max_qp);
+	CHECK(errno == ENOMEM, "the queue pair past max_qp: errno %d (%s), not ENOMEM", errno, strerror(errno));
+	CHECK(ibv_destroy_qp(qps[n - 1]) == 0, "destroy_qp");
+	CHECK((qps[n - 1] = ibv_create_qp(h.pd, &init)) != NULL, "a queue pair destroyed must make room: %s", strerror(errno));
+	for (int i = 0; i < n; i++)
+		CHECK(ibv_destroy_qp(qps[i]) == 0, "destroy_qp %d", i);
+	free(qps);
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+/* scale-devices: a glue adds devices (one per cable position, one per routed peer: provider.c) far past the sixteen
+ * the table held, and a full table refuses the next one (with a line) instead of handing out nothing silently. */
+static void sc_scale_devices(void)
+{
+#ifdef main
+	CHECK(0, "an engine scenario: it does not run through the provider");
+#else
+	static struct ibv_device *devs[1000];
+	int n = 0;
+
+	for (; n < 1000; n++) {
+		char name[32];
+
+		snprintf(name, sizeof(name), "scale%d", n);
+		if (!(devs[n] = rdmany_verbs_device_add(&rdmany_backend_shm, "1", name)))
+			break;
+	}
+	CHECK(n >= 32 + 256 && n < 1000, "%d devices added: at least 288 must fit (32 cable positions and 256 routed "
+	      "peers), and a full table must refuse", n);
+	for (int i = 0; i < n; i++)
+		rdmany_verbs_device_del(devs[i]);
+	CHECK((devs[0] = rdmany_verbs_device_add(&rdmany_backend_shm, "1", "scale-again")) != NULL, "the table must have room again");
+	rdmany_verbs_device_del(devs[0]);
+#endif
+}
+
 /* ---- runner -------------------------------------------------------------------------------- */
 
 struct proc {
@@ -3298,6 +4159,15 @@ static const struct scenario scenarios[] = {
 	  { { 1, sc_quiet_silence_a }, { 2, sc_quiet_silence_b } } },
 	{ "raw-hello-lookalike", "1,2", "RDMANY_LINK_ZC=4", SC_CABLE | SC_NAMED,
 	  { { 1, sc_lookalike_a }, { 2, sc_lookalike_b } } },
+	/* what a peer may write (see there): a later process of the peer, after the first one left in order or was killed */
+	{ "win-session", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_win_session_a }, { 2, sc_win_session_b }, { 2, sc_win_session_c } } },
+	{ "win-session-killed", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_win_session_a }, { 2, sc_win_session_killed_b }, { 2, sc_win_session_c } } },
+	/* the same peer, into a receive's place after it completed, and around the one open */
+	{ "win-stray", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_stray_a }, { 2, sc_win_stray_b } } },
+	/* a peer's messages where it was offered them: whole, nothing dropped */
+	{ "win-legit", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_legit_a }, { 2, sc_win_legit_b } } },
 	{ "reliable", "1,2", NULL, 0, { { 1, sc_reliable_a }, { 2, sc_reliable_b } } },
 	/* port 2's library as an older one: it does not announce that it acknowledges */
 	{ "reliable-old-peer", "1,2", "RDMANY_TEST_NO_TAKEN=2", 0, { { 1, sc_reliable_old_a }, { 2, sc_reliable_old_b } } },
@@ -3329,6 +4199,18 @@ static const struct scenario scenarios[] = {
 	  { { 1, sc_ring_beacons }, { 2, sc_ring_beacons }, { 3, sc_ring_beacons }, { 4, sc_ring_beacons } } },
 	{ "ring-relay-killed", "11,20,21,30,31,10", NULL, SC_NAMED,
 	  { { 1, sc_ring_kill_end }, { 3, sc_ring_kill_end }, { 2, sc_ring_kill_relay }, { 2, sc_ring_kill_relay_again } } },
+	/* scale: limits that must hold or fail loudly (engine only; run once by run.sh, whatever the backend) */
+	{ "scale-nodes-detached-at-exit", "1", NULL, SC_NAMED, { { 1, sc_scale_nodes_exit } } },
+	/* port 2 as another release of the library: another header version, another layout (eight channel slots) */
+	{ "scale-header-version", "1,2", "RDMANY_TEST_HDR_VERSION=2:2", SC_NAMED,
+	  { { 1, sc_scale_hdr_version }, { 2, sc_scale_hdr_version } } },
+	{ "scale-header-layout", "1,2", "RDMANY_TEST_HDR_LAYOUT=2:0x87c", SC_NAMED,
+	  { { 1, sc_scale_hdr_layout }, { 2, sc_scale_hdr_layout } } },
+	{ "scale-route-nodes", "10,20,11,21", NULL, SC_NAMED, { { 1, sc_scale_route_nodes } } },
+	{ "scale-peer-slots", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20", "RDMANY_SIM_WINDOW_LOG2=20", SC_NAMED,
+	  { { 1, sc_scale_slots_a }, { 2, sc_scale_slots_b } } },
+	{ "scale-devices", "1", NULL, SC_NAMED, { { 1, sc_scale_devices } } },
+	{ "scale-max-qp", "1,2", NULL, SC_NAMED, { { 1, sc_scale_max_qp } } },
 };
 
 /* A process of the scenario ended. 1: it had said that its policy would stop it (policy_stop_expected) and it ended

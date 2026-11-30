@@ -184,6 +184,7 @@ struct rdmany_pos {
 	uint8_t gid[RDMANY_GIDS][16];
 	char name[IBV_SYSFS_NAME_MAX];
 	char spec[16];			/* the link's name for the cable: "<index>", or the simulated port */
+	unsigned int nqps;		/* queue pairs made on this device in this process (RDMANY_MAX_QP); g_obj_lock's */
 };
 
 static pthread_mutex_t g_pos_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -751,6 +752,7 @@ struct rdmany_obj {
 	int sq_sig_all;
 	struct ibv_qp_cap cap;
 	struct ibv_qp_attr attr;	/* what was set, for query */
+	struct rdmany_pos *pos;		/* the device whose count of queue pairs this one holds */
 };
 
 /*
@@ -1076,6 +1078,7 @@ int rdmany_sys_cq_waits_for_acks(void)
 int rdmany_sys_create_qp(struct ibv_pd *pd, struct ibv_qp *qp, struct ibv_qp_init_attr *attr, uint32_t qpn)
 {
 	struct rdmany_obj *p, *s, *r, *o = NULL;
+	struct rdmany_pos *pos;
 	uint32_t h = 0;
 	int ret = 0;
 
@@ -1091,15 +1094,23 @@ int rdmany_sys_create_qp(struct ibv_pd *pd, struct ibv_qp *qp, struct ibv_qp_ini
 	 * found */
 	if (attr->send_cq->context != pd->context || attr->recv_cq->context != pd->context)
 		return EINVAL;
+	/* max_qp holds, as the module holds it on Linux (device-wide there; here, the device in this process, which has
+	 * no kernel record): the query reports RDMANY_MAX_QP, and the next queue pair is refused with ENOMEM */
+	pos = dev_pos(pd->context->device);
 	pthread_mutex_lock(&g_obj_lock);
 	p = obj_at(pd->handle, RDMANY_OBJ_PD, pd);
 	s = obj_at(attr->send_cq->handle, RDMANY_OBJ_CQ, attr->send_cq);
 	r = obj_at(attr->recv_cq->handle, RDMANY_OBJ_CQ, attr->recv_cq);
 	if (!p || !s || !r) {
 		ret = EINVAL;
+	} else if (pos && pos->nqps >= RDMANY_MAX_QP) {
+		ret = ENOMEM;
 	} else if (!(o = obj_new(RDMANY_OBJ_QP, qp, &h))) {
 		ret = ENOMEM;
 	} else {
+		o->pos = pos;
+		if (pos)
+			pos->nqps++;
 		o->state = IBV_QPS_RESET;
 		o->type = attr->qp_type;
 		o->sq_sig_all = attr->sq_sig_all;
@@ -1375,6 +1386,8 @@ int rdmany_sys_destroy_qp(struct ibv_qp *qp)
 		use_drop(o->pd, RDMANY_OBJ_PD);
 		use_drop(o->scq, RDMANY_OBJ_CQ);
 		use_drop(o->rcq, RDMANY_OBJ_CQ);
+		if (o->pos)
+			o->pos->nqps--;
 		obj_free(qp->handle);
 	}
 	pthread_mutex_unlock(&g_obj_lock);

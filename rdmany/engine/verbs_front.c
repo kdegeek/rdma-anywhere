@@ -40,8 +40,16 @@
 #include "rdmany/glue.h"
 #include "rdmany/transport.h"
 
-#define RDMANY_VERBS_MAX_DEVS   16
+/* Devices of one process: the engine's own list and a glue's (provider.c adds one per cable position or join it
+ * holds, and one per routed peer it reaches, up to RDMANY_MAX_FAR = 256 of those): room for both, with a margin.
+ * A full table refuses the next device with a line (rdmany_verbs_device_add), never silently. */
+#define RDMANY_VERBS_MAX_DEVS   512
 #define RDMANY_VERBS_MAX_MRS    16384
+/* Queue pairs of one device in one process: the figure query_device reports and ibv_create_qp holds (ENOMEM past
+ * it), the same as the Linux module's (RDMANY_TB_MAX_QP) and the Darwin seam's. How many of them one process
+ * connects to one peer is the format's own limit (RDMANY_NCHAN), refused at ready-to-receive: verbs has no figure for
+ * it. */
+#define RDMANY_VERBS_MAX_QP     1024
 #define RDMANY_VERBS_MAX_INLINE 256
 #define RDMANY_VERBS_NOTE_MIN   16384           /* sends from this size on may leave straight from their region (zero copy) */
 #define RDMANY_VERBS_MAX_WR     4096
@@ -57,6 +65,7 @@ struct rdmany_verbs_dev {
 	struct rdmany_node *node;
 	struct rdmany_node_info info;
 	int opens;
+	unsigned nqps;                /* queue pairs made on the device and not destroyed (RDMANY_VERBS_MAX_QP); the lock's */
 	uint32_t next_qpn;
 	unsigned mr_hint;
 	struct ibv_mr *mrs[RDMANY_VERBS_MAX_MRS];
@@ -133,8 +142,30 @@ struct rdmany_verbs_qp {
 	struct rdmany_verbs_qp *next_send, *next_recv;
 };
 
-static struct rdmany_verbs_dev g_devs[RDMANY_VERBS_MAX_DEVS];
+/* Entries are allocated when first taken and never freed (a freed one is taken again): a device holds its table of
+ * regions (128 KiB), so a table of 512 devices in place would weigh 64 MiB in every process. The pointers are
+ * stored under g_add_lock and read with acquire loads anywhere (dev_ours). */
+static struct rdmany_verbs_dev *g_devs[RDMANY_VERBS_MAX_DEVS];
 static int g_ndevs;
+
+/* Entry i, allocated if it never was. g_add_lock held. NULL without memory. */
+static struct rdmany_verbs_dev *dev_at(int i)
+{
+	struct rdmany_verbs_dev *d = g_devs[i];
+
+	if (!d && (d = calloc(1, sizeof(*d))))
+		__atomic_store_n(&g_devs[i], d, __ATOMIC_RELEASE);
+	return d;
+}
+
+/* Is d one of the table's entries (a device this engine handed out)? Any thread. */
+static int dev_ours(const struct rdmany_verbs_dev *d)
+{
+	for (int i = 0; d && i < RDMANY_VERBS_MAX_DEVS; i++)
+		if (__atomic_load_n(&g_devs[i], __ATOMIC_ACQUIRE) == d)
+			return 1;
+	return 0;
+}
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 
 static void spin_lock(atomic_flag *f)
@@ -189,12 +220,17 @@ static pthread_mutex_t g_add_lock = PTHREAD_MUTEX_INITIALIZER;
 static void devices_init(void)
 {
 	const struct rdmany_backend_ops *ops = rdmany_backend_default();
-	char specs[RDMANY_VERBS_MAX_DEVS][RDMANY_SPEC_MAX];
-	int n = ops->enumerate(specs, RDMANY_VERBS_MAX_DEVS), i;
+	char (*specs)[RDMANY_SPEC_MAX] = calloc(RDMANY_VERBS_MAX_DEVS, RDMANY_SPEC_MAX);     /* 32 KiB: not on a caller's stack */
+	int n = specs ? ops->enumerate(specs, RDMANY_VERBS_MAX_DEVS) : 0, i;
 
+	if (!specs)
+		fprintf(stderr, "rdmany: no memory for the list of devices\n");
 	pthread_mutex_lock(&g_add_lock);
-	for (i = 0; i < n && !g_devs[i].ops; i++) {
-		struct rdmany_verbs_dev *d = &g_devs[i];
+	for (i = 0; i < n && !(g_devs[i] && g_devs[i]->ops); i++) {
+		struct rdmany_verbs_dev *d = dev_at(i);
+
+		if (!d)
+			break;
 		memcpy(d->spec, specs[i], sizeof(d->spec));
 		d->ops = ops;
 		pthread_mutex_init(&d->lock, NULL);
@@ -207,6 +243,10 @@ static void devices_init(void)
 	}
 	g_ndevs = i;
 	pthread_mutex_unlock(&g_add_lock);
+	if (i < n)
+		fprintf(stderr, "rdmany: %d devices found and %d listed: the table is full from %s on (its other entries "
+			"are a glue's)\n", n, i, specs[i]);
+	free(specs);
 }
 
 /* ---- devices of a glue that has its own list (rdma-core's) -------------------- */
@@ -218,8 +258,8 @@ struct ibv_device *rdmany_verbs_device_add(const struct rdmany_backend_ops *ops,
 	pthread_mutex_lock(&g_add_lock);
 	/* from the top of the table: the engine's own list, if it is ever asked for, fills it from the bottom */
 	for (int i = RDMANY_VERBS_MAX_DEVS - 1; i >= 0 && !d; i--)
-		if (!g_devs[i].ops)
-			d = &g_devs[i];
+		if (!(g_devs[i] && g_devs[i]->ops))
+			d = dev_at(i);
 	if (d) {
 		memset(d, 0, sizeof(*d));
 		snprintf(d->spec, sizeof(d->spec), "%s", spec);
@@ -233,6 +273,9 @@ struct ibv_device *rdmany_verbs_device_add(const struct rdmany_backend_ops *ops,
 		d->next_qpn = (((uint32_t)getpid() * 2654435761u) & 0x3FFF00u) | 0x11u;
 	}
 	pthread_mutex_unlock(&g_add_lock);
+	if (!d)
+		fprintf(stderr, "rdmany: device %s (%s) is not added: this process holds %d devices already, the most it "
+			"can\n", name, spec, RDMANY_VERBS_MAX_DEVS);
 	return d ? &d->ibv : NULL;
 }
 
@@ -244,7 +287,7 @@ void rdmany_verbs_device_del(struct ibv_device *dev)
 {
 	struct rdmany_verbs_dev *d = (struct rdmany_verbs_dev *)dev;
 
-	if (d < g_devs || d >= g_devs + RDMANY_VERBS_MAX_DEVS)
+	if (!dev_ours(d))
 		return;
 	pthread_mutex_lock(&g_add_lock);
 	if (d->ops) {           /* (an entry never taken has no lock to take) */
@@ -267,7 +310,7 @@ struct ibv_device **ibv_get_device_list(int *num_devices)
 		return NULL;
 	}
 	for (int i = 0; i < g_ndevs; i++)
-		list[i] = &g_devs[i].ibv;
+		list[i] = &g_devs[i]->ibv;
 	if (num_devices)
 		*num_devices = g_ndevs;
 	return list;
@@ -292,7 +335,7 @@ struct ibv_context *ibv_open_device(struct ibv_device *device)
 	struct rdmany_verbs_dev *d = (struct rdmany_verbs_dev *)device;
 	struct rdmany_verbs_ctx *c;
 
-	if (!device || d < g_devs || d >= g_devs + RDMANY_VERBS_MAX_DEVS) {
+	if (!device || !dev_ours(d)) {
 		errno = ENODEV;
 		return NULL;
 	}
@@ -353,14 +396,14 @@ int ibv_close_device(struct ibv_context *context)
 
 int ibv_query_device(struct ibv_context *context, struct ibv_device_attr *attr)
 {
-	struct rdmany_verbs_dev *d = ((struct rdmany_verbs_ctx *)context)->dev;
+	(void)context;
 	memset(attr, 0, sizeof(*attr));
 	snprintf(attr->fw_ver, sizeof(attr->fw_ver), "rdmany-1");
 	attr->max_mr_size = UINT64_MAX;
 	attr->page_size_cap = 0x1000 | 0x4000;
 	attr->vendor_id = 0;
 	attr->vendor_part_id = 0;
-	attr->max_qp = (int)(RDMANY_NCHAN * (d->info.slots ? d->info.slots : 1));
+	attr->max_qp = RDMANY_VERBS_MAX_QP;
 	attr->max_qp_wr = RDMANY_VERBS_MAX_WR;
 	attr->max_sge = RDMANY_MAX_IOV;
 	attr->max_sge_rd = 0;
@@ -687,6 +730,13 @@ static void cq_push(struct rdmany_verbs_cq *cq, const struct rdmany_verbs_qp *qp
 
 /* ---- queue pairs --------------------------------------------------------------------- */
 
+static void qp_count_down(struct rdmany_verbs_dev *d)
+{
+	pthread_mutex_lock(&d->lock);
+	d->nqps--;
+	pthread_mutex_unlock(&d->lock);
+}
+
 struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *attr)
 {
 	struct rdmany_verbs_dev *d = ((struct rdmany_verbs_ctx *)pd->context)->dev;
@@ -702,7 +752,16 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *attr)
 		errno = EINVAL;
 		return NULL;
 	}
+	pthread_mutex_lock(&d->lock);
+	if (d->nqps >= RDMANY_VERBS_MAX_QP) {
+		pthread_mutex_unlock(&d->lock);
+		errno = ENOMEM;                 /* the device's figure, max_qp */
+		return NULL;
+	}
+	d->nqps++;
+	pthread_mutex_unlock(&d->lock);
 	if (!(qp = calloc(1, sizeof(*qp)))) {
+		qp_count_down(d);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -721,6 +780,7 @@ struct ibv_qp *ibv_create_qp(struct ibv_pd *pd, struct ibv_qp_init_attr *attr)
 		free(qp->early);
 		free(qp->held);
 		free(qp);
+		qp_count_down(d);
 		errno = ENOMEM;
 		return NULL;
 	}
@@ -779,12 +839,18 @@ static void qp_set_state(struct rdmany_verbs_qp *qp, enum ibv_qp_state state)
 
 /* The queue pair's channel is gone (-EPIPE): it fails. Whether its peer closed in order is kept for the sends
  * that follow (peer_left_send); a queue pair that had failed already keeps what it had. Its lock held. */
+static void peer_refused_tell(struct rdmany_verbs_qp *qp);
+
 static void qp_chan_failed(struct rdmany_verbs_qp *qp)
 {
-	if (!qp->dead)
+	int first = !qp->dead;
+
+	if (first)
 		qp->peer_left = qp->chan && rdmany_chan_peer_closed(qp->chan);
 	qp->dead = 1;
 	qp_set_state(qp, IBV_QPS_ERR);
+	if (first)
+		peer_refused_tell(qp);
 }
 
 static void unlink_qp(struct rdmany_verbs_qp **head, struct rdmany_verbs_qp *qp, int send)
@@ -834,6 +900,7 @@ int ibv_destroy_qp(struct ibv_qp *ibqp)
 	qp_reset(qp);
 	pthread_mutex_destroy(&qp->ibv.mutex);
 	pthread_cond_destroy(&qp->ibv.cond);
+	qp_count_down(qp->dev);
 	free(qp->sq);
 	free(qp->early);
 	free(qp->held);
@@ -996,6 +1063,14 @@ int rdmany_debug_qp_window(struct ibv_qp *ibqp, void **wc_base, size_t *wc_len, 
 	return qp->chan ? rdmany_chan_debug_window(qp->chan, wc_base, wc_len, peer_area_len) : -EAGAIN;
 }
 
+/* Tests only (see rdmany_chan_debug_store): a peer that writes where its credits do not say. */
+int rdmany_debug_qp_store(struct ibv_qp *ibqp, uint64_t off, const void *src, size_t n);
+int rdmany_debug_qp_store(struct ibv_qp *ibqp, uint64_t off, const void *src, size_t n)
+{
+	struct rdmany_verbs_qp *qp = (struct rdmany_verbs_qp *)ibqp;
+	return qp->chan ? rdmany_chan_debug_store(qp->chan, off, src, n) : -EAGAIN;
+}
+
 static void swr_done(struct rdmany_verbs_swr *w)
 {
 	free(w->copy);
@@ -1141,6 +1216,24 @@ static void peer_left_send(struct rdmany_verbs_qp *qp)
 	if (hook)
 		hook(qp->ibv.qp_num, qp->dest_qpn, 0, "its peer closed in order (its queue pair destroyed, or its process "
 		     "ended) before it took a send of this queue pair");
+}
+
+/*
+ * The queue pair's channel died because its peer runs another release of the library: the two would misread each
+ * other's receive areas (transport.c, peer_header_ours, which has said so in a line naming both versions or both
+ * layouts). A glue's policy is told, once per queue pair, with the transport's words (rdmany_qp_failed_hook; under the
+ * provider's default the process stops there): a configuration error is never a silent flush. Its lock held.
+ */
+static void peer_refused_tell(struct rdmany_verbs_qp *qp)
+{
+	void (*hook)(uint32_t, uint32_t, unsigned int, const char *) = rdmany_qp_failed_hook;
+	const char *why = qp->chan ? rdmany_chan_refused(qp->chan) : NULL;
+
+	if (!why || qp->told)
+		return;
+	qp->told = 1;
+	if (hook)
+		hook(qp->ibv.qp_num, qp->dest_qpn, 0, why);
 }
 
 /* One attempt at a send request. 1: finished (completion pushed if due),
@@ -1512,6 +1605,10 @@ int rdmany_verbs_qp_settle(struct ibv_qp *ibqp)
 
 	spin_lock(&qp->lock);
 	rc = qp->dead || !qp->chan ? 1 : rdmany_chan_settle(qp->chan);
+	/* a peer of another release: the queue pair fails now and the policy is told, whether the application calls
+	 * or not (any other death waits for the application's next call, as the quiet rule wants) */
+	if (rc == -EPIPE && rdmany_chan_refused(qp->chan))
+		qp_chan_failed(qp);
 	spin_unlock(&qp->lock);
 	return rc != 0;
 }

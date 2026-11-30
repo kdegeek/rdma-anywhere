@@ -36,7 +36,8 @@ extern "C" {
 #define RDMANY_HDR_STATE        0x10u       /* u32: RDMANY_STATE_* */
 #define RDMANY_HDR_OWNER_PORT   0x14u       /* u32 */
 #define RDMANY_HDR_PEER_PORT    0x18u       /* u32 */
-#define RDMANY_HDR_LAYOUT       0x1Cu       /* u32: ring length | channels << 8 */
+#define RDMANY_HDR_LAYOUT       0x1Cu       /* u32: ring length | channels << 8. A reader refuses a peer whose version or
+                                          * layout differs from its own, with a line (docs, section 6) */
 #define RDMANY_HDR_FEATURES     0x20u       /* u32: RDMANY_FEAT_*, what this side understands as a sender (0 from older libraries) */
 #define RDMANY_FEAT_EAGER       1u          /* eager credits (RDMANY_CRED_EAGER) and RDMANY_REC_EAGER */
 #define RDMANY_FEAT_TAKEN       2u          /* as a receiver: keeps RDMANY_CH_TAKEN on a channel whose peer asks (RDMANY_CHF_ACK) */
@@ -199,6 +200,10 @@ void rdmany_node_commit(struct rdmany_node *node);
 /* 1 when the channel is dead because the peer closed in order (its queue pair, or its whole process, with its
  * goodbye): not a loss. 0 otherwise. */
 int rdmany_chan_peer_closed(const struct rdmany_chan *chan);
+/* NULL, or, when the channel is dead because its peer runs another release of the library (its header's version or
+ * layout word differs from this library's: docs, section 6), why, naming both values. The transport has said it in
+ * one line already, once per peer process; this is for the queue pair's failure. */
+const char *rdmany_chan_refused(const struct rdmany_chan *chan);
 /* Receives posted on the channel and not yet completed (taken by a message, or flushed). */
 unsigned long rdmany_chan_recv_posted(const struct rdmany_chan *chan);
 int rdmany_chan_ready(struct rdmany_chan *chan);
@@ -216,6 +221,10 @@ double rdmany_prof_ns_per_tick(void);
 int rdmany_chan_debug_window(struct rdmany_chan *chan, void **wc_base, size_t *wc_len, size_t *peer_area_len);
 /* Bench tools only: this host's receive area for the channel's peer. */
 int rdmany_chan_debug_area(struct rdmany_chan *chan, void **area, size_t *area_len, uint64_t *bus);
+/* Tests only: n bytes stored at window offset off (from RDMANY_BLOCK_SIZE) of the channel's peer, through the backend
+ * as the library's own stores go, whatever the peer's credits say, then committed: a peer that does not follow
+ * them. 0; -EAGAIN: no window toward the peer yet; -EINVAL: outside the window. */
+int rdmany_chan_debug_store(struct rdmany_chan *chan, uint64_t off, const void *src, size_t n);
 
 #ifdef __cplusplus
 }

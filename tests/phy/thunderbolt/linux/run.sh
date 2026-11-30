@@ -100,11 +100,25 @@ done
 for bell in ioctl map; do
   run "linux link as mute as the kernel's lanes, doorbell $bell: a position that may not send first" env $M RDMANY_TB_DOORBELL=$bell RDMANY_TEST_BACKEND=sim "$OUT/test_verbs" $QUIET
 done
+# a peer of another release (its header's version or layout word differs): refused at both ends, never misread, the
+# policy told once (transport.c, peer_header_ours), plain and striped, under the provider's two policies
+for be in sim sim-lanes; do
+  for pol in error abort; do
+    run "linux link, $be: a peer of another release refused, policy $pol" env RDMANY_TB_EMU=1 RDMANY_TEST_BACKEND=$be RDMANY_TEST_ON_LINK_LOSS=$pol "$OUT/test_verbs" scale-header-version scale-header-layout
+  done
+done
 # a raw store whose last frame reads as a hello of another session: data (backend_link.c, tb_frame)
 for bell in post ioctl map; do
   run "linux link, doorbell $bell: a raw store that ends in a hello's look-alike" env RDMANY_TB_EMU=1 RDMANY_TB_DOORBELL=$bell RDMANY_TEST_BACKEND=sim RDMANY_EAGER=0 "$OUT/test_verbs" raw-hello-lookalike
 done
 run "striped linux link: a raw store that ends in a hello's look-alike" env RDMANY_TB_EMU=1 RDMANY_TEST_BACKEND=sim-lanes RDMANY_EAGER=0 "$OUT/test_verbs" raw-hello-lookalike
+# What a peer may write (backend_link.c; tests/rdmany/engine/run.sh says what each scenario does): plain and striped, and as mute
+# as the kernel's lanes (a peer killed is then seen only at the next process's hello, or after the keep-alive's silence)
+WIN="win-session win-session-killed win-stray win-legit"
+for be in sim sim-lanes; do
+  run "linux link, $be: what a peer may write" env RDMANY_TB_EMU=1 RDMANY_TEST_BACKEND=$be "$OUT/test_verbs" $WIN
+  run "linux link as mute as the kernel's lanes, $be: what a peer may write" env $M RDMANY_TEST_BACKEND=$be "$OUT/test_verbs" $WIN
+done
 # the backend's own window instead of the controller's flow control (no flow control on the transmit ring:
 # a frame that finds no receive descriptor is lost, and the tests then fail on any window mistake)
 run "linux link, no end-to-end flow control: scenarios" env RDMANY_TB_EMU=1 RDMANY_TB_E2E=0 RDMANY_TEST_BACKEND=sim RDMANY_EAGER=0 "$OUT/test_verbs" $LINK_ALL

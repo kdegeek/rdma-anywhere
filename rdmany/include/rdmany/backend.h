@@ -75,6 +75,18 @@ struct rdmany_backend_ops {
 	/* RDMANY_CAP_MAP_USER: map caller memory (whole pages) for DMA at bus. */
 	int (*rx_map_user)(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus);
 	int (*rx_unmap_user)(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus);
+	/* Optional, with RDMANY_CAP_MAP_USER, both or neither: the places the peer may write in caller memory.
+	 * rx_open: the transport is about to offer the peer [bus, bus + len), inside caller memory mapped with
+	 * rx_map_user, as the place of one message (a credit of direct placement). A backend that applies its
+	 * peer's writes itself (backend_link.c, a cable) lets the peer it has now write there until rx_close with
+	 * *handle, and nothing else of that memory. 0 with *handle set (never 0), or a negative errno: the
+	 * transport then places the message elsewhere (the bounce arena).
+	 * rx_close: that receive is done (its message arrived, it was flushed, its channel closed or died): the
+	 * place closes, and a write under way into it stops landing. A handle the backend has let go already (its
+	 * mapping went, or the peer's process changed) is ignored.
+	 * Absent (the card, whose window is hardware): nothing is checked. */
+	int (*rx_open)(struct rdmany_ep *ep, uint64_t bus, size_t len, uint64_t *handle);
+	void (*rx_close)(struct rdmany_ep *ep, uint64_t handle);
 
 	/* RDMANY_CAP_OWN_STORES only: the simulation's model of the path, or a
 	 * host whose device mappings need particular store instructions. */

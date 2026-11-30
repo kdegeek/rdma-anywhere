@@ -37,7 +37,8 @@ extern "C" {
 #endif
 
 #define RDMANY_ROUTE_MAX_CABLES  4
-#define RDMANY_ROUTE_MAX_NODES   16      /* other members of a fabric */
+#define RDMANY_ROUTE_MAX_NODES   253     /* other members of a fabric: every node number (1 to 254) but this node's, so that
+                                 * RDMANY_NODES cannot name more; a bad entry is refused, never skipped */
 
 struct rdmany_route_cable_stats {
 	char lower[RDMANY_SPEC_MAX];       /* the cable's name in the lower driver */

@@ -602,6 +602,9 @@ static char scen_scope[][48] = {
 	"pingpong-end-reliable", "pingpong-end-reliable-no-repost", "pingpong-end-unreliable",
 	/* a receive waited on when the peer closes in order: a stop under abort past the quiet rule's bound */
 	"peer-closes-while-recv-waited",
+	/* the device's max_qp made and the next refused with ENOMEM: through the provider, the module's count
+	 * (RDMANY_TB_MAX_QP, device-wide: alone on the device); one process only, port 24 */
+	"scale-max-qp",
 };
 #define SCEN_NSCOPE (sizeof(scen_scope) / sizeof(scen_scope[0]))
 
