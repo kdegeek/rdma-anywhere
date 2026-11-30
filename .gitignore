@@ -1,0 +1,12 @@
+# builds
+/build/
+# the private folder of a maintainer's checkout (notes, bench material, the word list the hooks
+# read): never committed, refused by tools/hooks/pre-commit
+/exploration/
+# instructions for agents that are private to a maintainer's bench
+/CLAUDE.local.md
+# the Mac kernel extension's build products and its saved previous install: never committed
+/phy/thunderbolt/macos/kernel/build/
+/phy/thunderbolt/macos/kernel/previous-installed/
+# the default output folder of benchmarks/scripts/, when run from the top of the tree
+/perf-out/

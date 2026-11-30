@@ -1,0 +1,62 @@
+diff --git a/ggml/src/ggml-rpc/CMakeLists.txt b/ggml/src/ggml-rpc/CMakeLists.txt
+index 8976651..762f7fc 100644
+--- a/ggml/src/ggml-rpc/CMakeLists.txt
++++ b/ggml/src/ggml-rpc/CMakeLists.txt
+@@ -11,6 +11,13 @@ if (WIN32)
+ endif()
+ 
+ # RDMA auto-detection: Linux RoCE/IB via libibverbs, Apple RDMA-over-Thunderbolt via librdma
++#
++# GGML_RPC_RDMA_APPLE_STYLE (off by default, no effect on Apple systems): on another system, build the
++# transport of transport-apple.cpp (unreliable connected queue pairs, two-sided, fixed stride) over
++# libibverbs instead of the reliable connected one, so that this build can talk RDMA to a peer that speaks
++# that transport. The two transports do not interoperate: both peers must use the same one.
++option(GGML_RPC_RDMA_APPLE_STYLE "ggml: on non-Apple systems, build the Apple-style (UC) RDMA transport over libibverbs" OFF)
++
+ if (APPLE)
+     set(RDMA_LIB_NAME rdma)
+     set(RDMA_DESC "Apple RDMA-over-Thunderbolt, UC")
+@@ -43,10 +50,20 @@ if (GGML_RPC_RDMA)
+         target_link_options(ggml-rpc PUBLIC "LINKER:-weak_library,${RDMA_LIB}")
+         target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_RDMA_APPLE)
+         target_sources(ggml-rpc PRIVATE transport-apple.cpp)
++    elseif (GGML_RPC_RDMA_APPLE_STYLE)
++        # the same transport over libibverbs, linked normally: the library is there or the link fails
++        target_link_libraries(ggml-rpc PRIVATE ${RDMA_LIB})
++        target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_RDMA_APPLE)
++        target_sources(ggml-rpc PRIVATE transport-apple.cpp)
++        set(RDMA_DESC "Apple-style UC over libibverbs")
+     else()
+         target_link_libraries(ggml-rpc PRIVATE ${RDMA_LIB})
+     endif()
+     message(STATUS "  RDMA transport enabled (${RDMA_DESC})")
+ else()
+     message(STATUS "  RDMA transport disabled")
++    if (GGML_RPC_RDMA_APPLE_STYLE AND NOT APPLE)
++        # asked for by name and not built: say so, a build that falls back to TCP gives no other sign
++        message(WARNING "GGML_RPC_RDMA_APPLE_STYLE is set but the RDMA transport is not enabled (libibverbs not found, or GGML_RPC_RDMA=OFF)")
++    endif()
+ endif()
+diff --git a/ggml/src/ggml-rpc/transport-apple.cpp b/ggml/src/ggml-rpc/transport-apple.cpp
+index 18c4e7e..a8a8557 100644
+--- a/ggml/src/ggml-rpc/transport-apple.cpp
++++ b/ggml/src/ggml-rpc/transport-apple.cpp
+@@ -182,6 +182,7 @@ static uint8_t rdma_first_active_port(struct ibv_context * ctx, struct ibv_port_
+ // librdma.dylib is weak-linked, so its symbols are null when it is absent. Nothing may
+ // call one before this has returned true.
+ static bool rdma_library_present() {
++#ifdef __APPLE__
+     static const bool present = [] {
+         void * handle = dlopen("/usr/lib/librdma.dylib", RTLD_LAZY);
+         if (handle == nullptr) {
+@@ -191,6 +192,10 @@ static bool rdma_library_present() {
+         return true;
+     }();
+     return present;
++#else
++    // GGML_RPC_RDMA_APPLE_STYLE: libibverbs is linked normally, so its symbols are always there.
++    return true;
++#endif
+ }
+ 
+ // Called before the endpoints are exchanged: pick the local device facing this

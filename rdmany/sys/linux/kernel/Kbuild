@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# rdmany_tb: one module built out of tree from four directories (see Makefile, which copies them
+# into one build directory): the RDMA device (rdmany/sys/linux/kernel/), the link core shared with
+# the Mac kernel extension (rdmany/linkcore/), the Thunderbolt/USB4 back end
+# (phy/thunderbolt/linux/kernel/) and the software cable (phy/soft/linux/).
+# docs/kernel-module-split.md says what two modules would need.
+obj-m := rdmany_tb.o
+rdmany_tb-y := main.o linkcore.o hw_soft.o hw_tb.o ibdev.o
+
+ccflags-y += -I$(src)
+
+# struct tb_nhi names its device `pdev` (a PCI device) up to 7.0 and `dev` (any
+# device) once host interfaces need not be PCI functions: probe the header.
+tb-header := $(srctree)/include/linux/thunderbolt.h
+ccflags-y += $(shell grep -q 'struct pci_dev \*pdev;' $(tb-header) 2>/dev/null && echo -DRDMANYK_NHI_HAS_PDEV)

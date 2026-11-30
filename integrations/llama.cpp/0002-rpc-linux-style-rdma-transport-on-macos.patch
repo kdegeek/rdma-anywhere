@@ -1,0 +1,44 @@
+diff --git a/ggml/src/ggml-rpc/CMakeLists.txt b/ggml/src/ggml-rpc/CMakeLists.txt
+--- a/ggml/src/ggml-rpc/CMakeLists.txt
++++ b/ggml/src/ggml-rpc/CMakeLists.txt
+@@ -30,12 +30,24 @@ else()
+     set(GGML_RPC_RDMA OFF CACHE BOOL "RDMA not available on this platform" FORCE)
+ endif()
+ 
++# GGML_RPC_RDMA_LINUX_STYLE (off by default, no effect on other systems): on an Apple system, build the
++# reliable connected transport of transport.cpp over an rdma-core libibverbs given by path in RDMA_LIB,
++# instead of the Apple-style one over Apple's librdma. The two do not interoperate: both peers must use the same.
++option(GGML_RPC_RDMA_LINUX_STYLE "ggml: on Apple systems, build the Linux-style (RC) RDMA transport over the libibverbs in RDMA_LIB" OFF)
++if (APPLE AND GGML_RPC_RDMA_LINUX_STYLE)
++    # without -DRDMA_LIB, find_library(RDMA_LIB rdma) above has found Apple's librdma, whose API is not rdma-core's
++    if (NOT GGML_RPC_RDMA OR NOT RDMA_LIB OR RDMA_LIB MATCHES "(^|/)librdma\\.[^/]*$")
++        message(FATAL_ERROR "GGML_RPC_RDMA_LINUX_STYLE needs GGML_RPC_RDMA=ON and -DRDMA_LIB=<path to an rdma-core libibverbs>; RDMA_LIB is '${RDMA_LIB}'")
++    endif()
++    set(RDMA_DESC "Linux-style RC over libibverbs")
++endif()
++
+ if (GGML_RPC_RDMA)
+     if (NOT RDMA_LIB)
+         find_library(RDMA_LIB ${RDMA_LIB_NAME} REQUIRED)
+     endif()
+     target_compile_definitions(ggml-rpc PRIVATE GGML_RPC_RDMA)
+-    if (APPLE)
++    if (APPLE AND NOT GGML_RPC_RDMA_LINUX_STYLE)
+         # librdma.dylib only exists on macOS 26.2 and later. Link it weakly so a build made
+         # where it exists still loads where it does not; checked at runtime before use
+         # but with BUILD_SHARED_LIBS=OFF ggml-rpc is a static archive and never links
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -31,6 +31,11 @@
+ #  ifndef _WIN32
+ #    include <poll.h>
+ #  endif
++#  if defined(__APPLE__) && !defined(GGML_RPC_RDMA_APPLE) && !defined(POLLRDHUP)
++// macOS has no POLLRDHUP. A peer's close makes the socket readable there, and nothing crosses it once RDMA
++// is up, so POLLIN both asks for the close and reports it (transport-apple.cpp reads it the same way).
++#    define POLLRDHUP POLLIN
++#  endif
+ #  ifdef GGML_RPC_RDMA_APPLE
+ #    include "transport-apple.h"
+ #  endif

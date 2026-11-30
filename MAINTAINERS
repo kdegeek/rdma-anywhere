@@ -1,0 +1,80 @@
+rdma-anywhere maintainers
+=========================
+
+The format follows the Linux kernel's and rdma-core's:
+
+	M: Maintainer, a person who reviews and merges changes to the area
+	R: Reviewer
+	S: Status (Supported, Maintained, Odd Fixes, Orphan)
+	F: Files and directories, with shell patterns
+
+GENERAL
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	*
+F:	docs/
+F:	tools/
+F:	packaging/
+F:	benchmarks/
+
+RDMA-CORE PORT (macOS)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdma-core/macos/
+F:	tests/rdma-core/macos/
+
+RDMA-CORE BUILD (Linux)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdma-core/linux/
+
+RDMANY PROVIDER
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdmany/engine/
+F:	rdmany/verbs/
+F:	rdmany/include/
+F:	tests/rdmany/engine/
+F:	tests/rdmany/verbs/
+F:	tools/diag/
+
+RDMANY LINUX SIDE (seam and kernel RDMA device)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdmany/sys/linux/
+F:	tests/rdmany/sys/linux/
+
+RDMANY LINK CORE (shared by the hosts' kernel pieces)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdmany/linkcore/
+F:	tests/rdmany/linkcore/
+
+RDMANY MACOS SIDE (seam)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	rdmany/sys/macos/
+F:	tests/rdmany/sys/macos/
+
+PHY THUNDERBOLT/USB4 (Linux)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	phy/thunderbolt/linux/
+F:	tests/phy/thunderbolt/linux/
+
+PHY THUNDERBOLT/USB4 (macOS)
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	phy/thunderbolt/macos/
+F:	tests/phy/thunderbolt/macos/
+
+PHY SOFTWARE CABLE (Linux kernel) AND SIMULATED LINKS
+M:	Nicolas Baldeck (@nbald)
+S:	Maintained
+F:	phy/soft/
+F:	phy/sim/
+
+INTEGRATIONS
+M:	Nicolas Baldeck (@nbald)
+S:	Odd Fixes
+F:	integrations/

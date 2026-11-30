@@ -1,0 +1,5 @@
+tests/toolstub/ - NOT Apple's headers. Stand-in declarations of the few macOS user-level calls that
+tools/rtbm_tool.c makes, written from their names and argument types, so that `make toolcheck` can check
+the tool's syntax and types on a machine with no Mac SDK (-fsyntax-only: nothing is linked or run). On a Mac,
+toolcheck uses the SDK's own headers instead. The IOReturn values are distinct numbers, as the SDK's are, so
+that a switch over them is checked too.

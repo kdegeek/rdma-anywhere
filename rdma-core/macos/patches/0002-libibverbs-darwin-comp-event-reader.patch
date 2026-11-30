@@ -1,0 +1,49 @@
+SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+
+libibverbs: read a completion channel through the Darwin layer (macOS)
+
+Against rdma-core 61.0, applied after 0001. Every change is under
+#ifdef __APPLE__, so the file keeps its Linux meaning:
+
+- verbs.c, ibv_get_cq_event(): the read() on the channel's descriptor
+  becomes verbs_darwin_comp_read(), which behaves as that read (the count
+  read, or -1 and errno) and, with a provider that counts its queues'
+  events, never returns a record that names a destroyed queue: it asks the
+  provider before the pointer the record carries is followed.
+- verbs.c includes "darwin/darwin_priv.h", which declares the function.
+
+Kept apart from 0001 because it changes the behaviour of an upstream entry
+point rather than only where a command goes. Without it the library builds
+and runs as before: a provider's destroy still drops its queue's unread
+records (verbs_darwin_comp_close()), but a record a reader has taken and
+not yet followed when the queue is destroyed by another thread is not
+covered, and the event is counted as read only when the provider's
+cq_event entry is called, after the pointer was followed.
+
+--- a/libibverbs/verbs.c
++++ b/libibverbs/verbs.c
+@@ -54,6 +54,10 @@
+ #include <net/if_arp.h>
+ #include "neigh.h"
+
++#ifdef __APPLE__
++#include "darwin/darwin_priv.h"
++#endif
++
+ #undef ibv_query_port
+
+ int __attribute__((const)) ibv_rate_to_mult(enum ibv_rate rate)
+@@ -643,8 +647,13 @@
+ {
+ 	struct ib_uverbs_comp_event_desc ev;
+
++#ifdef __APPLE__
++	if (verbs_darwin_comp_read(channel->fd, &ev, sizeof ev) != sizeof ev)
++		return -1;
++#else
+ 	if (read(channel->fd, &ev, sizeof ev) != sizeof ev)
+ 		return -1;
++#endif
+
+ 	*cq         = (struct ibv_cq *) (uintptr_t) ev.cq_handle;
+ 	*cq_context = (*cq)->cq_context;

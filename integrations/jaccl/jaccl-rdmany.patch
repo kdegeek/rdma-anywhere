@@ -1,0 +1,91 @@
+JACCL (mlx/distributed/jaccl/lib) on Linux against librdmany-engine.
+Apply from a pristine copy of the lib/ directory:  patch -p1 < jaccl-rdmany.patch
+Source: MLX as cloned on 2026-11-27 (its commit is to be recorded). macOS behaviour is
+unchanged: every change is either new (JACCL_RDMA_LIBRARY, JACCL_STATIC_VERBS,
+JACCL_ANY_PLATFORM, all off by default) or guarded by __APPLE__ / Darwin.
+
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -22,13 +22,15 @@
+ FetchContent_MakeAvailable(json)
+ 
+ # Check platform and SDK version requirements
+-if(NOT ${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
++# JACCL_ANY_PLATFORM: build on other systems too (verbs from JACCL_RDMA_LIBRARY).
++option(JACCL_ANY_PLATFORM "Build JACCL on non-Darwin systems" OFF)
++if(NOT ${CMAKE_SYSTEM_NAME} MATCHES "Darwin" AND NOT JACCL_ANY_PLATFORM)
+   message(STATUS "JACCL requires macOS (Darwin). Skipping JACCL build.")
+   return()
+ endif()
+ 
+ # Try to determine MACOS_SDK_VERSION if not set
+-if(NOT DEFINED MACOS_SDK_VERSION)
++if(NOT DEFINED MACOS_SDK_VERSION AND ${CMAKE_SYSTEM_NAME} MATCHES "Darwin")
+   execute_process(
+     COMMAND xcrun --sdk macosx --show-sdk-version
+     OUTPUT_VARIABLE MACOS_SDK_VERSION
+--- a/jaccl/rdma.cpp
++++ b/jaccl/rdma.cpp
+@@ -3,6 +3,7 @@
+ #include <dlfcn.h>
+ #include <unistd.h>
+ #include <cerrno>
++#include <cstdlib>
+ #include <iostream>
+ #include <sstream>
+ #include <system_error>
+@@ -35,11 +36,30 @@
+ 
+ namespace jaccl {
+ 
++#ifdef JACCL_STATIC_VERBS
++// Verbs linked in (fully static binaries): take the functions' addresses.
++#undef LOAD_SYMBOL
++// (the cast: in some verbs headers a symbol's own prototype differs from the
++// wrapper's, e.g. ibv_query_port and its compatibility structure)
++#define LOAD_SYMBOL(symbol, variable) variable = (decltype(variable))&symbol;
++#endif
++
+ IBVWrapper::IBVWrapper() {
+-  librdma_handle_ = dlopen("librdma.dylib", RTLD_NOW | RTLD_GLOBAL);
++#ifdef JACCL_STATIC_VERBS
++  librdma_handle_ = this; // non-null: is_available()
++#else
++#ifdef __APPLE__
++  const char* default_library = "librdma.dylib";
++#else
++  const char* default_library = "librdmany-engine.so";
++#endif
++  const char* library = std::getenv("JACCL_RDMA_LIBRARY");
++  librdma_handle_ =
++      dlopen(library ? library : default_library, RTLD_NOW | RTLD_GLOBAL);
+   if (librdma_handle_ == nullptr) {
+     return;
+   }
++#endif
+ 
+   LOAD_SYMBOL(ibv_get_device_list, get_device_list);
+   LOAD_SYMBOL(ibv_get_device_name, get_device_name);
+--- a/jaccl/rdma.h
++++ b/jaccl/rdma.h
+@@ -4,6 +4,8 @@
+ 
+ #include <infiniband/verbs.h>
+ 
++#include <algorithm>
++#include <cstring>
+ #include <functional>
+ #include <mutex>
+ #include <span>
+@@ -34,7 +36,11 @@
+     : std::true_type {};
+ 
+ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
++#ifdef __APPLE__
+   if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
++#else
++  if (true) {
++#endif
+     for (int k = BUFFER_SIZES - 1; k > 0; k--) {
+       if (msg >= FRAME_SIZE * (1 << k)) {
+         return {k, FRAME_SIZE * (1 << k)};

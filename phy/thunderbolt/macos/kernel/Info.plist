@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB -->
+<!-- rdmany_tb 0.4.2. The three "rdmany_tb" properties of interface 4 are at their published defaults: trust
+     ceiling 0 (kernel-mediated mode only), router access off, the registration bound's default (MiB per lane).
+     A builder whose machines need other values gives build.sh another property list (INFO_PLIST). -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>rdmany_tb</string>
+	<key>CFBundleIdentifier</key>
+	<string>ai.maurienne.rdma-anywhere.tb</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>rdmany_tb</string>
+	<key>CFBundlePackageType</key>
+	<string>KEXT</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.4.2</string>
+	<key>CFBundleVersion</key>
+	<string>0.4.2</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>LSMinimumSystemVersion</key>
+	<string>26.0</string>
+	<key>IOKitPersonalities</key>
+	<dict>
+		<key>ai_maurienne_rdma_anywhere_tb_Lane0</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>ai.maurienne.rdma-anywhere.tb</string>
+			<key>IOClass</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Lane0</string>
+			<key>IOProviderClass</key>
+			<string>IOThunderboltXDomainLink</string>
+			<key>IOMatchCategory</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Lane0</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOUserClientClass</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Client</string>
+			<key>rdmany_tb Channel</key>
+			<integer>0</integer>
+			<key>rdmany_tb Trust Ceiling</key>
+			<integer>0</integer>
+			<key>rdmany_tb Router Access</key>
+			<false/>
+			<key>rdmany_tb Registration Limit MiB</key>
+			<integer>1024</integer>
+		</dict>
+		<key>ai_maurienne_rdma_anywhere_tb_Lane1</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>ai.maurienne.rdma-anywhere.tb</string>
+			<key>IOClass</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Lane1</string>
+			<key>IOProviderClass</key>
+			<string>IOThunderboltXDomainLink</string>
+			<key>IOMatchCategory</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Lane1</string>
+			<key>IOProbeScore</key>
+			<integer>1000</integer>
+			<key>IOUserClientClass</key>
+			<string>ai_maurienne_rdma_anywhere_tb_Client</string>
+			<key>rdmany_tb Channel</key>
+			<integer>1</integer>
+			<key>rdmany_tb Trust Ceiling</key>
+			<integer>0</integer>
+			<key>rdmany_tb Router Access</key>
+			<false/>
+			<key>rdmany_tb Registration Limit MiB</key>
+			<integer>1024</integer>
+		</dict>
+	</dict>
+	<key>OSBundleLibraries</key>
+	<dict>
+		<key>com.apple.iokit.IOThunderboltFamily</key>
+		<string>9.3.3</string>
+		<key>com.apple.kpi.iokit</key>
+		<string>20.0</string>
+		<key>com.apple.kpi.libkern</key>
+		<string>20.0</string>
+		<key>com.apple.kpi.mach</key>
+		<string>20.0</string>
+	</dict>
+</dict>
+</plist>

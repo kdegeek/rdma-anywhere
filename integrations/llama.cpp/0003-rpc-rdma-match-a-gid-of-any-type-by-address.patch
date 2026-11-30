@@ -1,0 +1,30 @@
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index c7d9f53..b90c9e1 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -254,6 +254,7 @@ bool socket_t::impl::rdma_probe() {
+             // are avoided. ibv_query_gid_ex returns gid+type in one call.
+             int v2_idx = -1;
+             int v1_idx = -1;
++            int any_idx = -1;  // third choice: an entry of another type (InfiniBand) with the same bytes
+             for (int i = 0; i < pa.gid_tbl_len; i++) {
+                 ibv_gid_entry entry = {};
+                 if (ibv_query_gid_ex(ctx, ib_port, i, &entry, 0) != 0) continue;
+@@ -262,6 +263,8 @@ bool socket_t::impl::rdma_probe() {
+                     v2_idx = i;
+                 } else if (entry.gid_type == IBV_GID_TYPE_ROCE_V1 && v1_idx < 0) {
+                     v1_idx = i;
++                } else if (any_idx < 0) {
++                    any_idx = i;
+                 }
+             }
+             if (v2_idx >= 0) {
+@@ -270,6 +273,8 @@ bool socket_t::impl::rdma_probe() {
+             } else if (v1_idx >= 0) {
+                 found_gid = v1_idx;
+                 found_version = IBV_GID_TYPE_ROCE_V1;
++            } else if (any_idx >= 0) {
++                found_gid = any_idx;
+             }
+         } else {
+             // Explicit GID index from GGML_RDMA_GID — fetch its type for logging.

@@ -1,0 +1,4 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+# Refuses a commit message with a forbidden word or an AI co-author trailer (tools/hooks/check_words.py).
+exec python3 "$(git rev-parse --show-toplevel)/tools/hooks/check_words.py" message "$1"

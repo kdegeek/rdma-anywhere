@@ -1,0 +1,645 @@
+diff --git a/ggml/src/ggml-rpc/ggml-rpc.cpp b/ggml/src/ggml-rpc/ggml-rpc.cpp
+index b024254..e8bbf5e 100644
+--- a/ggml/src/ggml-rpc/ggml-rpc.cpp
++++ b/ggml/src/ggml-rpc/ggml-rpc.cpp
+@@ -21,6 +21,8 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <cstring>
++#include <cstdio>
++#include <cstdlib>
+ #include <fstream>
+ #include <filesystem>
+ #include <algorithm>
+@@ -122,6 +124,34 @@ const size_t HASH_THRESHOLD = 10 * 1024 * 1024;
+ // so that both sides clear their caches at the same point in the message stream
+ const size_t GRAPH_CACHE_MAX = 1024;
+ 
++// SET_TENSOR into a compute buffer up to this size is copied and queued without waiting for the dispatcher: the
++// scheduler writes every split input this way, once per token. All later commands to that server go through the
++// same queue and connection, so they see the data; GGML_RPC_SYNC_SET restores the blocking path
++const size_t RPC_QUEUED_SET_MAX = 1024 * 1024;
++// at most this much copied SET_TENSOR data waits in a dispatcher's queue; beyond it the blocking path is used
++const size_t RPC_QUEUED_SET_TOTAL_MAX = 64 * 1024 * 1024;
++
++// GGML_RPC_PROFILE: unset or 0 off; 1 (or non-numeric) prints counters every 64 graph computations; N > 1 every N
++static int rpc_profile_window() {
++    static const int window = [] {
++        const char * env = std::getenv("GGML_RPC_PROFILE");
++        if (env == nullptr) {
++            return 0;
++        }
++        char * end = nullptr;
++        const long v = std::strtol(env, &end, 10);
++        if (end == env || *end != '\0' || v == 1) {
++            return 64;
++        }
++        return v <= 0 ? 0 : (int) std::min<long>(v, 1 << 20);
++    }();
++    return window;
++}
++
++static inline uint64_t rpc_ns_since(std::chrono::steady_clock::time_point t0, std::chrono::steady_clock::time_point t1) {
++    return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count();
++}
++
+ struct rpc_msg_hello_req {
+     uint8_t conn_caps[RPC_CONN_CAPS_SIZE];
+ };
+@@ -476,7 +506,9 @@ static bool parse_endpoint(const std::string & endpoint, std::string & host, int
+ // RPC request : | rpc_cmd (1 byte) | request_size (8 bytes) | request_data (request_size bytes) |
+ // request_data is input followed by an optional payload, so large data does not need to be copied into input
+ // No response
+-static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size) {
++// do_flush = false leaves the request staged in the transport, to go out with the next one (RDMA; TCP sends at once)
++static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size, const void * payload, size_t payload_size,
++                                 bool do_flush = true) {
+     uint8_t cmd_byte = cmd;
+     if (!sock->send_data(&cmd_byte, sizeof(cmd_byte))) {
+         return false;
+@@ -491,7 +523,7 @@ static bool send_rpc_cmd_payload(socket_ptr sock, enum rpc_cmd cmd, const void *
+     if (payload_size > 0 && !sock->send_data(payload, payload_size)) {
+         return false;
+     }
+-    return sock->flush();
++    return do_flush ? sock->flush() : true;
+ }
+ 
+ static bool send_rpc_cmd(socket_ptr sock, enum rpc_cmd cmd, const void * input, size_t input_size) {
+@@ -594,6 +626,11 @@ public:
+         return true;
+     }
+ 
++    bool empty() {
++        std::unique_lock<std::mutex> lock(mutex);
++        return queue.empty();
++    }
++
+     void interrupt() {
+         std::unique_lock<std::mutex> lock(mutex);
+         interrupted = true;
+@@ -615,6 +652,8 @@ public:
+ 
+     void send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size);
+     void send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output = nullptr, size_t output_size = 0);
++    // SET_TENSOR with a copy of the data, queued without waiting; false if the blocking path must be used
++    bool set_tensor_queued(const rpc_tensor & wire, uint64_t offset, const void * data, size_t size);
+ 
+     // sends the request of `cmd` and waits for the response, if the command has one
+     template <rpc_cmd cmd>
+@@ -671,6 +710,8 @@ private:
+         size_t                        output_size;
+         const void                  * payload      = nullptr;
+         size_t                        payload_size = 0;
++        size_t                        queued_bytes = 0; // copied SET_TENSOR data counted in queued_set_bytes
++        std::chrono::steady_clock::time_point t_enq;
+         std::promise<void>            completion;
+     };
+     using rpc_msg_ptr   = std::shared_ptr<rpc_msg>;
+@@ -681,14 +722,42 @@ private:
+         std::shared_future<void> sf;
+     };
+ 
++    void push(const rpc_msg_ptr & msg);
++    // waits for a message's completion: spins first while busy spinning is on, then blocks
++    template <typename future_t>
++    void wait(future_t & f);
++    void profile_print();
++
+     std::mutex graph_mutex;
+     std::unordered_map<uint32_t, std::unordered_set<uint64_t>> graph_uids;
+ 
+     rpc_msg_queue queue;
+     socket_ptr    sock;
++    std::string   endpoint;
+ 
+     rpc_dispatcher_flags flags = {};
+ 
++    bool                queued_set = true;
++    std::atomic<size_t> queued_set_bytes = 0;
++    // GGML_RPC_NO_BATCH: flush every request on its own (the transport still coalesces the parts of one request)
++    bool                batch = true;
++
++    // GGML_RPC_IDLE_SKIP: synchronize() and event_record() complete at once when no message is queued or in
++    // progress, instead of a NONE marker round trip through the dispatcher thread (two thread wake-ups)
++    bool                  idle_skip = false;
++    std::atomic<uint64_t> in_flight = 0; // pushed and not yet processed by the dispatcher thread
++    bool idle() const { return idle_skip && in_flight.load(std::memory_order_acquire) == 0; }
++
++    // GGML_RPC_PROFILE counters of the current window; prof_n/q/x only touched by the dispatcher thread
++    int                   prof_window = 0;
++    uint64_t              prof_graphs = 0;
++    uint64_t              prof_n  [RPC_CMD_COUNT] = {};
++    uint64_t              prof_q_ns[RPC_CMD_COUNT] = {}; // queued to taken by the dispatcher thread
++    uint64_t              prof_x_ns[RPC_CMD_COUNT] = {}; // taken to done: the wire, the server, the response
++    std::atomic<uint64_t> prof_wait_n  = 0;              // caller waits that found the message not done yet
++    std::atomic<uint64_t> prof_wait_ns = 0;
++    std::chrono::steady_clock::time_point prof_t0;
++
+     std::atomic_uint busy_spin_users = 0;
+     std::atomic_bool running;
+     std::thread      thread;
+@@ -699,6 +768,42 @@ static void rpc_dispatcher_trampoline(rpc_dispatcher * dispatcher)
+     dispatcher->work();
+ }
+ 
++void rpc_dispatcher::push(const rpc_msg_ptr & msg) {
++    if (prof_window > 0) {
++        msg->t_enq = std::chrono::steady_clock::now();
++    }
++    // counted before it is queued, so in_flight == 0 means every message pushed so far has been processed
++    in_flight.fetch_add(1, std::memory_order_relaxed);
++    GGML_ASSERT(queue.push(msg));
++}
++
++template <typename future_t>
++void rpc_dispatcher::wait(future_t & f) {
++    if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
++        return;
++    }
++    const auto t0 = std::chrono::steady_clock::now();
++    if (busy_spin_users.load(std::memory_order_relaxed) != 0) {
++        // the dispatcher thread spins too, so a short command completes without any thread being woken
++        for (uint32_t i = 1; ; i++) {
++            if (f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
++                break;
++            }
++            if ((i & 0xFF) == 0 && std::chrono::steady_clock::now() - t0 > RPC_BUSY_SPIN_IDLE_TIME) {
++                f.wait();
++                break;
++            }
++            rpc_cpu_relax();
++        }
++    } else {
++        f.wait();
++    }
++    if (prof_window > 0) {
++        prof_wait_n.fetch_add(1, std::memory_order_relaxed);
++        prof_wait_ns.fetch_add(rpc_ns_since(t0, std::chrono::steady_clock::now()), std::memory_order_relaxed);
++    }
++}
++
+ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, const void * payload, size_t payload_size, void * output, size_t output_size) {
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = cmd;
+@@ -708,9 +813,9 @@ void rpc_dispatcher::send(enum rpc_cmd cmd, std::shared_ptr<const void> input, s
+     msg->output_size = output_size;
+     msg->payload = payload;
+     msg->payload_size = payload_size;
+-    GGML_ASSERT(queue.push(msg));
+     auto future = msg->completion.get_future();
+-    future.wait();
++    push(msg);
++    wait(future);
+ }
+ 
+ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> input, size_t input_size, void * output, size_t output_size) {
+@@ -720,7 +825,31 @@ void rpc_dispatcher::send_async(enum rpc_cmd cmd, std::shared_ptr<const void> in
+     msg->input_size = input_size;
+     msg->output = output;
+     msg->output_size = output_size;
+-    GGML_ASSERT(queue.push(msg));
++    push(msg);
++}
++
++bool rpc_dispatcher::set_tensor_queued(const rpc_tensor & wire, uint64_t offset, const void * data, size_t size) {
++    if (!queued_set || size > RPC_QUEUED_SET_MAX) {
++        return false;
++    }
++    const size_t total = sizeof(rpc_msg_set_tensor_req) + size;
++    if (queued_set_bytes.load(std::memory_order_relaxed) + total > RPC_QUEUED_SET_TOTAL_MAX) {
++        return false;
++    }
++    // | rpc_msg_set_tensor_req | data (size bytes) |, the same bytes as the blocking path sends
++    rpc_writer writer(total);
++    writer.write(rpc_msg_set_tensor_req{ wire, 0, offset });
++    writer.write_bytes(data, size);
++    auto msg = std::make_shared<rpc_msg>();
++    msg->cmd          = RPC_CMD_SET_TENSOR;
++    msg->input        = writer.data();
++    msg->input_size   = writer.size();
++    msg->output       = nullptr;
++    msg->output_size  = 0;
++    msg->queued_bytes = total;
++    queued_set_bytes.fetch_add(total, std::memory_order_relaxed);
++    push(msg);
++    return true;
+ }
+ 
+ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
+@@ -728,7 +857,11 @@ ggml_backend_event_t rpc_dispatcher::event_new(ggml_backend_dev_t dev) {
+     ev->msg = std::make_shared<rpc_msg>();
+     ev->msg->cmd = RPC_CMD_NONE;
+     ev->sf = ev->msg->completion.get_future().share();
+-    GGML_ASSERT(queue.push(ev->msg));
++    if (idle()) {
++        ev->msg->completion.set_value();
++    } else {
++        push(ev->msg);
++    }
+     return new ggml_backend_event {
+         /* .device  = */ dev,
+         /* .context = */ ev,
+@@ -742,7 +875,7 @@ void rpc_dispatcher::event_free(ggml_backend_event_t event) {
+ 
+ void rpc_dispatcher::event_synchronize(ggml_backend_event_t event) {
+     rpc_event * ev = (rpc_event *)event->context;
+-    ev->sf.wait();
++    wait(ev->sf);
+ }
+ 
+ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+@@ -750,15 +883,24 @@ void rpc_dispatcher::event_record(ggml_backend_event_t event) {
+     ev->msg = std::make_shared<rpc_msg>();
+     ev->msg->cmd = RPC_CMD_NONE;
+     ev->sf = ev->msg->completion.get_future().share();
+-    GGML_ASSERT(queue.push(ev->msg));
++    if (idle()) {
++        // everything queued before the event has been processed: it is complete now
++        ev->msg->completion.set_value();
++    } else {
++        push(ev->msg);
++    }
+ }
+ 
+ void rpc_dispatcher::synchronize() {
++    if (idle()) {
++        return;
++    }
+     // to ensure all messages are processed, submit dummy message and wait for it to complete
+     auto msg = std::make_shared<rpc_msg>();
+     msg->cmd = RPC_CMD_NONE;
+-    GGML_ASSERT(queue.push(msg));
+-    msg->completion.get_future().wait();
++    auto future = msg->completion.get_future();
++    push(msg);
++    wait(future);
+ }
+ 
+ void rpc_dispatcher::busy_spin_acquire() {
+@@ -792,14 +934,57 @@ bool rpc_dispatcher::start(const std::string & endpoint) {
+         return false;
+     }
+     LOG_DBG("[%s] connected to %s\n", __func__, endpoint.c_str());
++    this->endpoint = endpoint;
++    queued_set  = std::getenv("GGML_RPC_SYNC_SET") == nullptr;
++    idle_skip   = std::getenv("GGML_RPC_IDLE_SKIP") != nullptr;
++    batch       = std::getenv("GGML_RPC_NO_BATCH") == nullptr;
++    prof_window = rpc_profile_window();
++    prof_t0     = std::chrono::steady_clock::now();
++    // GGML_RPC_BUSY_SPIN: the dispatcher thread and the callers waiting on it spin while commands keep coming
++    // (they block again after RPC_BUSY_SPIN_IDLE_TIME without one), instead of waking each other through the kernel
++    if (std::getenv("GGML_RPC_BUSY_SPIN") != nullptr) {
++        busy_spin_acquire();
++    }
+     running = true;
+     thread = std::thread(rpc_dispatcher_trampoline, this);
+     return true;
+ }
+ 
++// prints the window's counters and starts a new window; dispatcher thread only
++void rpc_dispatcher::profile_print() {
++    const auto     now     = std::chrono::steady_clock::now();
++    const double   wall_ms = rpc_ns_since(prof_t0, now) / 1e6;
++    const double   g       = (double) std::max<uint64_t>(prof_graphs, 1);
++    const uint64_t wait_n  = prof_wait_n.exchange(0, std::memory_order_relaxed);
++    const uint64_t wait_ns = prof_wait_ns.exchange(0, std::memory_order_relaxed);
++    fprintf(stderr, "[rpc-profile] client %s: %" PRIu64 " graphs in %.1f ms (%.3f ms/graph); callers blocked %.3f ms/graph"
++            " in %.2f waits/graph; set queued %s, busy spin %s\n",
++            endpoint.c_str(), prof_graphs, wall_ms, wall_ms / g, wait_ns / 1e6 / g, wait_n / g,
++            queued_set ? "on" : "off", busy_spin_users.load(std::memory_order_relaxed) ? "on" : "off");
++    for (int c = 0; c < RPC_CMD_COUNT; c++) {
++        if (prof_n[c] == 0) {
++            continue;
++        }
++        fprintf(stderr, "[rpc-profile]   %-16s %7.2f /graph  queued->taken %8.1f us  taken->done %8.1f us  (%.3f ms/graph)\n",
++                rpc_cmd_name((rpc_cmd) c), prof_n[c] / g, prof_q_ns[c] / 1e3 / prof_n[c], prof_x_ns[c] / 1e3 / prof_n[c],
++                prof_x_ns[c] / 1e6 / g);
++        prof_n[c] = prof_q_ns[c] = prof_x_ns[c] = 0;
++    }
++    prof_graphs = 0;
++    prof_t0     = now;
++}
++
+ void rpc_dispatcher::work() {
+     auto last_cmd = std::chrono::steady_clock::now();
++    // a request with no response that has more requests queued behind it is left staged in the transport and goes
++    // out with them in one RDMA message; staged requests are flushed before the queue is waited on, before a NONE
++    // marker completes, and (by the transport) before any response is read
++    bool staged = false;
+     while (running) {
++        if (staged && queue.empty()) {
++            RPC_STATUS_ASSERT(sock->flush());
++            staged = false;
++        }
+         rpc_msg_ptr msg_ptr;
+         // spin only while commands keep coming, so an idle dispatcher does not keep a core busy
+         const bool spin = busy_spin_users.load(std::memory_order_relaxed) != 0 &&
+@@ -812,6 +997,8 @@ void rpc_dispatcher::work() {
+         } else if (!queue.pop(&msg_ptr)) {
+             break;
+         }
++        const bool prof = prof_window > 0;
++        const auto t_taken = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+         if (msg_ptr->cmd != RPC_CMD_NONE) {
+             LOG_DBG2("[%s] %s (in: %s, out: %s)\n", __func__, rpc_cmd_name(msg_ptr->cmd),
+                      rpc_log_format_size(msg_ptr->input_size).c_str(), rpc_log_format_size(msg_ptr->output_size).c_str());
+@@ -820,9 +1007,13 @@ void rpc_dispatcher::work() {
+             if (msg_ptr->output) {
+                 bool status = send_rpc_cmd(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->output, msg_ptr->output_size);
+                 RPC_STATUS_ASSERT(status);
++                staged = false;
+             } else {
+-                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size);
++                const bool more = batch && !queue.empty();
++                bool status = send_rpc_cmd_payload(sock, msg_ptr->cmd, msg_ptr->input.get(), msg_ptr->input_size, msg_ptr->payload, msg_ptr->payload_size,
++                                                   /* do_flush = */ !more);
+                 RPC_STATUS_ASSERT(status);
++                staged = more;
+             }
+             if (trace) {
+                 const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - t0;
+@@ -830,9 +1021,29 @@ void rpc_dispatcher::work() {
+             }
+         } else {
+             LOG_DBG3("[%s] sync barrier\n", __func__);
++            // a barrier or an event means "everything before me is out"
++            if (staged) {
++                RPC_STATUS_ASSERT(sock->flush());
++                staged = false;
++            }
++        }
++        if (msg_ptr->queued_bytes > 0) {
++            queued_set_bytes.fetch_sub(msg_ptr->queued_bytes, std::memory_order_relaxed);
++        }
++        if (prof) {
++            const int c = msg_ptr->cmd;
++            prof_n[c]++;
++            prof_q_ns[c] += rpc_ns_since(msg_ptr->t_enq, t_taken);
++            prof_x_ns[c] += rpc_ns_since(t_taken, std::chrono::steady_clock::now());
+         }
++        // after the response, if any, has been written to the caller's memory
++        in_flight.fetch_sub(1, std::memory_order_release);
+         msg_ptr->completion.set_value();
+         last_cmd = std::chrono::steady_clock::now();
++        if (prof && (msg_ptr->cmd == RPC_CMD_GRAPH_COMPUTE || msg_ptr->cmd == RPC_CMD_GRAPH_RECOMPUTE) &&
++                ++prof_graphs >= (uint64_t) prof_window) {
++            profile_print();
++        }
+     }
+ }
+ 
+@@ -989,6 +1200,13 @@ static void ggml_backend_rpc_buffer_set_tensor(ggml_backend_buffer_t buffer, ggm
+     if (rpc_set_tensor_from_cache(*ctx->dispatcher, tensor, wire, data, offset, size, cache_flag)) {
+         return;
+     }
++    // the scheduler's per-token input copies land here (ggml_backend_tensor_copy from host memory): a small write
++    // into a compute buffer is copied and queued; the server applies it before any later command on this
++    // connection, which is everything that can read it. Weights and large writes keep the blocking zero-copy path
++    if (cache_flag == 0 && buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
++            ctx->dispatcher->set_tensor_queued(wire, offset, data, size)) {
++        return;
++    }
+     // | rpc_msg_set_tensor_req | data (size bytes) |
+     auto request = std::make_shared<rpc_msg_set_tensor_req>(rpc_msg_set_tensor_req{ wire, cache_flag, offset });
+     ctx->dispatcher->send(RPC_CMD_SET_TENSOR, request, sizeof(*request), data, size, nullptr, 0);
+@@ -1594,6 +1812,9 @@ public:
+     bool get_alloc_size(const rpc_msg_get_alloc_size_req & request, rpc_msg_get_alloc_size_rsp & response);
+     bool get_device_memory(const rpc_msg_get_device_memory_req & request, rpc_msg_get_device_memory_rsp & response);
+ 
++    // GGML_RPC_PROFILE: time spent waiting for the backends in sync_all_backends(), for the current window
++    uint64_t prof_sync_ns = 0;
++
+     struct stored_graph {
+         std::vector<uint8_t>   buffer;
+         ggml_cgraph          * graph;
+@@ -2204,9 +2425,14 @@ bool rpc_server::graph_recompute(const rpc_msg_graph_recompute_req & request) {
+ 
+ // graph compute is asynchronous; commands that read or write buffer data synchronize first
+ void rpc_server::sync_all_backends() {
++    const bool prof = rpc_profile_window() > 0;
++    const auto t0   = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
+     for (ggml_backend_t backend : backends) {
+         ggml_backend_synchronize(backend);
+     }
++    if (prof) {
++        prof_sync_ns += rpc_ns_since(t0, std::chrono::steady_clock::now());
++    }
+ }
+ 
+ void rpc_server::comm_free_device(uint32_t dev_id) {
+@@ -2629,10 +2855,57 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+     sock->update_caps(req.conn_caps);
+     LOG_DBG("[%s] client connected, transport: %s\n", __func__, sock->transport_name());
+     std::vector<uint8_t> input;
++
++    // GGML_RPC_PROFILE: per window of graph computations, the time spent waiting for the next command (idle), per
++    // command from its first byte to its end, and inside sync_all_backends()
++    using clock = std::chrono::steady_clock;
++    const int prof_window = rpc_profile_window();
++    uint64_t prof_graphs = 0;
++    uint64_t prof_idle_ns = 0;
++    uint64_t prof_n[RPC_CMD_COUNT]  = {};
++    uint64_t prof_ns[RPC_CMD_COUNT] = {};
++    clock::time_point prof_t0 = clock::now();
++    clock::time_point t_cmd;
++    bool have_cmd = false;
++    auto prof_end_cmd = [&]() {
++        if (prof_window <= 0 || !have_cmd) {
++            return;
++        }
++        have_cmd = false;
++        const auto now = clock::now();
++        prof_n[cmd]++;
++        prof_ns[cmd] += rpc_ns_since(t_cmd, now);
++        if ((cmd == RPC_CMD_GRAPH_COMPUTE || cmd == RPC_CMD_GRAPH_RECOMPUTE) && ++prof_graphs >= (uint64_t) prof_window) {
++            const double wall_ms = rpc_ns_since(prof_t0, now) / 1e6;
++            const double g       = (double) prof_graphs;
++            fprintf(stderr, "[rpc-profile] server: %" PRIu64 " graphs in %.1f ms (%.3f ms/graph); idle %.3f ms/graph;"
++                    " waiting for the backends %.3f ms/graph\n",
++                    prof_graphs, wall_ms, wall_ms / g, prof_idle_ns / 1e6 / g, server.prof_sync_ns / 1e6 / g);
++            for (int c = 0; c < RPC_CMD_COUNT; c++) {
++                if (prof_n[c] == 0) {
++                    continue;
++                }
++                fprintf(stderr, "[rpc-profile]   %-16s %7.2f /graph  %8.1f us each  (%.3f ms/graph)\n",
++                        rpc_cmd_name((rpc_cmd) c), prof_n[c] / g, prof_ns[c] / 1e3 / prof_n[c], prof_ns[c] / 1e6 / g);
++                prof_n[c] = prof_ns[c] = 0;
++            }
++            prof_graphs  = 0;
++            prof_idle_ns = 0;
++            server.prof_sync_ns = 0;
++            prof_t0 = now;
++        }
++    };
++
+     while (true) {
++        const clock::time_point t_wait = prof_window > 0 ? clock::now() : clock::time_point();
+         if (!sock->recv_data(&cmd, 1)) {
+             break;
+         }
++        if (prof_window > 0) {
++            t_cmd = clock::now();
++            prof_idle_ns += rpc_ns_since(t_wait, t_cmd);
++            have_cmd = cmd < RPC_CMD_COUNT;
++        }
+         if (cmd >= RPC_CMD_COUNT) {
+             // fail fast if the command is invalid
+             LOG_ERROR("Unknown command: %d\n", cmd);
+@@ -2686,6 +2959,7 @@ static void rpc_serve_client(const std::vector<ggml_backend_t> & backends, const
+         if (!ok) {
+             return;
+         }
++        prof_end_cmd();
+     }
+ }
+ 
+diff --git a/ggml/src/ggml-rpc/transport.cpp b/ggml/src/ggml-rpc/transport.cpp
+index 09683db..e2f867b 100644
+--- a/ggml/src/ggml-rpc/transport.cpp
++++ b/ggml/src/ggml-rpc/transport.cpp
+@@ -72,6 +72,12 @@ struct rdma_conn {
+     void          * tx_buf = nullptr;
+     struct ibv_mr * tx_mr  = nullptr;
+ 
++    // coalescing: the send_data() calls of one message are staged in tx_buf and posted as one SEND at flush(),
++    // when tx_buf is full, or before a receive. The receiver reads the SENDs as a byte stream (rx_off below), so
++    // a peer that does not coalesce reads this stream unchanged, and the reverse
++    bool            coalesce = true;
++    size_t          tx_len   = 0;
++
+     void          * rx_buf = nullptr; // RDMA_RX_DEPTH × RDMA_CHUNK contiguous
+     struct ibv_mr * rx_mr  = nullptr;
+     int             rx_head = 0;
+@@ -151,6 +157,8 @@ struct socket_t::impl {
+ #  else
+     bool rdma_probe();
+     bool rdma_send(const void * data, size_t size);
++    bool rdma_post(const void * data, size_t size);
++    bool rdma_post_staged();
+     bool rdma_recv(void * data, size_t size);
+     bool tcp_peer_closed();
+     bool rdma_activate(uint32_t remote_qpn, uint32_t remote_psn, const uint8_t * remote_gid);
+@@ -329,6 +337,8 @@ bool socket_t::impl::rdma_probe() {
+     rdma->qp = ibv_create_qp(rdma->pd, &qia);
+     if (!rdma->qp) return false;
+     rdma->max_inline = qia.cap.max_inline_data;
++    // GGML_RPC_RDMA_NO_COALESCE: one SEND per send_data() call, as upstream does (for A/B runs)
++    rdma->coalesce = std::getenv("GGML_RPC_RDMA_NO_COALESCE") == nullptr;
+ 
+     rdma->tx_buf = aligned_alloc(4096, RDMA_CHUNK);
+     rdma->rx_buf = aligned_alloc(4096, static_cast<size_t>(RDMA_RX_DEPTH) * RDMA_CHUNK);
+@@ -486,44 +496,76 @@ bool socket_t::impl::rdma_poll(struct ibv_cq * cq, struct ibv_wc * wc) {
+     }
+ }
+ 
+-bool socket_t::impl::rdma_send(const void * data, size_t size) {
++// Posts [data, data + size) as one SEND (size <= RDMA_CHUNK) and waits for its completion. data may be tx_buf.
++bool socket_t::impl::rdma_post(const void * data, size_t size) {
+     rdma_conn * c = rdma.get();
+-    const uint8_t * src = (const uint8_t *)data;
+-    size_t rem = size;
+-    while (rem > 0) {
+-        size_t chunk = std::min(rem, RDMA_CHUNK);
+ 
+-        struct ibv_sge sge = {};
+-        struct ibv_send_wr wr = {}, * bad = nullptr;
+-        wr.opcode  = IBV_WR_SEND;
+-        wr.sg_list = &sge;
+-        wr.num_sge = 1;
++    struct ibv_sge sge = {};
++    struct ibv_send_wr wr = {}, * bad = nullptr;
++    wr.opcode  = IBV_WR_SEND;
++    wr.sg_list = &sge;
++    wr.num_sge = 1;
+ 
+-        if (chunk <= c->max_inline) {
+-            sge.addr   = (uintptr_t)src;
+-            sge.length = chunk;
+-            wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
+-        } else {
+-            memcpy(c->tx_buf, src, chunk);
+-            sge.addr   = (uintptr_t)c->tx_buf;
+-            sge.length = chunk;
+-            sge.lkey   = c->tx_mr->lkey;
+-            wr.send_flags = IBV_SEND_SIGNALED;
++    if (size <= c->max_inline) {
++        sge.addr   = (uintptr_t)data;
++        sge.length = size;
++        wr.send_flags = IBV_SEND_SIGNALED | IBV_SEND_INLINE;
++    } else {
++        if (data != c->tx_buf) {
++            memcpy(c->tx_buf, data, size);
+         }
++        sge.addr   = (uintptr_t)c->tx_buf;
++        sge.length = size;
++        sge.lkey   = c->tx_mr->lkey;
++        wr.send_flags = IBV_SEND_SIGNALED;
++    }
+ 
+-        if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
+-        c->last_active = std::chrono::steady_clock::now();
+-        struct ibv_wc wc;
+-        if (!rdma_poll(c->scq, &wc)) return false;
++    if (ibv_post_send(c->qp, &wr, &bad) != 0) return false;
++    c->last_active = std::chrono::steady_clock::now();
++    struct ibv_wc wc;
++    return rdma_poll(c->scq, &wc);
++}
++
++// Posts the bytes staged in tx_buf, if any, as one SEND.
++bool socket_t::impl::rdma_post_staged() {
++    rdma_conn * c = rdma.get();
++    if (c->tx_len == 0) {
++        return true;
++    }
++    const size_t n = c->tx_len;
++    c->tx_len = 0;
++    return rdma_post(c->tx_buf, n);
++}
+ 
+-        src += chunk;
+-        rem -= chunk;
++bool socket_t::impl::rdma_send(const void * data, size_t size) {
++    rdma_conn * c = rdma.get();
++    const uint8_t * src = (const uint8_t *)data;
++    size_t rem = size;
++    if (!c->coalesce) {
++        while (rem > 0) {
++            const size_t chunk = std::min(rem, RDMA_CHUNK);
++            if (!rdma_post(src, chunk)) return false;
++            src += chunk;
++            rem -= chunk;
++        }
++        return true;
++    }
++    // stage; a full tx_buf is posted at once, the rest at flush() or before the next receive
++    while (rem > 0) {
++        if (c->tx_len == RDMA_CHUNK && !rdma_post_staged()) return false;
++        const size_t n = std::min(rem, RDMA_CHUNK - c->tx_len);
++        memcpy(static_cast<uint8_t *>(c->tx_buf) + c->tx_len, src, n);
++        c->tx_len += n;
++        src += n;
++        rem -= n;
+     }
+     return true;
+ }
+ 
+ bool socket_t::impl::rdma_recv(void * data, size_t size) {
+     rdma_conn * c = rdma.get();
++    // a message must be out before its answer is awaited, even if a caller forgot flush()
++    if (c->tx_len > 0 && !rdma_post_staged()) return false;
+     uint8_t * dst = (uint8_t *)data;
+     size_t rem = size;
+     while (rem > 0) {
+@@ -678,6 +720,10 @@ bool socket_t::impl::flush() {
+     if (use_rdma) {
+         return rdma->flush();
+     }
++#elif defined(GGML_RPC_RDMA)
++    if (use_rdma) {
++        return rdma_post_staged();
++    }
+ #endif
+     return true;
+ }

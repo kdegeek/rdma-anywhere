@@ -1,0 +1,119 @@
+SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+
+libibverbs: run where there is no kernel RDMA core (macOS)
+
+Against rdma-core 61.0. Every change is under #ifdef __APPLE__, so the
+files keep their Linux meaning:
+
+- cmd_ioctl.c, execute_ioctl(): the ioctl() on cmd_fd becomes
+  verbs_darwin_cmd_ioctl(), which behaves as that ioctl (0, or -1 and errno).
+- cmd_fallback.c, _execute_cmd_write() and _execute_cmd_write_ex(): the
+  write() on cmd_fd becomes verbs_darwin_cmd_write(), which behaves as that
+  write (the count written, or -1 and errno).
+- Both include "darwin/darwin_priv.h", which declares the two functions.
+- driver.h, PROVIDER_DRIVER(): the alias that names the provider for static
+  linking is left out; Mach-O has no symbol aliases. The constructor stays.
+
+By reading (nothing had been compiled when this was written), these are the
+only places of the taken files that must change in the source itself. The
+files that speak to the Linux kernel as a whole (ibdev_nl.c, sysfs.c,
+memory.c, neigh.c, util/open_cdev.c, util/rdma_nl.c) are replaced by
+libibverbs/darwin/; util/symver.h is shadowed by a substitute first on the
+include path; what the Mac's headers lack comes from stand-in headers.
+
+--- a/libibverbs/cmd_fallback.c
++++ b/libibverbs/cmd_fallback.c
+@@ -40,6 +40,10 @@
+ #include <unistd.h>
+ #include <valgrind/memcheck.h>
+ 
++#ifdef __APPLE__
++#include "darwin/darwin_priv.h"
++#endif
++
+ /*
+  * Check if the command buffer provided by the driver includes anything that
+  * is not compatible with the legacy interface. If so, then
+@@ -248,8 +252,13 @@
+ 	req->in_words = __check_divide(req_size, 4);
+ 	req->out_words = __check_divide(resp_size, 4);
+ 
++#ifdef __APPLE__
++	if (verbs_darwin_cmd_write(ctx, vreq, req_size) != req_size)
++		return errno;
++#else
+ 	if (write(ctx->cmd_fd, vreq, req_size) != req_size)
+ 		return errno;
++#endif
+ 
+ 	if (resp)
+ 		VALGRIND_MAKE_MEM_DEFINED(resp, resp_size);
+@@ -293,8 +302,13 @@
+ 	if (resp)
+ 		memset(resp, 0, resp_size);
+ 
++#ifdef __APPLE__
++	if (verbs_darwin_cmd_write(ctx, req, req_size) != req_size)
++		return errno;
++#else
+ 	if (write(ctx->cmd_fd, req, req_size) != req_size)
+ 		return errno;
++#endif
+ 
+ 	if (resp)
+ 		VALGRIND_MAKE_MEM_DEFINED(resp, resp_size);
+--- a/libibverbs/cmd_ioctl.c
++++ b/libibverbs/cmd_ioctl.c
+@@ -40,6 +40,10 @@
+ #include <rdma/ib_user_ioctl_cmds.h>
+ #include <valgrind/memcheck.h>
+ 
++#ifdef __APPLE__
++#include "darwin/darwin_priv.h"
++#endif
++
+ /* Number of attrs in this and all the link'd buffers */
+ unsigned int __ioctl_final_num_attrs(unsigned int num_attrs,
+ 				     struct ibv_command_buffer *link)
+@@ -144,8 +148,13 @@
+ 	cmd->hdr.reserved2 = 0;
+ 	cmd->hdr.driver_id = vctx->priv->driver_id;
+ 
++#ifdef __APPLE__
++	if (verbs_darwin_cmd_ioctl(context, &cmd->hdr))
++		return errno;
++#else
+ 	if (ioctl(context->cmd_fd, RDMA_VERBS_IOCTL, &cmd->hdr))
+ 		return errno;
++#endif
+ 
+ 	finalize_attrs(cmd);
+ 
+--- a/libibverbs/driver.h
++++ b/libibverbs/driver.h
+@@ -504,6 +504,17 @@
+  * ibv_static_providers() machinery, and a global constructor for the dlopen
+  * machinery.
+  */
++#ifdef __APPLE__
++/*
++ * Mach-O has no symbol aliases, so there is no verbs_provider_<name> symbol
++ * and no static provider table: the constructor alone registers the provider.
++ */
++#define PROVIDER_DRIVER(provider_name, drv_struct)                             \
++	static __attribute__((constructor)) void provider_name##_register_driver(void) \
++	{                                                                      \
++		verbs_register_driver(&drv_struct);                            \
++	}
++#else
+ #define PROVIDER_DRIVER(provider_name, drv_struct)                             \
+ 	extern const struct verbs_device_ops verbs_provider_##provider_name    \
+ 		__attribute__((alias(stringify(drv_struct))));                 \
+@@ -511,6 +522,7 @@
+ 	{                                                                      \
+ 		verbs_register_driver(&drv_struct);                            \
+ 	}
++#endif
+ 
+ void *_verbs_init_and_alloc_context(struct ibv_device *device, int cmd_fd,
+ 				    size_t alloc_size,
