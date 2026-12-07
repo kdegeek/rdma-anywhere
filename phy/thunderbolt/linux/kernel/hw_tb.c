@@ -17,6 +17,10 @@
  *     through it, no descriptor carries the interrupt bit;
  *   - the host interface is kept powered while a lane exists.
  *
+ * One thing the module this one replaces did not do: with R1's tie-break on (the default), a host
+ * whose host interfaces may not send a lane's first frame says so to the other hosts, through a
+ * directory "rdmany" among its XDomain properties ("what this host's positions are", below).
+ *
  * Register layout of a PCI host interface (USB4 specification, chapter 12):
  * 16 bytes per ring, index word at +8 with the transmit producer in bits
  * 31:16 and the receive consumer in bits 15:0; the other half is the
@@ -36,6 +40,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/suspend.h>
 #include <linux/thunderbolt.h>
+#include <linux/uuid.h>
 
 #include "rdmany_kernel.h"
 
@@ -131,6 +136,60 @@ static DEFINE_IDA(tb_indexes);
 static const struct bus_type *tb_bus;	/* the Thunderbolt bus, once a host interface was seen */
 static void tb_rescan_fn(struct work_struct *work);
 static DECLARE_DELAYED_WORK(tb_rescan, tb_rescan_fn);
+/*
+ * What each host interface carries, counted again when a router comes or goes (tb_bus_notify()), for the default of
+ * its positions' policy auto_reset (linkcore.c: lcore_ctl_carry()). A delayed work on the system's queue, as the rescan and
+ * the positions' slow work are, never a timer. It runs under tb_lock, looks only at controllers whose function is
+ * bound and not being unbound (tb_ctl_bound()), and touches only positions attached to them; controllers and
+ * positions are freed at the module's exit alone, which cancels it and waits for it first (rdmanyk_tb_exit()): an unbind
+ * or the removal of a host interface leaves both in memory, and the work then passes that controller by.
+ */
+static void tb_census_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(tb_census, tb_census_fn);
+#define TB_CENSUS_DELAY_MS	1000	/* after a router's arrival or removal: its registration or removal has ended */
+
+/* ---- what this host's positions are, said to the other hosts (R1's tie-break) ----------------- */
+
+/*
+ * A position's peer learns whether this end may send a lane's first frame (linkcore.c, R1's
+ * tie-break) from a directory this module adds to the host's XDomain properties
+ * (tb_register_property_dir()). The stock driver sends those to every host cabled to this one,
+ * over the connection manager's control channel, during the discovery that comes before it
+ * registers that host at all, and again after a "properties changed" notification (which it
+ * sends by itself whenever a directory is added or removed): the peer has read them before any
+ * lane exists between the two hosts, without a frame on any ring.
+ *
+ * The properties are the host's, the same toward every peer and every host interface (the stock
+ * driver adds only the "deviceid" text and "maxhopid" per peer). The peer knows which host
+ * interface it faces by its domain UUID: its xd->remote_uuid holds the same bytes as this end's
+ * xd->local_uuid. So the directory says, per host interface:
+ *   - prtcstns bit 0 (RDMANYK_XD_ALL_LISTEN): every host interface of this host is one whose
+ *     positions may not send first. Known from the PCI functions alone, before any host is seen,
+ *     so a peer finds it at its very first discovery of this host;
+ *   - otherwise, data "listen": the domain UUIDs of those host interfaces whose positions may not
+ *     send first, as this module has seen them (a domain UUID is known here once a host has been
+ *     seen on that host interface): a host with host interfaces of both kinds.
+ * Nothing is published by a host none of whose positions is such (an Intel host), nor with the
+ * tie-break off: a peer that finds no directory, as toward a Mac or an older module, takes this
+ * end for one that may send first, and waits to hear it, as before the tie-break existed.
+ */
+/* 5543cfaf-e8f8-4c94-b15c-aca6d126bb49: the directory's identity, which says what it means */
+static const uuid_t rdmanyk_xd_uuid = UUID_INIT(0x5543cfaf, 0xe8f8, 0x4c94,
+					    0xb1, 0x5c, 0xac, 0xa6, 0xd1, 0x26, 0xbb, 0x49);
+#define RDMANYK_XD_KEY		"rdmany"
+#define RDMANYK_XD_ALL_LISTEN	BIT(0)
+#define RDMANYK_XD_MAX		8	/* domain UUIDs in "listen" */
+
+struct tb_xd_state {
+	u32 flags;			/* RDMANYK_XD_* */
+	u32 n;				/* domain UUIDs in uuid */
+	u8 uuid[RDMANYK_XD_MAX][16];
+};
+
+/* taken before tb_lock (tb_scan_all()), never under it: what follows */
+static DEFINE_MUTEX(tb_xd_lock);
+static struct tb_property_dir *tb_xd_dir;	/* registered, or NULL */
+static struct tb_xd_state tb_xd_now;		/* what was last asked for, published or not */
 
 /* ---- lanes ---------------------------------------------------------------------------- */
 
@@ -470,6 +529,38 @@ undo:
 	return ret;
 }
 
+/*
+ * lcore_hw_ops.buf_clear: the bytes of the lane's chunks at device addresses addr to addr + len - 1
+ * (as tb_slot_addr() gives them), or every byte of every chunk for len 0; an address of no chunk
+ * of this buffer (a registered region's) touches nothing. The chunks are coherent DMA memory, plain
+ * memory to the CPU on this side.
+ */
+static void tb_buf_clear(struct lcore_lane *ln, bool tx, u64 addr, u32 len)
+{
+	struct tb_lane *tl = ln->hw;
+	struct tb_buf *b = tx ? tl->txb : tl->rxb;
+	u32 chunks = tx ? ln->tx_chunks : ln->rx_chunks, i;
+	u64 end = addr + len;
+
+	if (end < addr)
+		end = U64_MAX;
+	for (i = 0; i < chunks; i++) {
+		u64 lo = b[i].dma, hi = lo + ln->chunk_bytes, from = lo, to = hi;
+
+		if (!b[i].va)
+			continue;
+		if (len) {
+			from = max_t(u64, addr, lo);
+			to = min_t(u64, end, hi);
+			if (from >= to)
+				continue;
+		}
+		memset((u8 *)b[i].va + (from - lo), 0, to - from);
+		if (!len)
+			cond_resched();		/* up to 4 MiB a chunk, 16 chunks a buffer */
+	}
+}
+
 static int tb_mmap(struct lcore_lane *ln, u32 what, u32 chunk, struct vm_area_struct *vma)
 {
 	struct tb_lane *tl = ln->hw;
@@ -508,6 +599,53 @@ static struct device *tb_dma_dev(struct lcore_pos *pos)
 	return &container_of(pos, struct tb_pos, pos)->pdev->dev;
 }
 
+/*
+ * R1's tie-break (lcore_hw_ops.peer_listens): the host cabled at the position says, in its module's
+ * directory among its XDomain properties (above, "what this host's positions are"), that the host
+ * interface this end faces may not send a lane's first frame. Read as the stock driver holds the
+ * properties now, each time it is asked, so that a peer's directory that came or changed since the
+ * position was made counts.
+ *
+ * The position's lock is held (tb_pos_seen() writes tp->xd under it), and the XDomain's is taken
+ * here: the stock driver holds it while it replaces remote_properties (and the object outlives
+ * its host while the position holds its reference), takes no lock of this module's under it, and
+ * neither does this module (tb_pos_fill() takes the position's lock only after it has let the
+ * XDomain's go).
+ */
+static bool tb_peer_listens(struct lcore_pos *pos)
+{
+	struct tb_pos *tp = container_of(pos, struct tb_pos, pos);
+	struct tb_xdomain *xd = tp->xd;
+	struct tb_property_dir *dir;
+	struct tb_property *p;
+	bool yes = false;
+	size_t i, n;
+
+	if (!xd)
+		return false;
+	mutex_lock(&xd->lock);
+	if (!xd->remote_properties || !xd->remote_uuid)
+		goto out;
+	p = tb_property_find(xd->remote_properties, RDMANYK_XD_KEY, TB_PROPERTY_TYPE_DIRECTORY);
+	if (!p || !p->value.dir || !p->value.dir->uuid || !uuid_equal(p->value.dir->uuid, &rdmanyk_xd_uuid))
+		goto out;
+	dir = p->value.dir;
+	p = tb_property_find(dir, "prtcstns", TB_PROPERTY_TYPE_VALUE);
+	if (p && (p->value.immediate & RDMANYK_XD_ALL_LISTEN)) {
+		yes = true;
+		goto out;
+	}
+	p = tb_property_find(dir, "listen", TB_PROPERTY_TYPE_DATA);
+	if (!p || !p->value.data)
+		goto out;
+	n = p->length * 4 / 16;		/* whole UUIDs only */
+	for (i = 0; i < n && !yes; i++)
+		yes = !memcmp(p->value.data + 16 * i, xd->remote_uuid, 16);
+out:
+	mutex_unlock(&xd->lock);
+	return yes;
+}
+
 static const struct lcore_hw_ops tb_hw_ops = {
 	.name = "tb",
 	.lane_alloc = tb_lane_alloc,
@@ -522,9 +660,11 @@ static const struct lcore_hw_ops tb_hw_ops = {
 	.idx_write = tb_idx_write,
 	.slot_addr = tb_slot_addr,
 	.iommu = tb_iommu,
+	.buf_clear = tb_buf_clear,
 	.mmap = tb_mmap,
 	.regs_pfn = tb_regs_pfn,
 	.dma_dev = tb_dma_dev,
+	.peer_listens = tb_peer_listens,
 };
 
 /* ---- positions ------------------------------------------------------------------------ */
@@ -533,25 +673,28 @@ static const struct lcore_hw_ops tb_hw_ops = {
 static void tb_pos_fill(struct tb_pos *tp, struct tb_xdomain *xd)
 {
 	struct lcore_pos *pos = &tp->pos;
-	u8 remote[16] = { };
+	u8 local[16], remote[16] = { };
 
 	pos->peer_vendor = xd->vendor;
 	pos->peer_device = xd->device;
 	pos->max_hop_in = xd->local_max_hopid;
 	pos->max_hop_out = xd->remote_max_hopid;
 	pos->ring_count = xd->tb->nhi->hop_count;
+	memcpy(local, pos->local_uuid, sizeof(local));
 	mutex_lock(&xd->lock);
 	pos->link_speed = xd->link_speed;
 	pos->link_width = xd->link_width;
 	if (xd->local_uuid)
-		memcpy(pos->local_uuid, xd->local_uuid, sizeof(pos->local_uuid));
+		memcpy(local, xd->local_uuid, sizeof(local));
 	if (xd->remote_uuid)
 		memcpy(remote, xd->remote_uuid, sizeof(remote));
 	mutex_unlock(&xd->lock);
 	/* Who the host there is decides where a lost lane's frames may go (lcore_same_peer): a host that
 	 * gave no identity is unknown (all zero), never the previous host's identity left in place.
-	 * The core reads it under the position's lock, which is never taken under the XDomain's. */
+	 * The core reads both identities under the position's lock (R1's tie-break orders them), which
+	 * is never taken under the XDomain's. */
 	mutex_lock(&pos->lock);
+	memcpy(pos->local_uuid, local, sizeof(pos->local_uuid));
 	memcpy(pos->remote_uuid, remote, sizeof(pos->remote_uuid));
 	mutex_unlock(&pos->lock);
 }
@@ -674,12 +817,131 @@ static int tb_ctl_bind(struct lcore_ctl *ctl)
 	return strcmp(drv->name, "thunderbolt") ? -EXDEV : 0;
 }
 
+/*
+ * What a host interface carries (lcore_ctl_ops.carries, linkcore.c: lcore_ctl_carry()): the devices of the stock driver's
+ * tree below its domain, the same walk tb_scan_dev() makes for hosts. Only struct device's own fields and the
+ * exported tb_is_xdomain() are used. Below the host router (a router whose parent is the domain), a child counts
+ * only if it is a device of the Thunderbolt bus itself (struct device's bus, by its name, from domain.c:
+ * tb_bus_type "thunderbolt"); every other child is the router's own and is passed by, whatever it is:
+ *   - a class device (dev->class set): the router's wakeup source (switch.c: device_init_wakeup() on every
+ *     router it adds registers one, of the class "wakeup", whose parent is the router), and any other;
+ *   - a device of no bus or of another bus: the router's USB4 ports (usb4_port.c, no bus; their retimers hang
+ *     below them), its flash (the "nvmem" bus: nvm_active, nvm_non_active).
+ * Of the Thunderbolt bus's own devices, by their device type's name (only the XDomain's type is exported to
+ * modules), from the stock driver's sources (drivers/thunderbolt):
+ *   xdomain.c    tb_xdomain_type   "thunderbolt_xdomain"  another host: a host-to-host link; not looked below
+ *   retimer.c    tb_retimer_type   "thunderbolt_retimer"  a retimer on a link: no device
+ *   switch.c     tb_switch_type    "thunderbolt_device"   a device router: counted, with the routers behind it
+ * and any other device of the bus is counted too, named as one "of a type this module does not know": an error there
+ * falls on the side of auto_reset 0. Not seen here: DisplayPort alternate mode on the same connector, which uses no
+ * router adapter and has no device in this tree.
+ */
+#define TB_BUS_NAME	"thunderbolt"
+#define TB_TYPE_ROUTER	"thunderbolt_device"
+#define TB_TYPE_RETIMER	"thunderbolt_retimer"
+
+struct tb_carry {
+	int devices;			/* device routers, and devices of the bus of a type not known here */
+	char first[48];			/* the first one's name, for the line */
+};
+
+static bool tb_dev_type_is(const struct device *dev, const char *name)
+{
+	return dev->type && dev->type->name && !strcmp(dev->type->name, name);
+}
+
+/* a device of the Thunderbolt bus itself, not a class device a router owns */
+static bool tb_dev_on_bus(const struct device *dev)
+{
+	return !dev->class && dev->bus && dev->bus->name && !strcmp(dev->bus->name, TB_BUS_NAME);
+}
+
+static void tb_carry_count(struct tb_carry *k, struct device *dev, const char *what)
+{
+	if (!k->devices++)
+		snprintf(k->first, sizeof(k->first), "%s%s", dev_name(dev), what);
+}
+
+/* a child of a router */
+static int tb_carry_child(struct device *dev, void *data)
+{
+	struct tb_carry *k = data;
+
+	if (!device_is_registered(dev) || !tb_dev_on_bus(dev))
+		return 0;
+	if (tb_is_xdomain(dev) || tb_dev_type_is(dev, TB_TYPE_RETIMER))
+		return 0;
+	if (tb_dev_type_is(dev, TB_TYPE_ROUTER)) {
+		tb_carry_count(k, dev, "");
+		return device_for_each_child(dev, data, tb_carry_child);
+	}
+	tb_carry_count(k, dev, ", of a type this module does not know");
+	return 0;
+}
+
+/* a child of the domain: the host router, whose children are what the host interface carries */
+static int tb_carry_host(struct device *dev, void *data)
+{
+	if (!device_is_registered(dev) || !tb_dev_on_bus(dev) || !tb_dev_type_is(dev, TB_TYPE_ROUTER))
+		return 0;
+	return device_for_each_child(dev, data, tb_carry_child);
+}
+
+/* tb_lock held, the function bound to the stock driver (tb_ctl_bound()): the devices its domain carries now */
+static int tb_ctl_count(struct tb_ctl *c, char *first, size_t len)
+{
+	struct tb *tb = pci_get_drvdata(c->pdev);
+	struct tb_carry k = { };
+
+	if (!tb)
+		return -ENODEV;
+	device_for_each_child(&tb->dev, &k, tb_carry_host);
+	snprintf(first, len, "%s", k.first);
+	return k.devices;
+}
+
+static int tb_ctl_carries(struct lcore_ctl *ctl, char *first, size_t len)
+{
+	struct tb_ctl *c = container_of(ctl, struct tb_ctl, ctl);
+	int n = -ENODEV;
+
+	mutex_lock(&tb_lock);
+	if (tb_ctl_bound(c))
+		n = tb_ctl_count(c, first, len);
+	mutex_unlock(&tb_lock);
+	return n;
+}
+
+/* tb_lock held: what c carries now, told to the core; nothing where its function is not bound or is being unbound */
+static void tb_ctl_census(struct tb_ctl *c)
+{
+	char first[48] = "";
+	int n;
+
+	if (!tb_ctl_bound(c))
+		return;
+	n = tb_ctl_count(c, first, sizeof(first));
+	lcore_ctl_carry(&c->ctl, n, first);
+}
+
+static void tb_census_fn(struct work_struct *work)
+{
+	struct tb_ctl *c;
+
+	mutex_lock(&tb_lock);
+	if (!tb_going)
+		list_for_each_entry(c, &tb_ctls, node)
+			tb_ctl_census(c);
+	mutex_unlock(&tb_lock);
+}
+
 static const struct lcore_ctl_ops tb_ctl_ops = {
 	.may_reset = tb_ctl_may_reset,
 	.ctl_tx_word = tb_ctl_tx_word,
 	.unbind = tb_ctl_unbind,
 	.reset = tb_ctl_reset,
 	.bind = tb_ctl_bind,
+	.carries = tb_ctl_carries,
 };
 
 /* tb_lock held: the controller of a host interface, if it was made. */
@@ -706,6 +968,11 @@ static struct tb_ctl *tb_ctl_get(struct pci_dev *pdev)
 	/* the name is the PCI function's address: the reset recipe is written with it */
 	lcore_ctl_init(&c->ctl, pci_name(pdev), true);
 	c->ctl.ops = &tb_ctl_ops;
+	/*
+	 * The default of its positions' automatic reset goes by what it carries on the AMD routers, where the
+	 * reset is wanted for the stall the bench met there (linkcore.c: lcore_ctl_carry()); elsewhere it stays off.
+	 */
+	c->ctl.by_carry = pdev->vendor == RDMANYK_PCI_VENDOR_AMD;
 	lcore_kctl_init(&c->ctl);
 	c->pdev = pci_dev_get(pdev);
 	list_add_tail(&c->node, &tb_ctls);
@@ -719,13 +986,58 @@ static struct lcore_ctl *tb_ctl_of(struct pci_dev *pdev)
 	return c ? &c->ctl : NULL;
 }
 
+/*
+ * tb_lock held, a position starting (made, or back after its host interface's driver was bound again): one line when
+ * the host interface works on DMA addresses above 4 GiB, so that every run's notes can tell.
+ *
+ * Why (router 0 of an AMD USB4 host, 2026-11-30): its rings have sat at IOVAs 0xffffffff_xxxxxxxx since 29 Nov, when
+ * the kernel said "Using 64-bit DMA addresses" for it, while router 1's sit below 4 GiB. That line is dma-iommu's
+ * per-device switch (struct dev_iommu pci_32bit_workaround): a PCI device's IOVAs are tried below 4 GiB first until
+ * one such try fails, and from then on never. The switch lives in the device's dev_iommu: it survives the driver's
+ * unbind and bind and a function reset, and only a removal of the function from the PCI bus and its rediscovery
+ * makes a new one.
+ *
+ * The stock driver's probe (nhi.c) sets both masks at 64 bits, then makes its control ring 0 (tb_domain_add), so
+ * ring 0 is made under 64-bit masks at every bind, and after the switch has gone off its IOVA is high. Setting the
+ * function's masks at 32 bits from this module (a diagnostic of 2026-11-30) changed nothing for this module's lanes:
+ * fresh-hop ping-pongs on router 0 toward an Intel Thunderbolt 4 laptop passed 60 of 60, with the masks as the stock
+ * driver sets them, the coherent one at 32 bits, and both at 32 bits alike. Only this line ships.
+ */
+static void tb_pos_dma(struct tb_pos *tp, struct pci_dev *pdev, struct tb_xdomain *xd)
+{
+	struct tb_nhi *nhi = xd->tb->nhi;
+	struct device *dev = &pdev->dev;
+	dma_addr_t tx0 = 0, rx0 = 0;
+	int workaround = -1;
+	unsigned long flags;
+
+	spin_lock_irqsave(&nhi->lock, flags);
+	if (nhi->tx_rings && nhi->tx_rings[0])
+		tx0 = nhi->tx_rings[0]->descriptors_dma;
+	if (nhi->rx_rings && nhi->rx_rings[0])
+		rx0 = nhi->rx_rings[0]->descriptors_dma;
+	spin_unlock_irqrestore(&nhi->lock, flags);
+#ifdef CONFIG_IOMMU_API
+	if (dev->iommu)
+		workaround = dev->iommu->pci_32bit_workaround;
+#endif
+	if (upper_32_bits(tx0) || upper_32_bits(rx0) || workaround == 0)
+		lcore_log(&tp->pos,
+			"this host interface uses 64-bit DMA addresses: its control ring 0's descriptors at %#llx (transmit) and %#llx (receive); the IOMMU %s; DMA masks %u bits (streaming) and %u bits (coherent)",
+			(unsigned long long)tx0, (unsigned long long)rx0,
+			workaround < 0 ? "says nothing of its 32-bit-first allocation for it" :
+			workaround ? "still tries addresses below 4 GiB first for it" :
+			"no longer tries addresses below 4 GiB first for it (it said \"Using 64-bit DMA addresses\" once; that holds until the function is removed from the PCI bus and found again)",
+			fls64(dma_get_mask(dev)), fls64(dev->coherent_dma_mask));
+}
+
 /* tb_lock held: a host is there. */
 static void tb_pos_seen(struct pci_dev *pdev, struct tb_xdomain *xd)
 {
 	struct tb_pos *tp, *found = NULL;
 	bool amd = pdev->vendor == RDMANYK_PCI_VENDOR_AMD;
 	struct lcore_ctl *ctl = tb_ctl_of(pdev);
-	bool replaced;
+	bool replaced, start;
 	int idx;
 
 	if (!ctl)
@@ -784,14 +1096,34 @@ static void tb_pos_seen(struct pci_dev *pdev, struct tb_xdomain *xd)
 		 * either way, and the RDMA device's attribute changes it.
 		 */
 		tp->pos.keep_one = amd;
-		/* off unless the module parameter says otherwise; root changes it (attribute) */
-		tp->pos.auto_reset = lcore_auto_reset;
+		/*
+		 * No cap by controller. An AMD router has two data ring pairs, so two lanes at
+		 * most can exist there anyway, and its rings add when it sends (2.3 to 2.5 GB/s on
+		 * two against 1.07 to 1.19 on one, measured 2026-12-01). The cap of one lane set on
+		 * 2026-11-30 answered failures of "a second ring pair made while the first runs":
+		 * their cause was a lane kept after its owner whose far end was gone, standing
+		 * beside the new lane (its receive ring's end-to-end credit grants could not
+		 * leave, and the host interface served nothing else behind them), which keep_one
+		 * now ends (linkcore.c: lcore_keep_alone_sweep(), lcore_release()). The module parameter
+		 * lanes_max may still decide everywhere, and root sets a position's own with the
+		 * RDMA device's attribute.
+		 */
+		tp->pos.lanes_max = 0;
+		/*
+		 * The module parameter's level (0 by default): set, what the host interface carries never
+		 * changes it. With the parameter "auto": 0 until the count of what its host interface
+		 * carries, at the end of this scan (tb_scan_all(): linkcore.c, lcore_ctl_carry()). Root changes it
+		 * (attribute; "auto" there applies the rule).
+		 */
+		tp->pos.auto_reset = lcore_auto_reset < 0 ? 0 : lcore_auto_reset;
+		tp->pos.auto_reset_set = lcore_auto_reset >= 0;
 		snprintf(tp->pos.where, sizeof(tp->pos.where), "%s/%llx", pci_name(pdev), xd->route);
 		list_add_tail(&tp->node, &tb_positions);
 		found = tp;
 	}
 	tp = found;
 	tp->seen = true;
+	start = !tp->added || tp->pos.dead;
 	/* Another object at this route while the host was thought present: the host went and came
 	 * back between two looks, and the lanes' paths went with the old object (A2 at
 	 * tb_peer_back()). The connection manager makes a new object only once the old one is
@@ -817,6 +1149,8 @@ static void tb_pos_seen(struct pci_dev *pdev, struct tb_xdomain *xd)
 	 * all went (the recipe's unbind and bind) clears a verdict */
 	lcore_pos_attach(&tp->pos, ctl);
 	tb_pos_fill(tp, xd);
+	if (start)
+		tb_pos_dma(tp, pdev, xd);
 	if (!tp->added) {
 		/* identity first (the device's GUID and GIDs come from it), then the device */
 		tp->pos.present = true;
@@ -854,15 +1188,123 @@ static int tb_bus_notify(struct notifier_block *nb, unsigned long action, void *
 static struct notifier_block tb_bus_nb = { .notifier_call = tb_bus_notify };
 static bool tb_bus_nb_on;		/* tb_bus_nb is registered; tb_lock */
 
+/*
+ * tb_lock held: what this host's directory should say now ("what this host's positions are"),
+ * by the rule hw_tb.c's positions are made with (tb_pos_seen(): send_first, by controller where
+ * the parameter is -1). All zero: nothing to say.
+ */
+static void tb_xd_want(struct tb_xd_state *s)
+{
+	struct pci_dev *pdev = NULL;
+	unsigned int nhis = 0, amds = 0, i;
+	struct tb_pos *tp;
+
+	memset(s, 0, sizeof(*s));
+	if (!READ_ONCE(lcore_tiebreak) || rdmanyk_send_first > 0)
+		return;
+	while ((pdev = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, pdev))) {
+		const struct device_driver *drv = READ_ONCE(pdev->dev.driver);
+
+		if (!drv || strcmp(drv->name, "thunderbolt"))
+			continue;
+		nhis++;
+		if (pdev->vendor == RDMANYK_PCI_VENDOR_AMD)
+			amds++;
+	}
+	if (nhis && (rdmanyk_send_first == 0 || amds == nhis)) {
+		s->flags = RDMANYK_XD_ALL_LISTEN;
+		return;
+	}
+	list_for_each_entry(tp, &tb_positions, node) {
+		if (tp->pos.send_first || tp->pos.dead || !memchr_inv(tp->pos.local_uuid, 0, 16))
+			continue;
+		for (i = 0; i < s->n && memcmp(s->uuid[i], tp->pos.local_uuid, 16); i++)
+			;
+		if (i == s->n && s->n < RDMANYK_XD_MAX)
+			memcpy(s->uuid[s->n++], tp->pos.local_uuid, 16);
+	}
+}
+
+/*
+ * tb_xd_lock held, tb_lock not: the directory says `s` from now on. A change is the old directory
+ * removed and the new one added; the stock driver bumps the properties' generation at each and
+ * tells every host cabled to this one, which reads them again (a notification queued while one is
+ * pending goes with it). Said once per change; a failure is said at each try, and tried again at the
+ * next scan (tb_xd_now then says what is published, or nothing).
+ */
+static void tb_xd_publish(const struct tb_xd_state *s)
+{
+	struct tb_property_dir *dir = NULL;
+	char what[RDMANYK_XD_MAX * 38 + 8];
+	const char *verb = tb_xd_dir ? "changed" : "added";
+	unsigned int i, at = 0;
+	int ret = 0;
+
+	if (!memcmp(s, &tb_xd_now, sizeof(*s)))
+		return;
+	if (s->flags || s->n) {
+		dir = tb_property_create_dir(&rdmanyk_xd_uuid);
+		ret = -ENOMEM;
+		if (!dir || tb_property_add_immediate(dir, "prtcid", 1) ||
+		    tb_property_add_immediate(dir, "prtcvers", 1) ||
+		    tb_property_add_immediate(dir, "prtcrevs", 1) ||
+		    tb_property_add_immediate(dir, "prtcstns", s->flags) ||
+		    (s->n && tb_property_add_data(dir, "listen", s->uuid, s->n * 16)))
+			goto fail;
+	}
+	if (tb_xd_dir) {
+		tb_unregister_property_dir(RDMANYK_XD_KEY, tb_xd_dir);
+		tb_property_free_dir(tb_xd_dir);
+		tb_xd_dir = NULL;
+	}
+	if (!dir) {
+		tb_xd_now = *s;
+		pr_info("rdmany_tb: no position of this host is one that may not send first any more: its XDomain directory \"%s\" is withdrawn\n",
+			RDMANYK_XD_KEY);
+		return;
+	}
+	ret = tb_register_property_dir(RDMANYK_XD_KEY, dir);
+	if (ret) {
+		/* the old one is gone already: nothing is published, and the next scan tries again */
+		memset(&tb_xd_now, 0, sizeof(tb_xd_now));
+		goto fail;
+	}
+	tb_xd_dir = dir;
+	tb_xd_now = *s;
+	if (s->flags & RDMANYK_XD_ALL_LISTEN) {
+		snprintf(what, sizeof(what), "every host interface of this host");
+	} else {
+		for (i = 0; i < s->n; i++)
+			at += scnprintf(what + at, sizeof(what) - at, "%s%pUb", i ? ", " : "",
+					(const uuid_t *)s->uuid[i]);
+	}
+	pr_info("rdmany_tb: said to the other hosts (XDomain directory \"%s\"): may not send a lane's first frame: %s%s (R1's tie-break)\n",
+		RDMANYK_XD_KEY, s->flags & RDMANYK_XD_ALL_LISTEN ? "" : "the host interfaces of domain ", what);
+	return;
+fail:
+	/*
+	 * Not built: the directory published before (if any) stays, and tb_xd_now still says what it says, so
+	 * the next scan tries again. Not registered: nothing is published (tb_xd_now cleared above), and the next
+	 * scan tries again. Said at each failed try.
+	 */
+	if (dir)
+		tb_property_free_dir(dir);
+	pr_warn("rdmany_tb: the XDomain directory \"%s\" could not be %s (%d): a peer whose end may not send first will not know that this one may not either, and R1's tie-break will not apply toward it until the next scan\n",
+		RDMANYK_XD_KEY, verb, ret);
+}
+
 static void tb_scan_all(void)
 {
 	struct pci_dev *pdev = NULL;
+	struct tb_xd_state want;
 	struct tb_pos *tp;
 	struct tb_scan s;
 
+	mutex_lock(&tb_xd_lock);
 	mutex_lock(&tb_lock);
 	if (tb_going) {
 		mutex_unlock(&tb_lock);
+		mutex_unlock(&tb_xd_lock);
 		return;
 	}
 	list_for_each_entry(tp, &tb_positions, node)
@@ -879,13 +1321,22 @@ static void tb_scan_all(void)
 			continue;
 		s.pdev = pdev;
 		device_for_each_child(&pdev->dev, &s, tb_scan_dev);
+		/* its positions as they are now: what it carries (a controller exists once a host was seen) */
+		c = tb_ctl_find(pdev);
+		if (c)
+			tb_ctl_census(c);
 	}
 	if (tb_bus && !tb_bus_nb_on && !bus_register_notifier(tb_bus, &tb_bus_nb))
 		tb_bus_nb_on = true;
 	list_for_each_entry(tp, &tb_positions, node)
 		if (!tp->seen && !tp->pos.dead && !tp->going)
 			lcore_pos_peer(&tp->pos, false);
+	/* what the other hosts are told of this host's positions, now that a host may have shown a
+	 * host interface's domain UUID (outside tb_lock: the stock driver's calls walk its bus) */
+	tb_xd_want(&want);
 	mutex_unlock(&tb_lock);
+	tb_xd_publish(&want);
+	mutex_unlock(&tb_xd_lock);
 }
 
 static void tb_rescan_fn(struct work_struct *work)
@@ -901,7 +1352,14 @@ static int tb_bus_notify(struct notifier_block *nb, unsigned long action, void *
 {
 	struct device *dev = data;
 
-	if ((action != BUS_NOTIFY_DEL_DEVICE && action != BUS_NOTIFY_ADD_DEVICE) || !tb_is_xdomain(dev))
+	if (action != BUS_NOTIFY_DEL_DEVICE && action != BUS_NOTIFY_ADD_DEVICE)
+		return NOTIFY_DONE;
+	if (tb_dev_type_is(dev, TB_TYPE_ROUTER)) {
+		/* a router comes or goes: what its host interface carries is counted again once it is done */
+		mod_delayed_work(system_wq, &tb_census, msecs_to_jiffies(TB_CENSUS_DELAY_MS));
+		return NOTIFY_OK;
+	}
+	if (!tb_is_xdomain(dev))
 		return NOTIFY_DONE;
 	/* a host that arrives is given the time to be registered and named */
 	mod_delayed_work(system_wq, &tb_rescan, action == BUS_NOTIFY_ADD_DEVICE ? msecs_to_jiffies(500) : 0);
@@ -996,7 +1454,7 @@ static int tb_pci_notify(struct notifier_block *nb, unsigned long action, void *
 	mutex_lock(&tb_lock);
 	list_for_each_entry_safe(tp, tmp, &ending, going_node) {
 		tp->added = false;
-		rdmanyk_kpos_stop(&tp->pos);
+		lcore_kpos_stop(&tp->pos);
 		lcore_pos_destroy(&tp->pos);
 		tp->going = false;
 		list_del_init(&tp->going_node);
@@ -1102,11 +1560,22 @@ void rdmanyk_tb_exit(void)
 	if (nb_on)
 		bus_unregister_notifier(bus, &tb_bus_nb);
 	cancel_delayed_work_sync(&tb_rescan);
+	/* the count of what the host interfaces carry: queued by that notifier alone (tb_bus_notify()) */
+	cancel_delayed_work_sync(&tb_census);
+	/* 5. No scan runs any more: the directory this module added goes, and the other hosts are
+	 *    told (by the stock driver) that this host's properties changed */
+	mutex_lock(&tb_xd_lock);
+	if (tb_xd_dir) {
+		tb_unregister_property_dir(RDMANYK_XD_KEY, tb_xd_dir);
+		tb_property_free_dir(tb_xd_dir);
+		tb_xd_dir = NULL;
+	}
+	mutex_unlock(&tb_xd_lock);
 	mutex_lock(&tb_lock);
 	list_for_each_entry_safe(tp, tmp, &tb_positions, node) {
 		if (tp->added)
 			rdmanyk_ibdev_del(&tp->pos);
-		rdmanyk_kpos_stop(&tp->pos);
+		lcore_kpos_stop(&tp->pos);
 		lcore_pos_destroy(&tp->pos);
 		if (tp->xd)
 			tb_xdomain_put(tp->xd);

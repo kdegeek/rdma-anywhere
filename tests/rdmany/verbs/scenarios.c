@@ -52,8 +52,7 @@
  * it was built.
  *
  *   setenv               ports 1 and 2 of the scenarios are 1 and 2 in
- *                        RDMANY_SIM, RDMANY_SIM_GROUP and
- *                        RDMANY_TEST_NO_TAKEN: without routing the provider
+ *                        RDMANY_SIM and RDMANY_SIM_GROUP: without routing the provider
  *                        takes a simulated cable between ports 1 and 2 only,
  *                        since its glue names the engine's peer 3 - end
  *                        (provider_macos.c, rdmany_sys_cable_open).
@@ -71,6 +70,10 @@
  *                        does (the provider's last byte is a hash); GIDs 2
  *                        and 3, empty at the provider, do not exist, as at
  *                        the engine.
+ *   ibv_modify_qp        the scenario's own GID 1 and LID, as translated,
+ *                        back to the provider's own (the loopback scenarios
+ *                        name their own device); any other address as it is.
+ *   ibv_create_ah        the same for a datagram handle (ud-loopback).
  *   main                 renamed scen_test_main; the main at the end checks
  *                        the back end and the scenario names first.
  *
@@ -134,10 +137,7 @@
  *                        (ports 1 and 2 only) and not set, for the same
  *                        reason. RDMANY_BACKEND is dropped: the back end is
  *                        the system file's answer (provider_linux.c,
- *                        rdmany_sys_backend). RDMANY_TEST_NO_TAKEN names
- *                        ports, and becomes the cable's ends (1: 1, 2: 2),
- *                        which the engine compares with its own port
- *                        (transport.c). Every other variable passes as the
+ *                        rdmany_sys_backend). Every other variable passes as the
  *                        scenario sets it: RDMANY_CONNECT_TIMEOUT_MS (0
  *                        already, the provider's default), RDMANY_PEER_
  *                        WAIT_MS, RDMANY_QUIET_CLOSE (1 already, the
@@ -179,9 +179,10 @@
  *   new process is served on the same context once it says hello (it connects
  *   only after the survivor has flushed, since it needs the survivor's new
  *   queue pair number).
- * - The scenarios that test_verbs.c runs only on a cable back end (peer-lost-
- *   silent, peer-stopped-silent, peer-restart-late) need RDMANY_TEST_BACKEND
- *   set (sim): through the provider it only opens them.
+ * - The scenarios that test_verbs.c runs only on a cable back end (SC_CABLE:
+ *   peer-lost-silent, peer-stopped-silent, peer-restart-late, queued-sends-idle)
+ *   run here with RDMANY_TEST_BACKEND unset too: through the provider every
+ *   scenario is on a cable, so main sets it to sim when it is not set.
  */
 #define _GNU_SOURCE		/* as test_verbs.c defines it: the same, empty */
 #include <errno.h>
@@ -216,15 +217,23 @@ static const struct {
 
 static unsigned int scen_test_port, scen_sim_port;	/* this process's end, from its RDMANY_SIM */
 
+static void fline_put(int fd, char *b, size_t cap, size_t n);	/* test_verbs.c's: a line written whole */
+
 static void __attribute__((noreturn, format(printf, 1, 2))) scen_fail(const char *fmt, ...)
 {
+	char b[16384];
 	va_list ap;
+	size_t n;
+	int k = snprintf(b, sizeof(b), "  [port %u] FAIL %s: ", scen_test_port, __FILE__);
 
-	fprintf(stderr, "  [port %u] FAIL %s: ", scen_test_port, __FILE__);
-	va_start(ap, fmt);
-	vfprintf(stderr, fmt, ap);
-	va_end(ap);
-	fputc('\n', stderr);
+	n = k > 0 ? (size_t)k : 0;
+	if (n < sizeof(b)) {
+		va_start(ap, fmt);
+		k = vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+		va_end(ap);
+		n += k > 0 ? (size_t)k : 0;
+	}
+	fline_put(fileno(stderr), b, sizeof(b), n);
 	exit(1);
 }
 
@@ -285,17 +294,45 @@ static int scen_setenv(const char *name, const char *value, int overwrite)
 		scen_test_port = (unsigned int)strtoul(colon + 1, NULL, 10);
 		scen_sim_port = scen_sim_of(scen_test_port);
 		value = buf;
-	} else if (!strcmp(name, "RDMANY_SIM_GROUP") || !strcmp(name, "RDMANY_TEST_NO_TAKEN")) {
-		/* the engine compares RDMANY_TEST_NO_TAKEN with its own port, which is the cable's end here */
+	} else if (!strcmp(name, "RDMANY_SIM_GROUP")) {
 		scen_map_list(name, value, buf, sizeof(buf), &count);
+		/* a scenario of one process on one port ("24"): the cable's other end with it, as the module's software
+		 * cable always has both devices. The provider lists a simulated port only on a cable (provider_macos.c,
+		 * rdmany_scan), and nothing of the cable is opened by registrations and queries alone. */
+		if (count == 1) {
+			n = (int)strlen(buf);
+			snprintf(buf + n, sizeof(buf) - (size_t)n, ",%u", buf[0] == '1' ? 2u : 1u);
+		}
 		value = buf;
 	}
 	return setenv(name, value, overwrite);	/* libc's: the macro is defined below */
 }
 #else	/* __linux__: the software cable of the kernel module rdmany_tb */
 
-/* The devices of the cable's two ends, by the end numbers of scen_ports less one: rdmany0 is end 1. */
-static const char *const scen_cable_dev[] = { "rdmany0", "rdmany1" };
+/* The devices of the cable's two ends, by the end numbers of scen_ports less one: rdmany0 is end 1. A module
+ * loaded with its host interfaces looked at as well (tb=1) names its software cable's ends otherwise (its
+ * soft_name parameter: rdmanys0 and rdmanys1 by default then): SCEN_CABLE_DEVS=<end 1>,<end 2> names them. */
+static const char *scen_cable_dev[] = { "rdmany0", "rdmany1" };
+
+static void scen_cable_devs(void)
+{
+	static char names[2][64];
+	/* RDMANY_SCEN_CABLE_DEVS too: the bench's memlock-exec.sh passes RDMANY_* names only */
+	const char *v = getenv("SCEN_CABLE_DEVS"), *comma;
+
+	if (!v || !*v)
+		v = getenv("RDMANY_SCEN_CABLE_DEVS");
+	if (!v || !*v)
+		return;
+	comma = strchr(v, ',');
+	if (!comma || comma == v || !comma[1] || (size_t)(comma - v) >= sizeof(names[0]) ||
+	    strlen(comma + 1) >= sizeof(names[1]) || strchr(comma + 1, ','))
+		scen_fail("SCEN_CABLE_DEVS=%s: not <end 1's device>,<end 2's device>", v);
+	snprintf(names[0], sizeof(names[0]), "%.*s", (int)(comma - v), v);
+	snprintf(names[1], sizeof(names[1]), "%s", comma + 1);
+	scen_cable_dev[0] = names[0];
+	scen_cable_dev[1] = names[1];
+}
 
 /* test_verbs.c's setenv on Linux: the runner's (each process's port, the scenario's variable) and the
  * scenarios'. The simulated cable's variables give the port and are checked; nothing of the provider reads
@@ -323,11 +360,6 @@ static int scen_setenv(const char *name, const char *value, int overwrite)
 	if (!strcmp(name, "RDMANY_SIM_GROUP")) {
 		scen_map_list(name, value, buf, sizeof(buf), &count);	/* ports 1 and 2 only, or the process stops */
 		return 0;
-	}
-	if (!strcmp(name, "RDMANY_TEST_NO_TAKEN")) {
-		/* the engine compares it with its own port (transport.c), which is the cable's end here */
-		scen_map_list(name, value, buf, sizeof(buf), &count);
-		value = buf;
 	}
 	return setenv(name, value, overwrite);	/* libc's: the macro is defined below */
 }
@@ -385,12 +417,13 @@ static const char *scen_cable_check(void)
 		peer[e] += 6;
 	}
 	if (strncmp(local[0], peer[1], 36) || strncmp(local[1], peer[0], 36)) {
-		snprintf(why, sizeof(why), "rdmany0 and rdmany1 are not the two ends of one cable (each one's identity is "
-			 "not the other's peer)");
+		snprintf(why, sizeof(why), "%s and %s are not the two ends of one cable (each one's identity is "
+			 "not the other's peer)", scen_cable_dev[0], scen_cable_dev[1]);
 		return why;
 	}
 	if (strncmp(local[0], local[1], 36) >= 0) {
-		snprintf(why, sizeof(why), "rdmany0's identity is not the lower of the two: it is not end 1 of the cable");
+		snprintf(why, sizeof(why), "%s's identity is not the lower of the two: it is not end 1 of the cable",
+			 scen_cable_dev[0]);
 		return why;
 	}
 	return NULL;
@@ -510,6 +543,58 @@ static int scen_query_gid(struct ibv_context *context, uint8_t port_num, int ind
 	return ret;
 }
 
+/* test_verbs.c's ibv_modify_qp: the scenario's own address as the two functions above translated it (its GID 1
+ * ending in its port, its LID its port plus one) goes back to the provider's own, so that a queue pair toward its own
+ * device (the loopback scenarios, the engine's design notes section 29) names this device as the provider knows it. Every
+ * other address passes as it is: a peer's GID (the scenario's own with the peer's port as its last byte) is none of
+ * this device's, and without routing the provider takes it for the cable's other end, as before. */
+static int scen_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask)
+{
+	struct ibv_qp_attr a;
+
+	if (!attr || !(mask & IBV_QP_AV))
+		return ibv_modify_qp(qp, attr, mask);	/* rdma-core's: the macro is defined below */
+	a = *attr;
+	if (a.ah_attr.is_global) {
+		union ibv_gid own;
+
+		if (!ibv_query_gid(qp->context, 1, 1, &own) && !memcmp(own.raw, a.ah_attr.grh.dgid.raw, 15) &&
+		    a.ah_attr.grh.dgid.raw[15] == (uint8_t)scen_test_port)
+			a.ah_attr.grh.dgid = own;
+	} else if (a.ah_attr.dlid == scen_test_port + 1) {
+		struct ibv_port_attr pa;
+
+		if (!ibv_query_port(qp->context, 1, &pa))
+			a.ah_attr.dlid = pa.lid;
+	}
+	return ibv_modify_qp(qp, &a, mask);
+}
+
+/* test_verbs.c's ibv_create_ah: as scen_modify_qp, the scenario's own GID 1 and LID, as translated, back to the
+ * provider's own, so that a datagram handle toward its own device (ud-loopback) names this device as the provider
+ * knows it. Every other address passes as it is. */
+static struct ibv_ah *scen_create_ah(struct ibv_pd *pd, struct ibv_ah_attr *attr)
+{
+	struct ibv_ah_attr a;
+
+	if (!attr)
+		return ibv_create_ah(pd, attr);	/* rdma-core's: the macro is defined below */
+	a = *attr;
+	if (a.is_global) {
+		union ibv_gid own;
+
+		if (!ibv_query_gid(pd->context, 1, 1, &own) && !memcmp(own.raw, a.grh.dgid.raw, 15) &&
+		    a.grh.dgid.raw[15] == (uint8_t)scen_test_port)
+			a.grh.dgid = own;
+	} else if (a.dlid == scen_test_port + 1) {
+		struct ibv_port_attr pa;
+
+		if (!ibv_query_port(pd->context, 1, &pa))
+			a.dlid = pa.lid;
+	}
+	return ibv_create_ah(pd, &a);
+}
+
 /* ---- the shared file, unchanged --------------------------------------------------------------------- */
 
 #undef ibv_get_device_name
@@ -518,6 +603,8 @@ static int scen_query_gid(struct ibv_context *context, uint8_t port_num, int ind
 #define ibv_get_device_name(device) scen_device_name(device)
 #define ibv_query_port(context, port_num, attr) scen_query_port(context, port_num, attr)
 #define ibv_query_gid(context, port_num, index, gid) scen_query_gid(context, port_num, index, gid)
+#define ibv_modify_qp(qp, attr, mask) scen_modify_qp(qp, attr, mask)
+#define ibv_create_ah(pd, attr) scen_create_ah(pd, attr)
 #define setenv(name, value, overwrite) scen_setenv(name, value, overwrite)
 #define main scen_test_main
 #ifdef __linux__
@@ -583,7 +670,7 @@ int rdmany_route_describe(const char *spec, struct rdmany_route_dev *out)
 /* The two-host scenarios run over the cable back end: LINK_ALL of tests/rdmany/engine/run.sh. */
 static char scen_scope[][48] = {
 	"order", "backpressure", "wrap", "wrap-small-arena", "limits", "peer-closes", "peer-killed",
-	"peer-restart", "reliable", "reliable-old-peer", "peer-never-comes", "peer-never-comes-unreliable",
+	"peer-restart", "reliable", "peer-never-comes", "peer-never-comes-unreliable",
 	"seven-queue-pairs", "two-threads",
 	/* added on rdmany-engine-next: a peer that ends or falls silent, served again on the same context (the
 	 * peer-lost work, backend_link.c lb_silence; the last two run only when named in test_verbs.c's own runs) */
@@ -602,9 +689,84 @@ static char scen_scope[][48] = {
 	"pingpong-end-reliable", "pingpong-end-reliable-no-repost", "pingpong-end-unreliable",
 	/* a receive waited on when the peer closes in order: a stop under abort past the quiet rule's bound */
 	"peer-closes-while-recv-waited",
+	/* receives waited on toward a peer never heard (its process gone before its first word): the bound of a peer that
+	 * never came, under the two policies (test_verbs.c, unheard_a) */
+	"peer-unheard-recv", "peer-unheard-recv-unreliable", "peer-unheard-recv-killed", "peer-unheard-recv-srq",
+	"peer-unheard-recv-armed",
 	/* the device's max_qp made and the next refused with ENOMEM: through the provider, the module's count
 	 * (RDMANY_TB_MAX_QP, device-wide: alone on the device); one process only, port 24 */
 	"scale-max-qp",
+	/* the one-sided work (docs section 22): eight entries, receives of no buffer, the keys, then write, write and
+	 * send with immediate, read, FastReduce's exchange, order and fence, the refusals, the protection checks; and a
+	 * length error on a reliable queue pair */
+	"os-sge8", "os-recv-zero-sge", "os-keys", "os-write", "os-write-uc", "os-fastreduce", "os-imm", "os-imm-uc",
+	"os-reset-held", "qp-reset-rebind", "qp-reset-rebind-unbound", "qp-reset-rebind-target-first",
+	"qp-reset-oneside-unbound", "qp-reset-oneside-bound", "qp-reset-oneside-up", "rv-reset-late-peer",
+	"rv-reset-late-peer-unbound", "rv-peer-restart-stale", "rv-peer-restart-stale-honest", "qp-settle-destroy",
+	"qp-passive-no-helper", "rv-peer-restart-arena", "rv-arena-clear-race", "rv-held-burst", "drain-closed-send-first",
+	"drain-killed-send-first", "drain-pingpong-end", "drain-never-up", "link-lost-once",
+	"rv-send-split-session", "os-read",
+	"os-order", "os-read-fence", "os-refusals", "os-peer-without", "os-prot-key", "os-prot-noflag-qp", "os-prot-shape",
+	"os-prot-session", "os-prot-tail", "os-dereg-race", "os-two-threads", "os-peer-leaves-reads", "os-uc-drop",
+	"os-arm-lazy", "os-write-nostray", "os-prot-qp-err", "os-post-before-up",
+	"os-dereg-bind-race", "os-read-budget",
+	"os-read-budget-edge", "os-prot-uc-budget", "os-prot-late-read", "os-prot-engine-err",
+	"os-prot-dereg-queued", "os-prot-recv-noflag", "os-prot-sge-wrap",
+	"os-prot-recv-dereg", "os-prot-mr-wrap", "os-prot-recv-dereg-reuse", "os-prot-recv-dereg-alias",
+	"os-prot-read-dereg-alias",
+	/* the immediate in the record (design 16): a write with immediate toward a queue pair without remote write, of no
+	 * length with and without it, and 3 x 82 immediates across the rings' end */
+	"os-imm-forged-noflag", "os-imm-forged-zero", "os-imm-ring-wrap",
+	/* forged records and requests: their switches exist only in the engine suite's own build (RDMANY_TESTING), so
+	 * here each says so and passes */
+	"os-imm-forged-len", "os-imm-forged-side", "os-imm-forged-flag", "os-imm-forged-session", "os-imm-forged-reset",
+	"os-imm-forged-partial", "os-prot-uc-cut",
+	"os-ll128-order", "len-error-reliable",
+	/* atomics (section 22.7): the values found and order, against the target's own CPU atomics, a peer without them,
+	 * the protection checks */
+	"atom-basic", "atom-concurrent", "atom-peer-without", "atom-prot-align", "atom-prot-noflag-mr", "atom-prot-noflag-qp",
+	"atom-prot-after",
+	/* the device's numbers: distinct 16-bit indices, never 0 or 1, none 0xFFFFFF; a queue pair made again gets
+	 * another number (the module's, interface 2, or the glue's own numbers on the Darwin seam) */
+	"scale-qpn-unique",
+	/* a registration refused for the locked-memory limit says so, with the way to raise it */
+	"reg-memlock",
+	/* datagrams (the engine's design notes, section 24): address handles alone, the kernel's twins; then datagram queue
+	 * pairs (U1); the last must fail (RDMANY_UD=0 at both ends) */
+	"ud-ah", "ud-unicast", "ud-pingpong", "ud-drops", "ud-peer-left", "ud-never-came", "ud-peer-without", "ud-dummy-qp",
+	"ud-with-rc", "ud-destroy-busy", "ud-win-stray", "ud-recv-readonly", "ud-prot-recv-dereg", "ud-prot-recv-dereg-alias", "ud-loopback",
+	/* a device closed with a datagram waiting in a queue pair left alive: its link closes with that close, before
+	 * the provider closes the link's cable (rdmany_free_context) */
+	"ud-close-waiting", "ud-off-must-fail",
+	/* a device closed with a connected queue pair left alive and a send of it waiting, then opened again: the close
+	 * destroys the queue pair (the engine's close, which the provider's rdmany_free_context reaches) */
+	"close-qp-queued", "close-qp-queued-rc",
+	/* loopback (docs section 29): queue pairs toward their own device, by its own GID 1 or LID (translated back by
+	 * scen_modify_qp); the cable's other end runs no process, or (loopback-other) holds the number named */
+	"rc-loopback", "uc-loopback", "loopback-other",
+	/* sends queued for want of room go on whatever the program polls, and from the link's helper while it calls
+	 * nothing (verbs_front.c, g_queued; through the provider the helper's hook is set at the first queued send) */
+	"cross-cq-progress", "cmatose-pattern", "queued-sends-idle",
+	/* shared receive queues (the engine's design notes, section 23; these run only when named in test_verbs.c's own runs
+	 * too): their events come through the module's method to the asynchronous descriptor (RDMANY_TB_METHOD_OBJ_EVENT) */
+	"srq-many-qps", "srq-many-qps-reliable", "srq-empty-rnr", "srq-empty-rnr-reliable", "srq-limit", "srq-last-wqe",
+	"srq-peer-leaves", "srq-peer-sends-then-closes", "srq-peer-killed", "srq-len-error", "srq-refusals", "srq-fair",
+	"srq-large", "srq-mixed", "srq-pingpong-end-reliable", "srq-prot-recv-noflag", "srq-prot-recv-dereg",
+	"srq-prot-recv-dereg-alias",
+	/* the extended queue pair through the provider (ibv_create_qp_ex, ibv_wr_*: the engine's design notes, section 27;
+	 * qpex-inline-nomem and qpex-partial-is-caught need the engine suite's own build and are not run here) */
+	"qpex-pingpong", "qpex-pingpong-reliable", "qpex-faults", "qpex-onesided",
+	/* a link given up at one end while both processes live on: the other end fails its requests, or stops, by its own
+	 * rule (test_verbs.c, lp_survivor); -marked with both ends' queue pairs read for their statuses (the plug-in's) */
+	"lost-peer-alive", "lost-peer-alive-two", "lost-peer-alive-srq", "lost-peer-alive-marked", "lost-peer-alive-stream",
+	/* why a queue pair failed, as rdmanydv_qp_failure answers (peer-lost-silent and the peer-closes-* above check it);
+	 * must fail in a testing set (RDMANY_TEST_QP_CAUSE_NONE: the answer 0 whatever was recorded). Linux only: on a
+	 * Mac these scenarios run against the library as released (check-macos step 8), where rdma-core/linux/build-provider.sh's testing
+	 * switches do not exist, so the run cannot fail for its reason there; the cause itself is checked on a Mac by
+	 * peer-lost-silent and the peer-closes-* scenarios */
+#ifdef __linux__
+	"peer-lost-silent-cause-is-caught",
+#endif
 };
 #define SCEN_NSCOPE (sizeof(scen_scope) / sizeof(scen_scope[0]))
 
@@ -628,6 +790,8 @@ int main(int argc, char **argv)
 	}
 	if (be && !strcmp(be, "sim-lanes") && (!lanes || !*lanes))
 		(setenv)("RDMANY_LANES", "10,11", 1);	/* libc's; the engine's own default lanes */
+	if (!be || !*be)
+		(setenv)("RDMANY_TEST_BACKEND", "sim", 1);	/* a cable: SC_CABLE scenarios run, as on the cable */
 	for (int a = 1; a < argc; a++) {
 		size_t k;
 
@@ -674,6 +838,8 @@ int main(int argc, char **argv)
 	}
 	if (be && !strcmp(be, "sim-lanes") && (!lanes || !*lanes))
 		(setenv)("RDMANY_LANES", "10,11", 1);	/* libc's */
+	if (!be || !*be)
+		(setenv)("RDMANY_TEST_BACKEND", "sim", 1);	/* the kernel's cable: SC_CABLE scenarios run */
 	for (int a = 1; a < argc; a++) {
 		size_t k;
 
@@ -686,6 +852,7 @@ int main(int argc, char **argv)
 		}
 	}
 	/* the scenarios send frames: where rdmany0 or rdmany1 is a real cable they would reach another machine */
+	scen_cable_devs();
 	why = scen_cable_check();
 	if (why) {
 		fprintf(stderr, "scenarios: %s.\nscenarios: this program runs only on the two ends of a software cable "

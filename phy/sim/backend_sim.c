@@ -43,8 +43,10 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -116,7 +118,7 @@ struct wire_item {
 };
 
 struct sim_ep {
-	struct rdmany_ep ep;
+	struct rdmany_link_ep ep;
 	char dir[200];
 	struct sim_table *fab;
 	unsigned index;           /* my entry in fab->ports */
@@ -156,6 +158,24 @@ static void lock(struct sim_ep *s)
 static void unlock(struct sim_ep *s)
 {
 	atomic_flag_clear_explicit(&s->lock, memory_order_release);
+}
+
+/* At exit (backend.h, rdmany_at_exit), tried for about 100 ms and never waited for: 0 had, -1 not (the store is then
+ * left out, as at an abnormal end). Elsewhere: lock(). */
+static int lock_maybe_exit(struct sim_ep *s)
+{
+	struct timespec nap = { 0, 1000000 };
+
+	if (!rdmany_at_exit) {
+		lock(s);
+		return 0;
+	}
+	for (int i = 0; i < 100; i++) {
+		if (!atomic_flag_test_and_set_explicit(&s->lock, memory_order_acquire))
+			return 0;
+		nanosleep(&nap, NULL);
+	}
+	return -1;
 }
 
 static uint64_t rnd(struct sim_ep *s)
@@ -204,14 +224,38 @@ static int sim_enumerate(char specs[][RDMANY_SPEC_MAX], int max)
 	return n;
 }
 
+/* A file descriptor could not be had (EMFILE: this process's limit; ENFILE: the system's): one line that names it,
+ * with the limit, and the errno for the caller to pass on, never EIO. Any other errno: returned as it is. */
+static int sim_fd_short(const char *what, int err)
+{
+	struct rlimit rl;
+
+	if (err != EMFILE && err != ENFILE)
+		return -err;
+	if (getrlimit(RLIMIT_NOFILE, &rl))
+		rl.rlim_cur = 0;
+	if (err == EMFILE)
+		fprintf(stderr, "rdmany sim: %s: %s (EMFILE): this process has no file descriptor left (soft limit %llu, ulimit -n); "
+			"a simulated device holds one per peer slot, its areas' files\n", what, strerror(err), (unsigned long long)rl.rlim_cur);
+	else
+		fprintf(stderr, "rdmany sim: %s: %s (ENFILE): the system has no open file left (fs.file-max)\n", what,
+			strerror(err));
+	return -err;
+}
+
+/* The fabric's table; NULL with errno set (a descriptor that could not be had: said, sim_fd_short). */
 static struct sim_table *table_open(const char *dir)
 {
 	char path[256];
 	snprintf(path, sizeof(path), "%s/table", dir);
 	mkdir(dir, 0700);
 	int fd = open(path, O_RDWR | O_CREAT, 0600);
-	if (fd < 0)
+	if (fd < 0) {
+		int err = errno;
+		sim_fd_short(path, err);
+		errno = err;
 		return NULL;
+	}
 	flock(fd, LOCK_EX);
 	if (ftruncate(fd, sizeof(struct sim_table))) {
 		close(fd);
@@ -439,7 +483,7 @@ static void piece_deliver(struct sim_ep *s, unsigned i)
 	s->pieces[i] = s->pieces[--s->npieces];
 }
 
-static void sim_wc_copy(struct rdmany_ep *ep, void *dst, const void *src, size_t n)
+static void sim_wc_copy(struct rdmany_link_ep *ep, void *dst, const void *src, size_t n)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_map *m;
@@ -479,7 +523,7 @@ static void sim_wc_copy(struct rdmany_ep *ep, void *dst, const void *src, size_t
 	unlock(s);
 }
 
-static void sim_fence(struct rdmany_ep *ep)
+static void sim_fence(struct rdmany_link_ep *ep)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	if (s->drop_fence)
@@ -490,7 +534,7 @@ static void sim_fence(struct rdmany_ep *ep)
 	unlock(s);
 }
 
-static void sim_uc_store64(struct rdmany_ep *ep, void *dst, uint64_t v)
+static void sim_uc_store64(struct rdmany_link_ep *ep, void *dst, uint64_t v)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	if (s->wire) {
@@ -502,11 +546,12 @@ static void sim_uc_store64(struct rdmany_ep *ep, void *dst, uint64_t v)
 	}
 }
 
-static void sim_uc_store32(struct rdmany_ep *ep, void *dst, uint32_t v)
+static void sim_uc_store32(struct rdmany_link_ep *ep, void *dst, uint32_t v)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	if (s->wire) {
-		lock(s);
+		if (lock_maybe_exit(s))
+			return;
 		wire_send(s, dst, &v, 4);
 		unlock(s);
 	} else {
@@ -516,7 +561,7 @@ static void sim_uc_store32(struct rdmany_ep *ep, void *dst, uint32_t v)
 
 /* ---- open / close ------------------------------------------------------------ */
 
-static int sim_open(const char *spec, struct rdmany_ep **out)
+static int sim_open(const char *spec, struct rdmany_link_ep **out)
 {
 	struct sim_ep *s = calloc(1, sizeof(*s));
 	const char *model = getenv("RDMANY_SIM_MODEL");
@@ -533,8 +578,9 @@ static int sim_open(const char *spec, struct rdmany_ep **out)
 	}
 	s->fab = table_open(s->dir);
 	if (!s->fab) {
+		int rc = errno == EMFILE || errno == ENFILE ? -errno : -EIO;
 		free(s);
-		return -EIO;
+		return rc;
 	}
 	uint32_t port = (uint32_t)strtoul(spec ? spec : "", NULL, 0);
 	s->index = SIM_MAX_PORTS;
@@ -601,7 +647,7 @@ static int sim_open(const char *spec, struct rdmany_ep **out)
 	return 0;
 }
 
-static void sim_close(struct rdmany_ep *ep)
+static void sim_close(struct rdmany_link_ep *ep)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_port *me = &s->fab->ports[s->index];
@@ -643,7 +689,7 @@ static void sim_close(struct rdmany_ep *ep)
 
 /* ---- control page -------------------------------------------------------------- */
 
-static int sim_ctl_read32(struct rdmany_ep *ep, uint32_t off, uint32_t *val)
+static int sim_ctl_read32(struct rdmany_link_ep *ep, uint32_t off, uint32_t *val)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_table *f = s->fab;
@@ -697,7 +743,7 @@ static int sim_ctl_read32(struct rdmany_ep *ep, uint32_t off, uint32_t *val)
 	return 0;
 }
 
-static int sim_ctl_write32(struct rdmany_ep *ep, uint32_t off, uint32_t val)
+static int sim_ctl_write32(struct rdmany_link_ep *ep, uint32_t off, uint32_t val)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_table *f = s->fab;
@@ -778,8 +824,10 @@ static void *sim_map(struct sim_ep *s, uint64_t off, size_t len, int wc)
 	}
 	area_path(s, path, sizeof(path), q->port, bbus);
 	int fd = open(path, O_RDWR);
-	if (fd < 0)
+	if (fd < 0) {
+		sim_fd_short(path, errno);      /* said when no descriptor could be had; the window then fails to map */
 		return NULL;
+	}
 	uint8_t *shared = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 	if (shared != MAP_FAILED && part &&
 	    mmap(shared, part, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)start) == MAP_FAILED) {
@@ -809,17 +857,17 @@ static void *sim_map(struct sim_ep *s, uint64_t off, size_t len, int wc)
 	return m->va;
 }
 
-static void *sim_map_uc(struct rdmany_ep *ep, uint64_t off, size_t len)
+static void *sim_map_uc(struct rdmany_link_ep *ep, uint64_t off, size_t len)
 {
 	return sim_map((struct sim_ep *)ep, off, len, 0);
 }
 
-static void *sim_map_wc(struct rdmany_ep *ep, uint64_t off, size_t len)
+static void *sim_map_wc(struct rdmany_link_ep *ep, uint64_t off, size_t len)
 {
 	return sim_map((struct sim_ep *)ep, off, len, 1);
 }
 
-static void sim_unmap(struct rdmany_ep *ep, void *va, size_t len)
+static void sim_unmap(struct rdmany_link_ep *ep, void *va, size_t len)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	(void)len;
@@ -873,6 +921,8 @@ static int sim_buf_get(void *ctx, unsigned index, size_t len, size_t align, stru
 	s->next_bus = ((b + len + 0xFFFFFull) & ~0xFFFFFull) + SIM_MAC_PAGE;   /* next one off alignment again */
 	area_path(s, path, sizeof(path), me->port, b);
 	int fd = open(path, O_RDWR | O_CREAT, 0600);
+	if (fd < 0 && (errno == EMFILE || errno == ENFILE))
+		return sim_fd_short(path, errno);
 	/* never shrink a file a peer of an earlier process may still map */
 	if (fd < 0 || fstat(fd, &st) || (st.st_size < (off_t)len && ftruncate(fd, (off_t)len))) {
 		if (fd >= 0)
@@ -896,7 +946,7 @@ static int sim_buf_get(void *ctx, unsigned index, size_t len, size_t align, stru
 
 static const struct rdmany_rxpool_ops sim_pool_ops = { .buf_get = sim_buf_get };
 
-static int sim_rx_alloc(struct rdmany_ep *ep, size_t len, size_t align, uint64_t want_bus, void **va, uint64_t *bus)
+static int sim_rx_alloc(struct rdmany_link_ep *ep, size_t len, size_t align, uint64_t want_bus, void **va, uint64_t *bus)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_port *me = &s->fab->ports[s->index];
@@ -926,6 +976,8 @@ static int sim_rx_alloc(struct rdmany_ep *ep, size_t len, size_t align, uint64_t
 	 * valid across a restart, as a window does on the card. */
 	area_path(s, path, sizeof(path), me->port, b);
 	int fd = open(path, O_RDWR | O_CREAT, 0600);
+	if (fd < 0 && (errno == EMFILE || errno == ENFILE))
+		return sim_fd_short(path, errno);
 	if (fd < 0 || ftruncate(fd, (off_t)s->window)) {
 		if (fd >= 0)
 			close(fd);
@@ -950,7 +1002,7 @@ static int sim_rx_alloc(struct rdmany_ep *ep, size_t len, size_t align, uint64_t
 	return 0;
 }
 
-static void sim_rx_free(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus)
+static void sim_rx_free(struct rdmany_link_ep *ep, void *va, size_t len, uint64_t bus)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	(void)bus;
@@ -961,7 +1013,7 @@ static void sim_rx_free(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus
 	munmap(va, len);
 }
 
-static int sim_rx_map_user(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus)
+static int sim_rx_map_user(struct rdmany_link_ep *ep, void *va, size_t len, uint64_t bus)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_user *u;
@@ -1001,7 +1053,7 @@ out:
 	return rc;
 }
 
-static int sim_rx_unmap_user(struct rdmany_ep *ep, void *va, size_t len, uint64_t bus)
+static int sim_rx_unmap_user(struct rdmany_link_ep *ep, void *va, size_t len, uint64_t bus)
 {
 	struct sim_ep *s = (struct sim_ep *)ep;
 	struct sim_user *found = NULL;

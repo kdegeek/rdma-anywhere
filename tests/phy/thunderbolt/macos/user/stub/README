@@ -1,0 +1,5 @@
+macos/tests/stub/ - NOT Apple's headers. Stand-in declarations of the macOS calls and names that phy/thunderbolt/macos/user/tb_link_macos.c
+uses, written from their names and argument types, so that macos/tests/test_kext_claim.c can build and run the Mac
+link's open path on Linux (`make kextcheck` in host/), the extension's calls answered by the test. On a Mac the test
+builds against the SDK's own headers and none of these is read. The IOReturn values are distinct numbers, as the
+SDK's are, so that a switch over them is checked too.

@@ -60,6 +60,7 @@
 #include <libkern/version.h>
 #include <kern/clock.h>
 #include <kern/task.h>
+#include <sys/kauth.h>
 #include <kern/thread.h>
 #include <mach/kmod.h>
 
@@ -147,8 +148,9 @@ struct rtbm_hw {
 	bool txPathAlloc, rxPathAlloc;  /* paths allocated */
 	bool txActive, rxActive;        /* paths activated */
 	bool txStarted, rxStarted;      /* queues started */
-	bool pathsFirst;                /* a queue refused to start before the paths: they were activated first for
-					 * this lane (0.4.1's order; INFO's RTBM_INFO_PATHS_FIRST) */
+	bool pathsFirst;                /* a queue refused to start before the paths, or started with control words
+					 * not valid (or lacking the flow control asked): they were activated first for
+					 * this lane (the paths-first order; INFO's RTBM_INFO_PATHS_FIRST) */
 	uint16_t txRing, rxRing;        /* ring numbers (hop IDs at the host interface) */
 	IOMapper *txMapper, *rxMapper;  /* the rings' mappers, retained */
 	IOBufferMemoryDescriptor *txBuf, *rxBuf;
@@ -166,7 +168,7 @@ void rtbm_hw_set_gone(struct rtbm_hw *hw);
 bool rtbm_hw_is_gone(struct rtbm_hw *hw);
 /* the transmit frames pending as the back end saw them last, with no register access (INFO, the status page) */
 uint32_t rtbm_hw_seen_tx_pending(struct lcore_lane *ln);
-/* RTBM_CLAIM_OLD: the claim's receive descriptors written as the process would write them (descriptor d at slot d,
+/* RTBM_CLAIM_EAGER: the claim's receive descriptors written as the process would write them (descriptor d at slot d,
  * from `from`, `n` of them), before the paths; the caller stores the index. False: nothing written */
 bool rtbm_hw_rx_fill(struct lcore_lane *ln, uint32_t from, uint32_t n);
 /* map a buffer for the controller through a ring's mapper, as one range: the DMA command, or NULL */
@@ -207,6 +209,10 @@ public:
 
 	/* -- the personality -- */
 	uint32_t fChannel = 0, fTrustCeiling = 0, fRouterSwitch = 0, fRegLimitMB = 0;
+	bool fGroupSet = false;                 /* the personality sets RTBM_PROP_GROUP: who may claim */
+	bool fGroupOk = false;                  /* ... as a 32-bit group id (false with fGroupSet: administrators only) */
+	uint32_t fGroup = 0;
+	bool fUntested = false;             /* the running system is not in rtbm_tried_on (it attached all the same) */
 
 	/* -- life -- */
 	IOWorkLoop *fWorkLoop = nullptr;          /* kernel-mediated completions run here (the family's queues are made on it) */
@@ -272,13 +278,18 @@ public:
 	IOSubMemoryDescriptor *fRxSub[RTBM_RX_SLOTS] = {};
 	uint8_t fEchoBusy[RTBM_RX_SLOTS] = {};
 	uint32_t fRxCmdN = 0;
+	bool fAdoptWaitSaid = false;            /* (gate) since the last park, a claim was told to wait for the previous
+						 * owner's frames (logged once) */
 	bool fEcho = false;
 	uint32_t fEchoFrames = 1, fRxFramesInMsg = 0;
-	/* the probe (NOTES.md 6): where the family runs our receive completions. The submit marks are written under
-	 * the gate around each of our receive submits; the counts since the service started, mirrored in the status
-	 * page's probe words */
-	thread_t fRxSubThread = nullptr;        /* the thread inside one of our receive submits */
-	uint32_t fRxSubDepth = 0;               /* our receive submits in progress on it, nested */
+	/* the probe (NOTES.md 6): where the family runs our receive completions. Looked at only during a
+	 * kernel-mediated claim's posting burst (fProbeOn, gate), from the early posting to the return of the commands
+	 * held meanwhile: the submit marks are written under the gate around each of our receive submits then, the
+	 * counts kept then (fProbeAll aside: every completion since the service started), and copied to the status
+	 * page's probe words once at the end of the burst and at each claim */
+	bool fProbeOn = false;                  /* (gate) a claim's posting burst is under way */
+	thread_t fRxSubThread = nullptr;        /* the thread inside one of our marked receive submits */
+	uint32_t fRxSubDepth = 0;               /* our marked receive submits in progress on it, nested */
 	uint32_t fProbeAll = 0, fProbeInSubmit = 0, fProbeDepthMax = 0, fProbePosting = 0, fProbeUngated = 0,
 		 fProbeOffLoop = 0;
 
@@ -286,9 +297,13 @@ public:
 	struct lcore_pos fPos = {};
 	bool fPosReady = false;
 	struct rtbm_hw fHw = {};
+	/* (fClaimLock, the janitor's pass) the bound on a park whose frames do not leave (ringParkBound): the
+	 * parked lane watched (0: none), its pending count and since when it has not fallen; lanes torn down at it */
+	uint32_t fParkLane = 0, fParkPending = 0, fParkExpired = 0;
+	uint64_t fParkSince = 0;
 
 	/* -- start -- */
-	bool systemKnown();
+	bool systemCheck();
 	bool findTopology();
 	void readPersonality();
 	void cacheTopology();
@@ -307,6 +322,8 @@ public:
 	IOReturn setupL(const struct rtbm_claim *rq);
 	IOReturn openTxL();
 	IOReturn openRxL();
+	IOReturn queuesStartL(const char **what);
+	IOReturn postEarlyL();
 	IOReturn startRingsL();
 	IOReturn sendL(const uint64_t *in);
 	IOReturn echoL(const uint64_t *in);
@@ -315,12 +332,14 @@ public:
 	void tdFreeL();
 	void kmedStatusL();
 	void kmedInfoL(struct rtbm_info *i);
+	bool kmedBufs(struct kmed_bufs *b);
 	void wakeIfDrained();
 	static void txDone(void *target, void *param, int status, IOThunderboltTransmitCommand *cmd);
 	static void echoDone(void *target, void *param, int status, IOThunderboltTransmitCommand *cmd);
 	static void rxDone(void *target, void *param, int status, IOThunderboltReceiveCommand *cmd);
 	IOReturn rxSubmitL(uint32_t slot);
 	void probeRx();
+	void probeEnd();
 	void probeToPage();
 
 	/* -- kernel-mediated mode, ungated -- */
@@ -342,7 +361,8 @@ public:
 	IOReturn ringClaimL(rtbm_client *c, const struct rtbm_claim *rq, struct rtbm_claim_out *out, bool fresh,
 			    bool noadopt);
 	int ringClaimTry(rtbm_client *c, const struct rtbm_claim *rq, bool noadopt, struct lcore_lane **ln, bool *adopted);
-	bool remakeParked();
+	bool remakeParked(bool grace);
+	unsigned int ringParkBound();
 	void ringLostAgain();
 	int postRx(struct lcore_lane *ln, uint32_t first, uint32_t count);
 	bool ringSnap(struct lcore_lane *mine, struct rdmany_tb_lane_info *li, bool *lost, uint64_t core[4], bool live);

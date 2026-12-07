@@ -20,7 +20,10 @@
  * destruction drops its records not yet read (verbs_darwin_comp_close())
  * and waits for those read to be acknowledged. LOOP_KEEP_EVENTS, set and
  * not empty when a CQ is destroyed, leaves its records on the channel, so
- * that a test sees the reader skip them by itself.
+ * that a test sees the reader skip them by itself. A QP's asynchronous
+ * events are counted the same way (async_event_alive(),
+ * verbs_darwin_async_close()): a destroyed QP's records are dropped, and its
+ * destruction waits for the acknowledgement of those read only.
  *
  * It must be linked into the program (or the library), not loaded by name:
  * the library lists the devices before it loads any provider.
@@ -134,7 +137,10 @@ struct loop_qp {
 	unsigned int rq_count;
 	struct loop_msg *pending;	/* sends to this QP, undelivered */
 	struct loop_msg *pending_tail;
-	uint32_t async_reported;	/* asynchronous events raised */
+	uint32_t async_reported;	/* asynchronous events raised (loop_lock) */
+	/* its asynchronous events as the layer's reader counts them (loop_ev_lock): */
+	struct loop_qp *async_next;	/* in loop_async_live */
+	uint32_t async_read;
 };
 
 static pthread_mutex_t loop_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -148,6 +154,8 @@ static pthread_mutex_t loop_lock = PTHREAD_MUTEX_INITIALIZER;
  */
 static pthread_mutex_t loop_ev_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct loop_cq *loop_live;
+static struct loop_qp *loop_async_live;	/* every QP not yet destroyed (loop_ev_lock) */
+static uint32_t loop_closed_read;		/* what loop_async_closed() found read (loop_lock) */
 static struct loop_qp *loop_qps;
 static uint32_t loop_next_qpn = LOOP_FIRST_QPN;
 static uint32_t loop_next_key = LOOP_FIRST_KEY;
@@ -682,6 +690,10 @@ static struct ibv_qp *loop_create_qp(struct ibv_pd *pd,
 	ibqp->handle = ibqp->qp_num;
 	qp->next = loop_qps;
 	loop_qps = qp;
+	pthread_mutex_lock(&loop_ev_lock);
+	qp->async_next = loop_async_live;
+	loop_async_live = qp;
+	pthread_mutex_unlock(&loop_ev_lock);
 	pthread_mutex_unlock(&loop_lock);
 	return ibqp;
 }
@@ -792,17 +804,46 @@ out:
 	return ret;
 }
 
+/*
+ * verbs_darwin_async_close()'s closed(), under the layer's lock with
+ * loop_lock held by loop_destroy_qp(): the QP leaves the reader's list,
+ * its count of events read is kept for the wait, and the number raised and
+ * not read is returned.
+ */
+static unsigned int loop_async_closed(uint64_t element)
+{
+	struct loop_qp **pp;
+	unsigned int unread = 0;
+
+	loop_closed_read = 0;
+	pthread_mutex_lock(&loop_ev_lock);
+	for (pp = &loop_async_live; *pp; pp = &(*pp)->async_next) {
+		if ((uintptr_t)&(*pp)->vqp.qp != element)
+			continue;
+		loop_closed_read = (*pp)->async_read;
+		unread = (*pp)->async_reported - (*pp)->async_read;
+		*pp = (*pp)->async_next;
+		break;
+	}
+	pthread_mutex_unlock(&loop_ev_lock);
+	return unread;
+}
+
 static int loop_destroy_qp(struct ibv_qp *ibqp)
 {
 	struct loop_qp *qp = to_lqp(ibqp);
 	struct loop_qp **pp;
-	uint32_t reported;
+	uint32_t read;
 
+	/* no event raised for it from here (loop_modify_qp raises under
+	 * loop_lock); its unread ones dropped; those read waited for */
 	pthread_mutex_lock(&loop_lock);
-	reported = qp->async_reported;
+	verbs_darwin_async_close(ibqp->context, (uintptr_t)ibqp,
+				 loop_async_closed);
+	read = loop_closed_read;
 	pthread_mutex_unlock(&loop_lock);
 	if (loop_wait_acked(&ibqp->mutex, &ibqp->cond, &ibqp->events_completed,
-			    reported, &ibqp->events_completed, reported))
+			    read, &ibqp->events_completed, read))
 		return EBUSY;
 
 	pthread_mutex_lock(&loop_lock);
@@ -1153,11 +1194,31 @@ static int loop_comp_event_alive(struct ibv_cq *ibcq)
 	return cq != NULL;
 }
 
+/*
+ * The same for a record of the asynchronous descriptor that names an object
+ * (darwin.h, async_event_alive()): a live QP's event is counted as read.
+ */
+static int loop_async_event_alive(uint64_t element, uint32_t event_type)
+{
+	struct loop_qp *qp;
+
+	(void)event_type;
+	pthread_mutex_lock(&loop_ev_lock);
+	for (qp = loop_async_live; qp && (uintptr_t)&qp->vqp.qp != element;
+	     qp = qp->async_next)
+		;
+	if (qp)
+		qp->async_read++;
+	pthread_mutex_unlock(&loop_ev_lock);
+	return qp != NULL;
+}
+
 static const struct verbs_darwin_ops loop_darwin_ops = {
 	.enumerate = loop_enumerate,
 	.read_attr = loop_read_attr,
 	.fork_unneeded = loop_fork_unneeded,
 	.comp_event_alive = loop_comp_event_alive,
+	.async_event_alive = loop_async_event_alive,
 };
 
 static __attribute__((constructor)) void loop_darwin_init(void)

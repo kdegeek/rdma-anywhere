@@ -1,0 +1,72 @@
+{
+  "SPThunderboltDataType" : [
+    {
+      "_items" : [
+        {
+          "_name" : "Mac mini",
+          "device_id_key" : "0xA",
+          "device_name_key" : "Macmini9,1",
+          "domain_uuid_key" : "B1B1B1B1-0000-4000-8000-0000000000B1",
+          "services_title" : [
+            {
+              "_name" : "service_ip",
+              "protocol_id_key" : 1,
+              "protocol_revision_key" : 1,
+              "protocol_version_key" : 1,
+              "service_uuid_key" : "5E000001-0000-4000-8000-000000000001"
+            }
+          ],
+          "vendor_id_key" : "0x0A27",
+          "vendor_name_key" : "Apple Inc."
+        }
+      ],
+      "_name" : "thunderboltusb4_bus_1",
+      "device_name_key" : "Mac mini",
+      "domain_uuid_key" : "A2A2A2A2-0000-4000-8000-0000000000A2",
+      "receptacle_1_tag" : {
+        "current_speed_key" : "40 Gb/s",
+        "link_status_key" : "0x2",
+        "micro_version_key" : "0.0.0",
+        "receptacle_id_key" : "2",
+        "receptacle_status_key" : "receptacle_connected"
+      },
+      "route_string_key" : "0",
+      "switch_uid_key" : "0x05AC0000000A0011",
+      "vendor_name_key" : "Apple Inc."
+    },
+    {
+      "_items" : [
+        {
+          "_name" : "Mac mini",
+          "device_id_key" : "0xA",
+          "device_name_key" : "Macmini9,1",
+          "domain_uuid_key" : "B2B2B2B2-0000-4000-8000-0000000000B2",
+          "services_title" : [
+            {
+              "_name" : "service_ip",
+              "protocol_id_key" : 1,
+              "protocol_revision_key" : 1,
+              "protocol_version_key" : 1,
+              "service_uuid_key" : "5E000002-0000-4000-8000-000000000002"
+            }
+          ],
+          "vendor_id_key" : "0x0A27",
+          "vendor_name_key" : "Apple Inc."
+        }
+      ],
+      "_name" : "thunderboltusb4_bus_0",
+      "device_name_key" : "Mac mini",
+      "domain_uuid_key" : "A1A1A1A1-0000-4000-8000-0000000000A1",
+      "receptacle_1_tag" : {
+        "current_speed_key" : "40 Gb/s",
+        "link_status_key" : "0x2",
+        "micro_version_key" : "0.0.0",
+        "receptacle_id_key" : "1",
+        "receptacle_status_key" : "receptacle_connected"
+      },
+      "route_string_key" : "0",
+      "switch_uid_key" : "0x05AC0000000A0010",
+      "vendor_name_key" : "Apple Inc."
+    }
+  ]
+}

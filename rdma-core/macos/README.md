@@ -4,7 +4,7 @@
 
 rdma-core's own `libibverbs`, release 61.0, built as a macOS library (arm64,
 Apple clang). `import.py` gets upstream's release archive, checks it, unpacks
-it into a new directory, applies two patches and adds what stands where Linux
+it into a new directory, applies three patches and adds what stands where Linux
 has a kernel. Programs written for rdma-core build against the result and run
 unchanged, upstream's examples among them. The provider `rdmany`
 (`rdmany/`) is linked into the library and gives it its
@@ -14,14 +14,15 @@ Figures, as `import.py` prints them:
 
 | What | Figures |
 |---|---|
-| The release archive | 1,381 files, all unpacked; 1,377 untouched, 4 patched |
+| The release archive | 1,381 files, all unpacked; 1,376 untouched, 5 patched |
 | What the build uses of it | 80 files (the Makefile's sources, every header they reach, the symbol map, the licence texts): 43 in `libibverbs/`, 7 in `libibverbs/examples/`, 14 in `ccan/`, 5 in `kernel-headers/rdma/`, 4 in `util/`, 3 of upstream's stand-ins in `buildlib/fixup-include/`, 4 licence texts |
 | `patches/0001-libibverbs-no-kernel-rdma-core.patch` | 3 files, 7 hunks, 35 lines added, none removed: `cmd_fallback.c` (3 hunks, +14) and `cmd_ioctl.c` (2, +9) send the command layer's write and ioctl to the Darwin layer; `driver.h` (2, +12) drops the alias of `PROVIDER_DRIVER()`, which Mach-O cannot express |
 | `patches/0002-libibverbs-darwin-comp-event-reader.patch` | 1 file, 2 hunks, 9 lines added, none removed: `verbs.c`, `ibv_get_cq_event()` reads a completion channel through the Darwin layer |
-| Both patches | 4 files, 9 hunks, 44 lines added, none removed; every change under `#ifdef __APPLE__` |
-| Ours, added to the tree | 30 files: the Darwin layer (8), stand-in headers (10), tests (8), the two patches, `config.h`, the Makefile; 36 symbolic links publish headers under `include/` as upstream's build does |
+| `patches/0003-libibverbs-darwin-async-event-reader.patch` | 1 file, 2 hunks, 9 lines added, none removed: `device.c`, `ibv_get_async_event()` reads a context's asynchronous descriptor through the Darwin layer |
+| The three patches | 5 files, 11 hunks, 53 lines added, none removed; every change under `#ifdef __APPLE__` |
+| Ours, added to the tree | 31 files: the Darwin layer (8), stand-in headers (10), tests (8), the three patches, `config.h`, the Makefile; 36 symbolic links publish headers under `include/` as upstream's build does |
 | Generated | the export list and the list of what it leaves out; `include/kernel-abi/ib_user_verbs.h` (upstream's `make_abi_structs.py` transform, rewritten); `UPSTREAM`; `MANIFEST.sha256` (each file's hash and origin) |
-| Exported symbols | 158: the 155 names of upstream's symbol map (79 public, 76 private; `ibv_devinfo` needs a private one) less `ibv_register_driver`, plus the 4 entry points of `darwin.h` |
+| Exported symbols | 159: the 155 names of upstream's symbol map (79 public, 76 private; `ibv_devinfo` needs a private one) less `ibv_register_driver`, plus the 5 entry points of `darwin.h`; and those of the provider's own list (`PROVIDER_EXPORTS`) |
 
 Not compiled: `compat-1_0.c` (the first ABI, reachable only through ELF
 symbol versions); `ibdev_nl.c`, `sysfs.c`, `memory.c`, `neigh.c`,
@@ -31,7 +32,7 @@ reached: a stand-in of seven constants comes first.
 
 | Darwin layer (`rdma-core/macos/darwin/`) | Stands for |
 |---|---|
-| `darwin.h` | the interface a provider gives the library in the kernel's place: its devices, their sysfs "files", fork safety, completion events |
+| `darwin.h` | the interface a provider gives the library in the kernel's place: its devices, their sysfs "files", fork safety, completion events, the asynchronous events of its queue pairs and shared receive queues |
 | `ibdev.c` | netlink's device list (`ibdev_nl.c`, `util/rdma_nl.c`): devices come from the providers' reports |
 | `sysfs.c` | sysfs: a path under a device is answered by its provider |
 | `cmd.c` | the uverbs commands and the kernel's event files: ioctls answer `ENOTTY`, so upstream falls back to its own paths; completion channels and asynchronous events are datagram socket pairs |
@@ -79,9 +80,9 @@ python3 -I rdma-core/macos/import.py --tarball rdma-core-61.0.tar.gz <tree>
 make -C <tree> -j8 WERROR=-Werror PREFIX=<prefix> all      # library and examples
 make -C <tree> PREFIX=<prefix> check                       # the library's tests
 sh rdma-core/macos/build-provider.sh <tree> <prov>               # the provider, one object
-P="PROVIDER_OBJS_EXTRA=<prov>/rdmany.o"
-make -C <tree> PREFIX=<prefix> "$P" PROVIDER_LDLIBS='-framework IOKit -framework CoreFoundation' lib
-make -C <tree> PREFIX=<prefix> "$P" PROVIDER_LDLIBS='-framework IOKit -framework CoreFoundation' install
+P="PROVIDER_OBJS_EXTRA=<prov>/rdmany.o PROVIDER_EXPORTS=<prov>/rdmany.exports"
+make -C <tree> PREFIX=<prefix> $P PROVIDER_LDLIBS='-framework IOKit -framework CoreFoundation' lib
+make -C <tree> PREFIX=<prefix> $P PROVIDER_LDLIBS='-framework IOKit -framework CoreFoundation' install
 ```
 
 The archive's SHA-256 is pinned in `upstream.conf`: that of the source
@@ -96,6 +97,7 @@ over a test provider held in memory, then `ibv_devices` and `ibv_devinfo -v`.
 | `DESTDIR` | put before every path `make install` writes, in none of the files |
 | `WERROR` | `-Werror` makes warnings errors (empty by default) |
 | `PROVIDER_OBJS_EXTRA` | objects linked into the library: the provider made by `rdma-core/macos/build-provider.sh` |
+| `PROVIDER_EXPORTS` | files of names the library exports beside upstream's: the provider's `rdmany.exports`, made by `rdma-core/macos/build-provider.sh` |
 | `PROVIDER_LDLIBS` | added to the library's link line: what the provider needs |
 
 `make install` writes `lib/rdma-anywhere/` (the library and its link
@@ -114,8 +116,9 @@ layouts, as `rdma-core/macos/build-provider.sh` uses it.
 sh rdma-core/macos/check-macos.sh [--tarball <archive>] [--work <new directory>] [--keep]
 ```
 
-Fifteen steps, listed at the script's head: the import, the builds,
-`make check`, the engine's own suite (`make check` of `rdmany/engine/`) and the
+Eighteen steps, listed at the script's head: the import, the builds,
+`make check`, the engine's own suite and the Mac link's open against a fake
+extension (`make check` and `make kextcheck` in the engine's folder) and the
 glue's, the provider's tests and the engine's scenarios through the library,
 upstream's ping-pongs over the simulated cable, the fork answers, a peer
 killed under the default policy, the install, the benchmark, two
@@ -123,25 +126,65 @@ simulated cables to one peer joined into one link (`RDMANY_JOIN_DEVICES`),
 and the failure policy under its default (`RDMANY_ON_LINK_LOSS=abort`): a
 queue pair that fails for its peer's sake stops the process with
 `RDMANY_EXIT_LINK_LOST`, checked alone (`policy`, the glue compiled in) and
-in the engine's scenarios of a peer that never came or closed in order. The
+in the engine's scenarios of a peer that never came or closed in order; and
+the connection manager: rdma-core's `librdmacm` with the manager in user space
+(`rdma-core/macos/build-rdmacm.sh`, `librdmacm-rdma-anywhere.1.dylib`),
+built, and its scenarios and upstream's `rdma_server` and `rdma_client`,
+`ucmatose`, `rping` and `udaddy` over the simulated cable, run only with
+`CHECK_CM_RUNS=1` (on macOS the connection manager builds but has not passed
+its checks yet: it is supported on Linux only in 0.2); and device names
+(`RDMANY_DEVICE_NAMES`): a simulated cable keeps `rdmany<N>` under the default
+and both words, and a map's names are listed, designated and used by name; and
+last, that the plain build names no test switch (the strings of what it
+installs, `rdmany_perf` and the connection manager's binaries, read for the
+test switches' name prefixes, with any known exception named in the step). The
 benchmark `rdmany_perf` (the engine's `tools/diag/rdmany_perf.c`, compiled
 unchanged against the stock header) is left built against the library in the
 work directory's `bin/` (keep it with `--keep`): `rdmany_perf lat|bw -d
-rdmany<N> ...` measures one way latency (p50 to p999, with pauses: `-g`) and
+<device> ...` measures one way latency (p50 to p999, with pauses: `-g`) and
 throughput over a real cable, as the bench's figures were taken. The provider's steps run with
 two lanes (the striped link, the provider's default) and with one
 (`RDMANY_LANES=-`), and once with the second lane refused at one end.
 One line per step and a summary; the status is the result (77 off macOS). No
 privilege; it writes only in its work directory and bounds every process.
 Nothing opens a real cable. The provider's test steps take a few minutes; the
-engine's suite takes the longest.
+engine's suite takes the longest. A check written on a Mac that looks for a
+name in a binary reads every byte (`LC_ALL=C grep -a`), not `strings -a`, which
+on a Mac reads only a Mach-O file's sections and misses bytes outside them.
 
 ## Running
 
-**Devices.** Each is `rdmany<N>`, one port, an Ethernet link layer. GID 0 is
-the host's link-local address, GID 1 an IPv4-mapped address in 169.254/16,
-GIDs 2 and 3 empty. Listing and querying open nothing; a cable is opened when
-a queue pair is given its peer.
+**Devices.** One per cable, one port, an Ethernet link layer. A cable's
+device is named after the Mac's port it is plugged into, `rdma_<enX>`, enX
+being the port's Thunderbolt network interface (the one `networksetup
+-listallhardwareports` lists as "Thunderbolt <n>"): the name stock exo derives
+for that port, and the name Apple's own RDMA library gives its devices (the
+two libraries are separate; our lines say `rdma-anywhere`). Where the I/O
+Registry shows no interface below the port's host router (Thunderbolt IP
+removed), the device is `rdmany<N>`, N the cable's position in the order both
+ends compute, with a line saying why. On a Mac that order follows the cables'
+domain UUIDs, which change at each restart: with two cables or more,
+`rdmany<N>` may name another cable after a restart of either Mac (with one
+cable it is always `rdmany0`); take the name from the listing at each run. A
+simulated cable's end is `rdmany<N>`.
+Two Macs on one cable may name it differently (`rdma_en3` at one end,
+`rdma_en2` at the other): names are local and never cross the cable.
+`ibv_devices` shows them:
+
+```
+    device          	   node GUID
+    ------          	----------------
+    rdma_en2        	01e2d9c35a1f4b07
+    rdma_en3        	02c4a1b7e9055d13
+```
+
+GID 0 is the host's link-local address, GID 1 an IPv4-mapped address in
+169.254/16, GIDs 2 and 3 empty. Listing and querying open nothing; a cable is
+opened when a queue pair is given its peer. `RDMANY_DEVICE_NAMES=position`
+names every device `rdmany<N>` (the names before 0.2); on a Mac this form
+numbers the cables in an order that may change at a restart (with one cable
+it is always 0): take the name from the listing at each run. See **Other
+device names** below.
 
 **The simulated cable** is a pair of files in a directory, shared by two
 processes or held whole by one. `RDMANY_SIM=<directory>:<end>[,<end>]` names
@@ -155,8 +198,24 @@ RDMANY_SIM=/tmp/cable:1 RDMANY_SIM_GROUP=1,2 <tree>/build/bin/ibv_rc_pingpong -c
 RDMANY_SIM=/tmp/cable:2 RDMANY_SIM_GROUP=1,2 <tree>/build/bin/ibv_rc_pingpong -c 127.0.0.1
 ```
 
+**Connecting two hosts.** Plug the cable with each Mac's screen unlocked. A
+Mac whose accessory security asks about new accessories (System Settings >
+Privacy & Security, "Allow accessories to connect") shows "Allow accessory to
+connect?" the first time it meets the other host. After "Allow" the link
+stays down: unplug the cable and plug it in again, and it comes up. This was
+seen between two Macs; in our tests a Mac's first plug toward a Linux host
+brought the link up at once. Once a link between two Macs is up, System
+Information (`system_profiler SPThunderboltDataType`) names the other Mac by
+its model identifier, and the extension attaches to that cable.
+
 **A real cable** needs this repository's Mac kernel extension loaded and the
-provider at the other end (a Mac, or a Linux host with its module). `N` is the
+provider at the other end (a Mac, or a Linux host with its module). The
+release's plain build carries only our extension's link (`RDMANY_MAC_LINK`
+unset or `kext`; `auto` and `apple` are refused with a line, as Apple's own
+RDMA over Thunderbolt is not in this release and comes in an update). This
+library speaks only the extension's interface 4 (rdmany_tb 0.2.0):
+with an older extension it offers no device for that cable, or each open fails
+with one line naming the extension's interface and its own. `N` is the
 cable's place in an order both ends compute; it moves when another cable of
 the Mac gains or loses its peer, so check which cable a name holds before
 opening it. One process holds a lane at a time. Two modes,
@@ -166,38 +225,95 @@ opening it. One process holds a lane at a time. Two modes,
   of sends. A process may be interrupted or killed at any time.
 - `ring`: the process drives the controller's rings itself, with no call per
   message, and zero copy becomes possible (`RDMANY_LINK_ZC`, off by default).
-  With the present extension a process in this mode must end by itself: no
-  kill, stop signal or debugger while it runs, and its peer host must not be
-  restarted meanwhile.
+  The 0.2.0 extension parks a lane with pending frames and revokes its
+  register mapping when its owner leaves or is killed, as on Linux.
 
 `RDMANY_LANES=10,11`, at both ends, runs the cable's two ring pairs as
 one link. Toward a Linux host with one lane, give the Mac
 `RDMANY_TB_HOP=10 RDMANY_TB_PEER_HOP=10`, the Linux side's default hop.
+Nothing is negotiated, and the Mac's own default, the first free hop from 8,
+does not match it: the Linux end then drops the Mac's frames, and a Mac whose
+controller holds undelivered frames (seen on an M5 Max) keeps its lane parked
+with them.
 
 ```sh
-RDMANY_TB_MODE=ring <tree>/build/bin/ibv_rc_pingpong -d rdmany0 -c              # one host
-RDMANY_TB_MODE=ring <tree>/build/bin/ibv_rc_pingpong -d rdmany0 -c 192.0.2.1    # the other
+RDMANY_TB_MODE=ring <tree>/build/bin/ibv_rc_pingpong -d rdma_en3 -c              # one host
+RDMANY_TB_MODE=ring <tree>/build/bin/ibv_rc_pingpong -d rdma_en2 -c 192.0.2.1    # the other
 ```
 
+(each end names its own device, the one `ibv_devices` shows on that Mac for
+the cable).
+
 **Two cables to one host** stay two devices with a link each, unless
-`RDMANY_JOIN_DEVICES=rdmany1,rdmany2` names them, at both ends (each end with
+`RDMANY_JOIN_DEVICES=rdma_en2,rdma_en3` names them, at both ends (each end with
 its own device names): their cables then make one link, which a context on
 either device uses, while each device keeps its GIDs and name. Both ends rank
 the cables by the pair of domain UUIDs; the line
-`rdmany: joined rdmany1+rdmany2: ...` names them in that order. A Mac sends
+`rdmany: joined rdma_en2+rdma_en3: ...` names them in that order. A Mac sends
 its data on each cable's first lane (two host interfaces add, its ring pairs
 on one cable do not). A join that cannot hold is refused with a line, and the
 devices keep separate links.
+
+On a Mac the position form numbers the cables in the order of their keys,
+and a cable's key changes when either Mac restarts: with two cables,
+`rdmany0` and `rdmany1` may swap at a restart; with one cable the name is
+always `rdmany0`. Take the name from the device listing (`ibv_devices`) at
+each run.
 
 **A designated address** puts an IPv4 address of the host into a device's GID
 table, for programs that pick their device by the local address of a TCP
 connection (llama.cpp's Linux-style RPC transport).
 `RDMANY_DESIGNATED=[<device>=]<a.b.c.d>[,...]` fills GIDs 1 to 3, in order,
-as `::ffff:a.b.c.d`; an entry with no device is for every device.
+as `::ffff:a.b.c.d`; an entry with no device is for every device. An entry
+that names a device the process does not list designates nothing, and the
+provider says so in one line at the process's first listing, with the
+devices there are.
 
 ```sh
-RDMANY_DESIGNATED=rdmany0=192.0.2.10 <tree>/build/bin/ibv_devinfo -v -d rdmany0
+RDMANY_DESIGNATED=rdma_en3=192.0.2.10 <tree>/build/bin/ibv_devinfo -v -d rdma_en3
 ```
+
+**Other device names.** `RDMANY_DEVICE_NAMES` changes the names:
+
+- `position`: every device `rdmany<N>`, N the cable's position in the order
+  both ends compute (the names before 0.2; the bench's scripts ask for them);
+  on a Mac this form numbers the cables in an order that may change at a
+  restart, with one cable always 0: take the name from the listing at each
+  run;
+- `<selector>=<name>[,...]`: the device of the cable a selector picks takes
+  that name, the others are named as by default (or by position, with
+  `position` in the list). A selector is a domain UUID of the cable as
+  `system_profiler` prints it, whole or its first 8 characters or more: this
+  end's own (the port's host router) or the far end's, the own one first; or
+  the position name `rdmany<N>`. A name has 1 to 63 letters, digits, `_`, `.`
+  or `-` and is not of the form `rdmany<N>`. An entry that two cables select
+  alike names neither, with a line;
+- `interface`: the default, said explicitly.
+
+A device answers to its name everywhere: the library's list,
+`RDMANY_DESIGNATED`, `RDMANY_JOIN_DEVICES`, `RDMANY_ROUTE_DEVICES`,
+`RDMANY_CM_DEVICES`, libfabric's `FI_RDMANY_DEVICES`.
+`tools/macos/device-names.sh`, run on the Mac, prints each Thunderbolt port's
+receptacle, interface and default device name, whether a host is cabled
+there, and last the two ends' domain UUIDs, which change at each restart of
+their Mac (so a name given by domain holds only until either Mac restarts;
+the far end's is shown only when it says it is a Mac), from `system_profiler`
+and the I/O Registry, with `networksetup` as a check (read only).
+
+A Mac's domain UUIDs hold for its current boot only: each restart gives its
+host routers new ones. A map by domain must be made again after a restart of
+the Mac whose domain it names, this one or the one at the far end (a map
+joined from several Macs', after a restart of any of them). The default
+name, after the port's interface, holds across restarts; that is why it is
+the default. A position name holds on a Mac with one cable; with
+several, the positions are ordered by the cables' keys (the pair of domain
+UUIDs, which the connection manager and the libfabric plug-in use too), so
+`rdmany<N>` may name another cable after a restart. Which end of a cable is
+end 1 (the lower UUID), and so the LIDs (the end plus one), may swap from one
+boot to the next: nothing a user writes down should name an end or a LID;
+take them from `ibv_devinfo` at each run. A process that listed its devices
+before the far Mac restarted is refused at the open, with a line asking to
+list them again (from reading, not run).
 
 **A lost link** (the peer ended without a word, or the cable went) stops, by
 default, a process that has queue pairs on it, with a message: on a Mac by
@@ -245,6 +361,24 @@ folder holding a link of that name, for it alone. The library is signed ad
 hoc by the linker; a program with the hardened runtime refuses that unless
 it turns library validation off (not tried).
 
+## Troubleshooting
+
+**My designated address is gone after a restart.** A device name taken from
+a map by domain (`RDMANY_DEVICE_NAMES=<UUID>=<name>`) no longer exists after
+either Mac of the cable restarts: the map's entry selects nothing, the device
+takes its interface name, and `RDMANY_DESIGNATED`, `RDMANY_CM_DEVICES` or
+`FI_RDMANY_DEVICES` then name a device that is not there. Use the interface
+name (`rdma_<enX>`), or print the map again. For `RDMANY_DESIGNATED` the
+provider says so in one line at the process's first listing.
+
+**I allowed the accessory but the peer does not appear.** Unplug the cable
+and plug it in again: after the first "Allow" the link stays down until the
+next plug. Until then System Information shows, on the Mac that asked, the
+port as "No device connected", and on the other Mac a generic device with
+empty downstream ports instead of a Mac; the extension attaches at neither
+end. If no dialog appeared, unlock the screen and plug again, or allow the
+accessory in System Settings > Privacy & Security.
+
 ## What differs from Linux, and limits
 
 - **No kernel behind the library.** The provider lists the devices, answers
@@ -275,18 +409,19 @@ it turns library validation off (not tried).
   Nothing in the provider acts on the type.
 - **`EOPNOTSUPP`, not `ENOTSUP`.** On macOS they are two values (102 and 45),
   on Linux one. The library answers `EOPNOTSUPP`, so a comparison with
-  `ENOTSUP` no longer matches; a provider must answer `EOPNOTSUPP`, which
+  `ENOTSUP` does not match; a provider must answer `EOPNOTSUPP`, which
   upstream's fallbacks look for.
 - **Pinned memory.** Nothing is pinned at registration: a region is a record
   (at most 1 GiB, keys below 16,384) and the process copies to and from it;
   `RLIMIT_MEMLOCK` is not consulted. Zero copy in ring mode has the extension
-  wire the caller's pages: up to 256 MiB per registration and 32 per lane,
-  with no total or per-user bound today.
+  wire the caller's pages: up to 256 MiB per registration, 32 per lane, and
+  1024 MiB total per lane by default (`rdmany_tb Registration Limit MiB`),
+  with no cross-lane or per-user total bound.
 - **Not run through this library yet:** routing with a Mac as a node or relay
   on real cables (it runs on the simulated cable); the Mac side gives the
   route layer its cables through an environment variable, which is not safe
   while other threads read the environment.
-- Seven connected queue pairs toward one peer, the engine's limit. Providers
+- Up to 1,024 connected queue pairs per device. Providers
   are linked in; none is loaded by name.
 
 ## Files

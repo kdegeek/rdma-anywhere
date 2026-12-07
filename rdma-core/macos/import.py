@@ -158,7 +158,8 @@ REPLACED = ['libibverbs/ibdev_nl.c', 'libibverbs/sysfs.c',
 
 # The entry points of darwin.h, exported beside the map's symbols.
 DARWIN_SYMBOLS = ['verbs_darwin_register', 'verbs_darwin_comp_event',
-                  'verbs_darwin_async_event', 'verbs_darwin_comp_close']
+                  'verbs_darwin_async_event', 'verbs_darwin_comp_close',
+                  'verbs_darwin_async_close']
 
 FILE_MODE = 0o644
 DIR_MODE = 0o755

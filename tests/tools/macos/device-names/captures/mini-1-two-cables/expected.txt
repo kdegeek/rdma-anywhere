@@ -1,0 +1,4 @@
+# receptacle interface  device      cable   own domain (changes at restart)      far domain (changes at restart)
+1            en2        rdma_en2    host    A1A1A1A1-0000-4000-8000-0000000000A1 B2B2B2B2-0000-4000-8000-0000000000B2
+2            en3        rdma_en3    host    A2A2A2A2-0000-4000-8000-0000000000A2 B1B1B1B1-0000-4000-8000-0000000000B1
+# receptacle, interface and device follow the port; a Mac's domains change at each restart of that Mac (--help)

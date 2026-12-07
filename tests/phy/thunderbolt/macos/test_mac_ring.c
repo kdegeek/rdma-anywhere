@@ -6,11 +6,12 @@
  * ring pair of this file's own behind the hardware functions.
  *
  * The simulated back end is written as the Mac's is (hw_mac.cpp, NOTES.md):
- * one service holds one ring pair; from 0.4.2 the queues start in rings_start
- * and the paths are activated in paths_on (the core's order, R4), with 0.4.1's
- * order as the fallback when a queue refuses to start before its paths
- * (`queue_needs_paths`) and as a setting of its own (`paths_first`: the back
- * end up to 0.4.1, for the defect it had); the paths are deactivated inside
+ * one service holds one ring pair; the queues start in rings_start
+ * and the paths are activated in paths_on (the core's order, R4), with the
+ * paths-first order as the fallback when a queue refuses to start before its
+ * paths (`queue_needs_paths`) and as a setting of its own (`paths_first`: a
+ * back end that always activates the paths first, to show the frames that
+ * order lets land during the claim's posting); the paths are deactivated inside
  * rings_stop (the installed extension's order) and paths_off only records;
  * the descriptor memory exists once the rings are started; once the lane's
  * "link gone" flag is set the back end touches no register and reports
@@ -29,6 +30,10 @@
 #include "linkcore.h"
 #include "../../../../phy/thunderbolt/macos/kernel/rdmany_tb-macos-abi.h"
 
+#if defined(LANECLEAR_BASE) && !defined(RTBM_PARK_TEARDOWN_MS)
+#define RTBM_PARK_TEARDOWN_MS 2000u     /* `make laneclear-base`: the header before the fix lacks it */
+#endif
+
 int kshim_quiet = 1, kshim_warns, kshim_infos;
 char kshim_lines[KSHIM_LINES][1024];
 unsigned int kshim_nlines;
@@ -41,7 +46,19 @@ unsigned int lcore_stuck_ms;
 unsigned int lcore_stall_ms;
 int lcore_restart_tx;
 int lcore_keep_one;            /* as the shell: 0, off */
-unsigned int lcore_auto_reset; /* as the shell: 0, off */
+#ifndef LANECLEAR_BASE
+int lcore_auto_reset;          /* as the shell: 0, off */
+#else                        /* `make laneclear-base`: the core before the fix said unsigned, and had neither E nor R1's tie-break */
+unsigned int lcore_auto_reset;
+#define LCORE_KEEP_ONE_GRACE_MS 0
+#define LCORE_TIEBREAK_MS 0
+#endif
+int lcore_rx_last_after_paths; /* as the shell sets this option of the link core: 0, off; the shell's claim does it itself */
+int lcore_lanes_max;           /* as the shell sets this option of the link core: 0, no cap at every position */
+int lcore_keep_alone = 1;      /* as the shell: the Linux default, inert where keep_one acts nowhere */
+unsigned int lcore_keep_one_grace_ms = LCORE_KEEP_ONE_GRACE_MS; /* as the shell: a drained lane a sink for the grace */
+unsigned int lcore_tiebreak = 1, lcore_tiebreak_ms = LCORE_TIEBREAK_MS; /* as the shell: the Linux defaults; no Mac position
+							 * says it may not send first (no peer_listens) */
 
 static int checks, failures;
 static unsigned int next_id = 1, port_events;
@@ -100,6 +117,7 @@ struct sim_lane {
 	bool gone;                      /* the back end's "link gone" flag, set under the bell */
 	u32 last_tx_sw, last_rx_sw;     /* the software halves the back end saw last */
 	u64 tx_base, rx_base, tx_len, rx_len;
+	uint8_t *txb, *rxb;             /* the buffers' bytes (what an adopter maps) */
 };
 
 struct mac {                            /* one end: a service of the extension and its position */
@@ -113,10 +131,14 @@ struct mac {                            /* one end: a service of the extension a
 	bool hold;                      /* frames toward an end with no path stay queued instead of leaving */
 	bool lead;                      /* the controller's index moves before the done mark is written */
 	bool naive_idx;                 /* a back end that reports the index alone */
-	bool paths_first;               /* the back end up to 0.4.1: the paths activated in rings_start */
+	bool paths_first;               /* a paths-first back end: the paths activated in rings_start */
 	bool queue_needs_paths;         /* the family refuses to start a queue whose paths are not active yet */
 	bool paths_fail;                /* the family refuses the paths' activation */
 	u32 ans_rx_tail, ans_rx_head;   /* the receive indexes the shell's claim answered */
+	u32 ans_prelast_rx_tail;             /* an answer the shell does not give, kept to compare: the kernel's tail
+					 * before the last post */
+	u32 reaped;                     /* frames the claim's own posts reaped before the paths (the fallback's log) */
+	u32 rx_at_paths;                /* the receive index shown to the controller when paths_on was called */
 	unsigned long pre_paths;        /* the pumped peer's frames delivered when the claim enabled the paths */
 	u32 rx_start_at;                /* the receive ring's software index as the family leaves it at its start */
 	unsigned int crc_next;          /* frames this end sends next that arrive damaged */
@@ -126,6 +148,15 @@ struct mac {                            /* one end: a service of the extension a
 	u32 p_txh;                      /* the owner's process, once it drives the transmit ring */
 	unsigned long delivered, dropped, stops_over_pending, stops_unmarked, iommu_faults, touched_gone,
 		      reads_gone, stray_stores;
+	/* H4: a region the owner's process registered (MEM_REG), which descriptors may name at trust 1 and 2,
+	 * and the clears the core asked of the back end */
+	u64 reg_base, reg_len;
+	uint8_t *reg;
+	bool pump_in_clear;             /* the peer's frames move right after the receive buffer's whole clear */
+	unsigned int clears_whole, clears_part;
+	/* the shell's bound on a park whose frames do not leave (ringParkBound) */
+	u32 park_lane, park_pending, park_expired;
+	u64 park_since;
 };
 
 static struct mac *mac_of(struct lcore_pos *pos)
@@ -151,6 +182,8 @@ static int be_lane_alloc(struct lcore_lane *ln)
 	sl->rx_base = sl->tx_base + 0x100000000ull;
 	sl->tx_len = (u64)ln->tx_chunks * ln->chunk_bytes;
 	sl->rx_len = (u64)ln->rx_chunks * ln->chunk_bytes;
+	sl->txb = calloc(1, sl->tx_len);        /* hw_mac.cpp zeroes its buffers at allocation */
+	sl->rxb = calloc(1, sl->rx_len);
 	sl->unmarked = -1;
 	sl->ln = ln;
 	ln->hw = sl;
@@ -170,6 +203,8 @@ static void be_lane_free(struct lcore_lane *ln)
 		return;
 	free(sl->txd);
 	free(sl->rxd);
+	free(sl->txb);
+	free(sl->rxb);
 	free(sl);
 	m->sl = NULL;
 	ln->hw = NULL;
@@ -195,7 +230,7 @@ static int be_rings_start(struct lcore_lane *ln)
 	if (sl->gone)
 		return -ENETDOWN;
 	if (m->paths_first && be_activate(m, sl))
-		return -EIO;            /* 0.4.1's back end: the paths first */
+		return -EIO;            /* the paths-first back end: the paths first */
 	if (m->queue_needs_paths && !sl->paths) {
 		/* hw_mac.cpp: a queue that refuses to start before its paths gets them first, then starts */
 		sl->paths_first_used = true;
@@ -231,9 +266,10 @@ static int be_paths_on(struct lcore_lane *ln)
 	struct sim_lane *sl = ln->hw;
 
 	ev_add(EV_PATHS_ON, m->idx);
+	m->rx_at_paths = sl->rx_word & 0xFFFF;
 	if (sl->gone)
 		return -ENETDOWN;
-	return be_activate(m, sl);      /* nothing left to do after the fallback, or with 0.4.1's back end */
+	return be_activate(m, sl);      /* nothing left to do after the fallback, or with the paths-first back end */
 }
 
 static int be_paths_off(struct lcore_lane *ln)
@@ -242,15 +278,25 @@ static int be_paths_off(struct lcore_lane *ln)
 	return 0;               /* deactivated inside rings_stop, after the queues */
 }
 
-/* the first descriptor from `seen` up to the controller's index that lacks its done mark, or the index */
-static u32 be_first_unmarked(const struct rdmany_tb_desc *d, u32 seen, u32 idx, u32 size)
+/* hw_mac.cpp's hw_held_from: the earliest position the controller may still hold, the index or the first descriptor in
+ * a window of at most 8 (RTBM_IDX_WINDOW) just behind it that carries the posted bit without the done mark; the window
+ * never reaches the positions the software owns beyond its index `sw`. (The walk does not start from the half reported
+ * last, as the back end's does not: a sink's re-posted descriptors would then hold the report back, and with it the
+ * orphans' release, t_laneclear_ring.) */
+static u32 be_first_unmarked(const struct rdmany_tb_desc *d, u32 sw, u32 idx, u32 size)
 {
-	u32 c;
+	u32 behind = (idx + size - sw) % size;
+	u32 cap = behind ? behind - 1 : size - 1;
+	u32 k = cap < 8 ? cap : 8;
+	u32 c = (idx + size - k) % size;
 
-	for (c = seen; c != idx; c = (c + 1) % size)
-		if (!(READ_ONCE(d[c].word) & RDMANY_TB_D_DONE))
-			break;
-	return c;
+	for (; c != idx; c = (c + 1) % size) {
+		u32 w = READ_ONCE(d[c].word);
+
+		if ((w & RDMANY_TB_D_POSTED) && !(w & RDMANY_TB_D_DONE))
+			return c;
+	}
+	return idx;
 }
 
 static u32 be_idx_read(struct lcore_lane *ln, bool tx)
@@ -267,13 +313,13 @@ static u32 be_idx_read(struct lcore_lane *ln, bool tx)
 	}
 	if (tx) {
 		sw = (sl->tx_word >> 16) % size;
-		c = m->naive_idx ? sl->tx_cons : be_first_unmarked(sl->txd, sl->tx_seen, sl->tx_cons, size);
+		c = m->naive_idx ? sl->tx_cons : be_first_unmarked(sl->txd, sw, sl->tx_cons, size);
 		sl->tx_seen = c;
 		sl->last_tx_sw = sw;
 		return (sw << 16) | c;
 	}
 	sw = (sl->rx_word & 0xFFFF) % size;
-	c = m->naive_idx ? sl->rx_prod : be_first_unmarked(sl->rxd, sl->rx_seen, sl->rx_prod, size);
+	c = m->naive_idx ? sl->rx_prod : be_first_unmarked(sl->rxd, sw, sl->rx_prod, size);
 	sl->rx_seen = c;
 	sl->last_rx_sw = sw;
 	return sw | (c << 16);
@@ -311,6 +357,34 @@ static u32 be_iommu(struct lcore_pos *pos)
 	return RDMANY_TB_IOMMU_TRANSLATED;      /* the port's IOMMU on Apple silicon */
 }
 
+static void pump_dir(struct mac *m);
+
+#ifndef LANECLEAR_BASE
+/* hw_mac.cpp's be_buf_clear (H4): the bytes of the lane's own buffer in [addr, addr + len), len 0 the whole of
+ * it; a registered region is never touched. `pump_in_clear`: the peer's frames move right after a whole clear of the
+ * receive buffer, as frames landing while the core clears it */
+static void be_buf_clear(struct lcore_lane *ln, bool tx, u64 addr, u32 len)
+{
+	struct mac *m = mac_of(ln->pos);
+	struct sim_lane *sl = ln->hw;
+	u64 base = tx ? sl->tx_base : sl->rx_base, blen = tx ? sl->tx_len : sl->rx_len, from, to;
+	uint8_t *b = tx ? sl->txb : sl->rxb;
+
+	if (!len) {
+		m->clears_whole++;
+		memset(b, 0, blen);
+		if (!tx && m->pump_in_clear && m->peer)
+			pump_dir(m->peer);
+		return;
+	}
+	m->clears_part++;
+	from = addr > base ? addr : base;
+	to = addr + len < base + blen ? addr + len : base + blen;
+	if (from < to)
+		memset(b + (from - base), 0, to - from);
+}
+#endif
+
 static const struct lcore_hw_ops mac_ops = {
 	.name = "mac-model",
 	.lane_alloc = be_lane_alloc,
@@ -325,7 +399,23 @@ static const struct lcore_hw_ops mac_ops = {
 	.slot_addr = be_slot_addr,
 	.iommu = be_iommu,
 	.tx_restart = NULL,             /* the Mac: no restart_tx (Linux's AMD policy) */
+#ifndef LANECLEAR_BASE
+	.buf_clear = be_buf_clear,      /* H4; `make laneclear-base` builds without it, against the core before */
+#endif
 };
+
+/* the bytes behind a device address of m's: its lane's buffers or its process's registered region, `len` of them; NULL:
+ * not mapped for the controller (an IOMMU fault, a panic on a Mac) */
+static uint8_t *sim_bytes(struct mac *m, struct sim_lane *sl, bool tx, u64 addr, u32 len)
+{
+	u64 base = tx ? sl->tx_base : sl->rx_base, blen = tx ? sl->tx_len : sl->rx_len;
+
+	if (addr >= base && addr + len <= base + blen)
+		return (tx ? sl->txb : sl->rxb) + (addr - base);
+	if (m->reg && addr >= m->reg_base && addr + len <= m->reg_base + m->reg_len)
+		return m->reg + (addr - m->reg_base);
+	return NULL;
+}
 
 /* everything that can move from m's transmit ring moves */
 static void pump_dir(struct mac *m)
@@ -342,14 +432,16 @@ static void pump_dir(struct mac *m)
 	pl = p && p->sl && p->sl->running && p->sl->paths && !p->sl->gone && m->cabled &&
 	     p->sl->ln->hop_in == sl->ln->hop_out ? p->sl : NULL;
 	for (;;) {
-		u32 size = sl->size, prod = (sl->tx_word >> 16) % size, w;
+		u32 size = sl->size, prod = (sl->tx_word >> 16) % size, w, len;
 		struct rdmany_tb_desc *td, *rd;
+		uint8_t *src, *dst;
 
 		if (sl->tx_cons == prod)
 			break;
 		td = &sl->txd[sl->tx_cons];
 		w = td->word;
-		if (td->addr < sl->tx_base || td->addr >= sl->tx_base + sl->tx_len) {
+		len = (w & RDMANY_TB_D_LEN_MASK) ? (w & RDMANY_TB_D_LEN_MASK) : RDMANY_TB_FRAME;
+		if (!(src = sim_bytes(m, sl, true, td->addr, len))) {
 			m->iommu_faults++;
 			break;
 		}
@@ -364,10 +456,11 @@ static void pump_dir(struct mac *m)
 		if (pl->rx_prod == (pl->rx_word & 0xFFFF) % pl->size)
 			break;                  /* no receive descriptor at the peer: the flow control holds it */
 		rd = &pl->rxd[pl->rx_prod];
-		if (rd->addr < pl->rx_base || rd->addr >= pl->rx_base + pl->rx_len) {
+		if (!(dst = sim_bytes(p, pl, false, rd->addr, len))) {
 			p->iommu_faults++;
 			break;
 		}
+		memcpy(dst, src, len);  /* the frame's payload lands where the receive descriptor says */
 		rd->word = (w & RDMANY_TB_D_USER_MASK) | RDMANY_TB_D_DONE | (m->crc_next ? RDMANY_TB_D_CRC : 0);
 		if (m->crc_next)
 			m->crc_next--;
@@ -459,8 +552,6 @@ static struct rdmany_tb_claim mac_rq(u32 ring, u32 hop_out, u32 hop_in)
 	return rq;
 }
 
-static void pump_dir(struct mac *m);
-
 /* the shell's postRx: receive slots first .. first + count - 1, 32 a call; `peer`: its frames move after each call
  * (a peer already sending while the claim posts) */
 static int post_rx_pumped(struct lcore_lane *ln, u32 first, u32 count, struct mac *peer)
@@ -483,7 +574,7 @@ static int post_rx_pumped(struct lcore_lane *ln, u32 first, u32 count, struct ma
 	return ret;
 }
 
-/* rtbm_hw_rx_fill: the old behaviour's receive descriptors, written as the process would write them */
+/* rtbm_hw_rx_fill: the eager claim's receive descriptors, written as the process would write them */
 static bool sim_rx_fill(struct lcore_lane *ln, u32 from, u32 n)
 {
 	struct sim_lane *sl = ln->hw;
@@ -502,34 +593,37 @@ static bool sim_rx_fill(struct lcore_lane *ln, u32 from, u32 n)
 
 /* CLAIM in ring mode, as ringClaimL makes it: the claim; for a fresh lane the rings, a refusal when the kernel's
  * posting would not begin at the ring's software index, the receive descriptors but the last (the kernel's POSTs;
- * with the old behaviour, the unlock before the rings, the shell's fill and the index stored through the core),
+ * with the eager claim, the unlock before the rings, the shell's fill and the index stored through the core),
  * the paths (the core's R4), then the last descriptor (its credit grant on an active path); a failure after the
- * lane was made releases it. The answer's receive indexes in m->ans_rx_tail (the kernel's: its tail before the
- * last post) and m->ans_rx_head. `pumped`: a peer whose frames move during the posting and between the paths and
- * the last post */
-static int shell_claim_full(struct mac *m, u32 ring, u32 hop_out, u32 hop_in, bool noadopt, bool old,
+ * lane was made releases it. The answer's receive indexes in m->ans_rx_tail (the kernel's: the ring's first
+ * descriptor, where its posting began; for comparison the kernel's tail before the last post, an answer the shell
+ * does not give, in m->ans_prelast_rx_tail) and m->ans_rx_head. `pumped`: a peer whose frames move during the posting
+ * and between the paths and the last post */
+static int shell_claim_full(struct mac *m, u32 ring, u32 hop_out, u32 hop_in, bool noadopt, bool eager,
 			    struct mac *pumped, bool *adopted)
 {
 	struct rdmany_tb_claim rq = mac_rq(ring, hop_out, hop_in);
 	struct rdmany_tb_lane_info i;
-	u32 from = 0, to = 0, size = ring, tail = 0;
+	u32 from = 0, to = 0, size = ring, tail = 0, head0 = 0;
 	bool ad = false;
-	int ret = lcore_claim(&m->pos, &rq, m, noadopt || old, &m->ln, &ad);
+	int ret = lcore_claim(&m->pos, &rq, m, noadopt || eager, &m->ln, &ad);
 
 	if (adopted)
 		*adopted = ad;
+	m->reaped = 0;
 	if (ret)
 		return ret;
 	if (!ad) {
-		if (old)
+		if (eager)
 			ret = lcore_unlock_early(m->ln, RDMANY_TB_UNLOCKED_DESC | RDMANY_TB_UNLOCKED_REGS);
 		if (!ret)
 			ret = lcore_start(m->ln);
-		if (!ret && !old && m->ln->rx_sw_start != m->ln->krx.head)
+		head0 = m->ln ? m->ln->krx.head : 0;
+		if (!ret && !eager && m->ln->rx_sw_start != head0)
 			ret = -EIO;     /* the kernel's posting begins at krx.head: refused */
-		if (!ret && !old)
+		if (!ret && !eager)
 			ret = post_rx_pumped(m->ln, 0, size - 2, pumped);
-		if (!ret && old) {
+		if (!ret && eager) {
 			from = m->ln->rx_sw_start;
 			to = (from + size - 1) % size;
 			ret = sim_rx_fill(m->ln, from, size - 2) ?
@@ -542,11 +636,12 @@ static int shell_claim_full(struct mac *m, u32 ring, u32 hop_out, u32 hop_in, bo
 			ret = lcore_paths(m->ln);
 		if (!ret && pumped)
 			pump_dir(pumped);
-		if (!ret && !old) {
+		if (!ret && !eager) {
 			tail = m->ln->krx.tail;
+			m->reaped = (tail + size - head0) % size;
 			ret = post_rx_pumped(m->ln, size - 2, 1, NULL);
 		}
-		if (!ret && old)
+		if (!ret && eager)
 			ret = sim_rx_fill(m->ln, (from + size - 2) % size, 1) ? lcore_kick(m->ln, RDMANY_TB_RING_RX, to) :
 										-ENETDOWN;
 		if (ret) {
@@ -556,15 +651,37 @@ static int shell_claim_full(struct mac *m, u32 ring, u32 hop_out, u32 hop_in, bo
 			return ret;
 		}
 	}
+	m->park_lane = 0;       /* ringClaimL: the bound's watch starts again at the lane's next park */
 	lcore_info(m->ln, &i);
-	m->ans_rx_tail = ad ? i.rx_tail : old ? from : tail;
-	m->ans_rx_head = old && !ad ? to : i.rx_head;
+	m->ans_rx_tail = ad ? i.rx_tail : eager ? from : head0;
+	m->ans_prelast_rx_tail = ad ? i.rx_tail : eager ? from : tail;
+	m->ans_rx_head = eager && !ad ? to : i.rx_head;
 	return 0;
+}
+
+/* the shell's ringClaimL: a claim refused for room (-EBUSY: the service holds one ring pair) at a position that keeps
+ * no lane takes the sink of the release's grace down first, drained, then claims again: no claim waits for the grace's
+ * end, whatever wire hops it asks (remakeParked) */
+static int shell_grace_take(struct mac *m)
+{
+	struct lcore_lane *p = list_empty(&m->pos.lanes) ? NULL : list_entry(m->pos.lanes.next, struct lcore_lane, node);
+
+#ifndef LANECLEAR_BASE
+	return !m->pos.keep_paths && p && !p->owner && p->state == RDMANY_TB_ST_PARKED && !lcore_tx_pending(p) &&
+	       !lcore_end_sink(&m->pos, p->hop_out, p->hop_in);
+#else                   /* `make laneclear-base`: the core before the fix has no sink of a release's grace */
+	(void)p;
+	return 0;
+#endif
 }
 
 static int shell_claim2(struct mac *m, u32 ring, u32 hop_out, u32 hop_in, bool fresh, bool *adopted)
 {
-	return shell_claim_full(m, ring, hop_out, hop_in, fresh, false, NULL, adopted);
+	int ret = shell_claim_full(m, ring, hop_out, hop_in, fresh, false, NULL, adopted);
+
+	if (ret == -EBUSY && shell_grace_take(m))
+		ret = shell_claim_full(m, ring, hop_out, hop_in, fresh, false, NULL, adopted);
+	return ret;
 }
 
 static int shell_claim(struct mac *m, u32 ring, u32 hop, bool *adopted)
@@ -575,11 +692,15 @@ static int shell_claim(struct mac *m, u32 ring, u32 hop, bool *adopted)
 /* "first free from N" over a core that takes exact hops: the next hop while the claim answers EBUSY */
 static int shell_claim_first_free(struct mac *m, u32 start, u32 ring, bool *adopted)
 {
-	int ret = -EBUSY;
+	int ret = -EBUSY, again;
 	u32 h;
 
-	for (h = start; h <= m->pos.max_hop_out && ret == -EBUSY; h++)
-		ret = shell_claim(m, ring, h, adopted);
+	for (again = 0; again < 2 && ret == -EBUSY; again++) {
+		if (again && !shell_grace_take(m))
+			break;
+		for (h = start; h <= m->pos.max_hop_out && ret == -EBUSY; h++)
+			ret = shell_claim_full(m, ring, h, h, false, false, NULL, adopted);
+	}
 	return ret;
 }
 
@@ -684,6 +805,14 @@ static struct lcore_lane *lane_of(struct mac *m)
 	return list_empty(&m->pos.lanes) ? NULL : list_entry(m->pos.lanes.next, struct lcore_lane, node);
 }
 
+/* A released lane's grace (the core's LCORE_GO_UNKEPT: a Mac position keeps no lane): the time passes and the janitor
+ * tears the sink down, drained */
+static void grace_end(struct mac *m)
+{
+	model_now += lcore_keep_one_grace_ms;
+	lcore_pos_janitor(&m->pos);
+}
+
 /* both claim wire hop 9; a (a Mac may) probes, b hears and answers, a hears */
 static void hello2(struct mac *a, struct mac *b)
 {
@@ -738,7 +867,7 @@ static void t_claim_quiet_heard(void)
 
 	macs(&a, &b);
 	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && !ad, "claim");
-	/* the core's order (lcore_start, lcore_post, lcore_paths) is the back end's from 0.4.2: the queues start in
+	/* the core's order (lcore_start, lcore_post, lcore_paths) is the back end's: the queues start in
 	 * rings_start, the router is programmed in paths_on, after the receive descriptors (R4) */
 	s = ev_find(EV_START, 0, 0);
 	w = ev_find(EV_RX_IDX_WRITE, 0, 0);
@@ -781,10 +910,15 @@ static void t_claim_quiet_heard(void)
 	CHECK(lcore_kick(a.ln, RDMANY_TB_RING_TX, a.ln->ktx.head) == 0, "BELL");
 	pump(&a, &b);
 	CHECK(b.delivered + a.delivered == 23, "delivered %lu", a.delivered + b.delivered);
-	/* a release with nothing pending: rings and paths go at once */
+	/* a release with nothing pending: the lane a sink for the grace (rings and paths kept, nothing pending, nobody
+	 * owns it), then at the grace's end rings and paths go */
 	e0 = nev;
 	shell_release(&a);
-	CHECK(list_empty(&a.pos.lanes), "a drained lane was kept");
+	CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED && !lane_of(&a)->owner &&
+	      lcore_tx_pending(lane_of(&a)) == 0 && ev_find(EV_PATHS_OFF, 0, e0) < 0,
+	      "a drained lane was not a sink for the grace");
+	grace_end(&a);
+	CHECK(list_empty(&a.pos.lanes), "the sink was kept past the grace");
 	p = ev_find(EV_PATHS_OFF, 0, e0);
 	s = ev_find(EV_STOP, 0, e0);
 	w = ev_find(EV_FREE, 0, e0);
@@ -810,7 +944,8 @@ static void t_release_pending(void)
 	a.hold = true;          /* the question F4 answered "held" */
 	hello2(&a, &b);
 	a_unlocks(&a);
-	shell_release(&b);      /* the peer's process ends first: nothing pending there, its lane goes */
+	shell_release(&b);      /* the peer's process ends first: nothing pending there, its lane goes at the grace's end */
+	grace_end(&b);
 	CHECK(list_empty(&b.pos.lanes), "b's drained lane stayed");
 	proc_send(&a, 5);
 	pump(&a, &b);
@@ -846,6 +981,7 @@ static void t_release_pending(void)
 	no_harm(&a, &b, 0);
 	/* b's process ends and its next takes a's frames: a's lane drains and is freed */
 	shell_release(&b);
+	grace_end(&b);          /* b's next process asks other hops than its sink's: after the grace */
 	CHECK(shell_claim(&b, 64, 9, NULL) == 0, "b's process on the same hops");
 	spin(&a, &b, 3);
 	CHECK(list_empty(&a.pos.lanes), "a's drained lane was not freed");
@@ -855,7 +991,8 @@ static void t_release_pending(void)
 	fini(&a, &b);
 }
 
-/* A parked lane is adopted by a claim of the same geometry; another geometry, or a claim that never
+/* A parked lane is adopted by a claim of the same geometry once its previous owner's frames have left (until
+ * then -EAGAIN, which the shell answers Busy and the library repeats); another geometry, or a claim that never
  * adopts, is refused while frames are pending. */
 static void t_adopt(void)
 {
@@ -869,6 +1006,7 @@ static void t_adopt(void)
 	hello2(&a, &b);
 	a_unlocks(&a);
 	shell_release(&b);
+	grace_end(&b);          /* b's lane gone: a's frames stay pending (a sink would take them) */
 	proc_send(&a, 5);
 	pump(&a, &b);
 	shell_release(&a);
@@ -877,16 +1015,18 @@ static void t_adopt(void)
 	CHECK(shell_claim(&a, 128, 9, &ad) == -EBUSY, "another ring size");
 	CHECK(shell_claim2(&a, 64, 9, 11, false, &ad) == -EBUSY, "another receive hop");
 	CHECK(shell_claim2(&a, 64, 9, 9, true, &ad) == -EBUSY, "a claim that never adopts, over pending frames");
-	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && ad && a.ln == parked, "the same geometry did not adopt");
-	lcore_info(a.ln, &i);
-	CHECK(i.state == RDMANY_TB_ST_QUIET && i.tx_pending == 5 && !i.unlock, "adopted: state %u pending %u", i.state,
-	      i.tx_pending);
-	CHECK(send1(a.ln, 0) == -EAGAIN, "a frame behind the previous owner's while quiet");
-	CHECK(lcore_unlock(a.ln, RDMANY_TB_UNLOCKED_DESC) == -ENOTCONN, "an adopted lane unlocked before a frame came in");
-	/* the peer's next process takes the old frames, then speaks: the adopter hears */
+	CHECK(shell_claim(&a, 64, 9, &ad) == -EAGAIN && !a.ln && lane_of(&a) == parked && !parked->owner,
+	      "the same geometry adopted over the previous owner's five frames");
+	CHECK(shell_claim_first_free(&a, 9, 64, &ad) == -EAGAIN, "first free from 9: the shell's loop goes on only on EBUSY");
+	/* the peer's next process takes the old frames; the claim that comes next adopts */
 	CHECK(shell_claim(&b, 64, 9, NULL) == 0, "b's next process");
 	pump(&a, &b);
-	CHECK(lcore_tx_pending(a.ln) == 0 && a.delivered >= 5, "the old frames did not leave");
+	CHECK(lane_of(&a) == parked && lcore_tx_pending(parked) == 0 && a.delivered >= 5, "the old frames did not leave");
+	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && ad && a.ln == parked, "the same geometry did not adopt");
+	lcore_info(a.ln, &i);
+	CHECK(i.state == RDMANY_TB_ST_QUIET && i.tx_pending == 0 && !i.unlock, "adopted: state %u pending %u", i.state,
+	      i.tx_pending);
+	CHECK(lcore_unlock(a.ln, RDMANY_TB_UNLOCKED_DESC) == -ENOTCONN, "an adopted lane unlocked before a frame came in");
 	CHECK(state(a.ln) == RDMANY_TB_ST_QUIET, "the old frames' arrival at b made a heard");
 	CHECK(send1(b.ln, 0) == 0, "b speaks");
 	pump(&a, &b);
@@ -894,6 +1034,92 @@ static void t_adopt(void)
 	pump(&a, &b);
 	shell_release(&a);
 	shell_release(&b);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/* Ring mode's release grace (the link core's LCORE_GO_UNKEPT, keep_one_grace_ms: the shell's lcore_keep_one_grace_ms,
+ * RTBM_RELEASE_GRACE_MS as kernel-mediated mode's): an owner that leaves with nothing pending, at a position that keeps
+ * no lane (a Mac's, without RTBM_CLAIM_KEEP), leaves its lane a sink: what the peer still sends is given back unread,
+ * nothing is pending, nobody owns it. A claim during the grace gets a fresh lane, the sink taken down drained first
+ * (never adopted: the fresh owner's indexes start at the ring's start): one of the same geometry through the core, one
+ * of other wire hops through the shell (the service holds one ring pair: refused for room, the shell takes the sink
+ * down and claims again, as kernel-mediated mode does for any geometry); the shell's first-free walk meets the sink's
+ * hops and gets the fresh lane there; at the grace's end the janitor tears the sink down, paths before rings. */
+static void t_release_grace_ring(void)
+{
+	struct mac a, b;
+	struct lcore_lane *sink;
+	struct rdmany_tb_lane_info i;
+	unsigned int e0;
+	int p, s, f, w0;
+	u64 sunk;
+	bool ad = true;
+
+	macs(&a, &b);
+	hello2(&a, &b);
+	shell_release(&a);
+	sink = lane_of(&a);
+	CHECK(sink && sink->state == RDMANY_TB_ST_PARKED && !sink->owner && lcore_tx_pending(sink) == 0,
+	      "a drained release at a position that keeps no lane: not a sink");
+	sunk = sink ? sink->status->sunk : 0;
+	CHECK(send1(b.ln, 1) == 0, "the peer's frame after the owner's death");
+	pump(&a, &b);
+	lcore_pos_janitor(&a.pos);
+	CHECK(lane_of(&a) == sink && sink->status->sunk > sunk && lcore_tx_pending(b.ln) == 0,
+	      "the sink did not take the peer's frame: sunk %llu, the peer's pending %u",
+	      lane_of(&a) == sink ? (unsigned long long)(sink->status->sunk - sunk) : 0ull, lcore_tx_pending(b.ln));
+	/* other wire hops during the grace: the shell ends the sink (lcore_end_sink: drained, the core's own line, the
+	 * release's reason), then claims: a fresh lane */
+	e0 = nev;
+	kshim_watch = "the release's sink ended at a new claim during the grace";
+	kshim_watched = 0;
+	w0 = kshim_warns;
+	CHECK(shell_claim2(&a, 64, 10, 10, false, &ad) == 0 && !ad && a.ln && a.ln->hop_out == 10,
+	      "other wire hops during the grace: refused");
+	CHECK(kshim_watched == 1 && kshim_warns == w0, "the sink's end said %u times, %d warnings", kshim_watched,
+	      kshim_warns - w0);
+	kshim_watch = NULL;
+	s = ev_find(EV_STOP, 0, e0);
+	f = ev_find(EV_FREE, 0, e0);
+	CHECK(s >= 0 && f > s && ev_find(EV_START, 0, f) > f, "the sink was not taken down before the lane on other hops");
+	shell_release(&a);
+	sink = lane_of(&a);
+	CHECK(sink && sink->hop_out == 10 && sink->state == RDMANY_TB_ST_PARKED, "the lane on hop 10: not a sink");
+	/* the same geometry: a fresh lane, the sink taken down drained first */
+	e0 = nev;
+	CHECK(shell_claim(&a, 64, 10, &ad) == 0 && !ad && a.ln, "a claim during the grace: refused, or adopted");
+	s = ev_find(EV_STOP, 0, e0);
+	f = ev_find(EV_FREE, 0, e0);
+	CHECK(s >= 0 && f > s && ev_find(EV_START, 0, f) > f, "the sink was not taken down before the fresh lane");
+	lcore_info(a.ln, &i);
+	CHECK(i.state == RDMANY_TB_ST_QUIET && i.tx_pending == 0 && a.ln->status->sunk == 0, "the fresh lane: state %u",
+	      i.state);
+	no_harm(&a, &b, 0);
+	/* the fresh owner's release: a sink again, then the grace's end */
+	shell_release(&a);
+	CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED, "the next release: not a sink");
+	model_now += lcore_keep_one_grace_ms - 1;
+	lcore_pos_janitor(&a.pos);
+	CHECK(lane_of(&a) != NULL, "the sink went before the grace's end");
+	e0 = nev;
+	model_now += 1;
+	lcore_pos_janitor(&a.pos);
+	p = ev_find(EV_PATHS_OFF, 0, e0);
+	s = ev_find(EV_STOP, 0, e0);
+	f = ev_find(EV_FREE, 0, e0);
+	CHECK(list_empty(&a.pos.lanes) && p >= 0 && s > p && f > s, "the grace's end: lanes %d, paths_off %d, rings_stop %d, "
+	      "lane_free %d", !list_empty(&a.pos.lanes), p, s, f);
+	/* the shell's first-free walk from 8 (the family holds 8) meets a sink on 9: a fresh lane there */
+	CHECK(shell_claim_first_free(&a, 8, 64, &ad) == 0 && a.ln->hop_out == 9, "first free from 8");
+	shell_release(&a);
+	CHECK(lane_of(&a) && lane_of(&a)->hop_out == 9 && lane_of(&a)->state == RDMANY_TB_ST_PARKED, "a sink on 9");
+	CHECK(shell_claim_first_free(&a, 8, 64, &ad) == 0 && !ad && a.ln && a.ln->hop_out == 9,
+	      "first free from 8 during the grace: no fresh lane on 9");
+	shell_release(&a);
+	grace_end(&a);
+	shell_release(&b);
+	grace_end(&b);
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
 }
@@ -967,6 +1193,7 @@ static void t_link_loss_parked(void)
 	a.hold = true;
 	hello2(&a, &b);
 	shell_release(&b);
+	grace_end(&b);          /* b's lane gone: a's frames stay pending (b's sink would take them) */
 	CHECK(send1(a.ln, 1) == 0 && send1(a.ln, 2) == 0, "frames");
 	pump(&a, &b);
 	shell_release(&a);
@@ -1043,13 +1270,13 @@ static void t_peer_only_gone(void)
 	fini(&a, &b);
 }
 
-/* The claim flag for interface 3's behaviour, over the core: a claim that never adopts, the unlock before
+/* The eager claim (RTBM_CLAIM_EAGER), over the core: a claim that never adopts, the unlock before
  * the rings start (lcore_unlock_early), and at close the release then the administrator's teardown. Under the
  * core's R4 the paths wait for the receive ring's index to move: the process could post nothing before the
  * claim returns, so the shell writes the descriptors as it would (rtbm_hw_rx_fill) and stores the index
  * through the core (lcore_kick), and the claim's answer gives those indexes (the library takes them as they are,
  * tbk4_ring_old). */
-static void t_old_behaviour(void)
+static void t_eager_claim(void)
 {
 	struct mac a, b;
 	struct rdmany_tb_claim rq = mac_rq(64, 9, 9);
@@ -1071,13 +1298,13 @@ static void t_old_behaviour(void)
 	CHECK(list_empty(&a.pos.lanes), "the lane refused its paths was not let go");
 	fini(&a, &b);
 
-	/* the shell's old-behaviour claim */
+	/* the shell's eager claim */
 	macs(&a, &b);
 	a.hold = true;
 	CHECK(shell_claim(&b, 64, 9, NULL) == 0, "b");
 	CHECK(send1(b.ln, 0) == 0, "b probes before a's claim");
 	pump(&a, &b);           /* a holds no path: the frame leaves b and is dropped */
-	CHECK(shell_claim_full(&a, 64, 9, 9, false, true, &b, &ad) == 0 && !ad, "the shell's old-behaviour claim");
+	CHECK(shell_claim_full(&a, 64, 9, 9, false, true, &b, &ad) == 0 && !ad, "the shell's eager claim");
 	a.regs_mapped = true;
 	sl = a.sl;
 	w = ev_find(EV_RX_IDX_WRITE, 0, 0);
@@ -1100,13 +1327,15 @@ static void t_old_behaviour(void)
 	pump(&a, &b);
 	CHECK(sl->rxd[a.ans_rx_tail].word & RDMANY_TB_D_DONE, "b's frame is not at the answer's tail");
 	CHECK(send1(a.ln, 0) == -EPERM, "the kernel posted on a ring the process drives");
-	shell_release(&b);      /* b's process goes: a's next frames are held */
-	proc_send(&a, 2);       /* two frames before anything is heard: the old behaviour does not keep R1 */
+	shell_release(&b);      /* b's process goes, its lane at the grace's end: a's next frames are held */
+	grace_end(&b);
+	proc_send(&a, 2);       /* two frames before anything is heard: the eager claim does not keep R1 */
 	pump(&a, &b);
 	CHECK(lcore_tx_pending(a.ln) == 2, "pending %u", lcore_tx_pending(a.ln));
 	shell_release(&a);
 	CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED, "parked first");
-	CHECK(lcore_teardown_parked(&a.pos, 9, 9) == 0 && list_empty(&a.pos.lanes), "torn down at close, as interface 3");
+	CHECK(lcore_teardown_parked(&a.pos, 9, 9) == 0 && list_empty(&a.pos.lanes),
+	      "torn down at close, as the eager claim asks");
 	no_harm(&a, &b, 1);
 	fini(&a, &b);
 }
@@ -1138,16 +1367,21 @@ static void t_hops(void)
 	pump(&a, &b);
 	CHECK(send1(b.ln, 0) == 0, "answer");
 	pump(&a, &b);
-	shell_release(&b);      /* b leaves, a's next frames are held */
+	shell_release(&b);      /* b leaves, its lane at the grace's end: a's next frames are held */
+	grace_end(&b);
 	CHECK(list_empty(&b.pos.lanes), "b's drained lane stayed");
 	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && send1(a.ln, 1) == 0, "a frame");
 	a.hold = true;
 	pump(&a, &b);
 	shell_release(&a);
 	CHECK(lane_of(&a) && lane_of(&a)->hop_out == 9, "not parked on hop 9");
-	/* and the same search adopts the lane parked on 9 */
-	CHECK(shell_claim_first_free(&a, 8, 64, &ad) == 0 && ad, "first free from 8 did not adopt the lane on 9");
+	/* the same search meets the lane parked on 9 over its frame: -EAGAIN stops it there, and it adopts the
+	 * lane once the frame has left */
+	CHECK(shell_claim_first_free(&a, 8, 64, &ad) == -EAGAIN && !a.ln, "first free from 8 went past the lane on 9");
 	CHECK(shell_claim(&b, 64, 9, NULL) == 0, "b again");
+	pump(&a, &b);
+	CHECK(shell_claim_first_free(&a, 8, 64, &ad) == 0 && ad && a.ln->hop_out == 9,
+	      "first free from 8 did not adopt the lane on 9");
 	spin(&a, &b, 2);
 	shell_release(&a);
 	shell_release(&b);
@@ -1184,6 +1418,7 @@ static void t_index_lag(void)
 	pump_dir(&a);
 	CHECK(lcore_tx_pending(a.ln) == 0, "the index alone counts nothing pending");
 	shell_release(&a);
+	grace_end(&a);          /* the sink's end: drained by the index alone */
 	CHECK(list_empty(&a.pos.lanes) && a.stops_unmarked == 1, "the rings were not stopped under the unmarked descriptor");
 	a.stops_unmarked = 0;
 	shell_release(&b);
@@ -1261,14 +1496,16 @@ static void t_keep(void)
 	a.pos.keep_paths = false;
 	CHECK(ev_find(EV_STOP, 0, e0) >= 0, "the kept lane on hop 9 was not taken down");
 	shell_release(&a);
-	CHECK(list_empty(&a.pos.lanes), "a lane that was not kept stayed");
+	grace_end(&a);
+	CHECK(list_empty(&a.pos.lanes), "a lane that was not kept stayed past the grace");
 
 	/* the owner drops the policy before its close: the lane goes at the release */
 	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && !ad, "claim");
 	a.pos.keep_paths = true;        /* RTBM_CLAIM_KEEP */
 	a.pos.keep_paths = false;       /* the KEEP call with 0 */
 	shell_release(&a);
-	CHECK(list_empty(&a.pos.lanes), "the owner dropped the keep policy, the lane stayed");
+	grace_end(&a);
+	CHECK(list_empty(&a.pos.lanes), "the owner dropped the keep policy, the lane stayed past the grace");
 
 	/* a remake over pending frames is refused: only the administrator takes that lane down */
 	CHECK(shell_claim(&a, 64, 9, &ad) == 0, "claim again");
@@ -1276,7 +1513,8 @@ static void t_keep(void)
 	pump(&a, &b);
 	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD, "a has not heard");
 	a.pos.keep_paths = true;
-	shell_release(&b);              /* the peer's process goes: a's frames stay */
+	shell_release(&b);              /* the peer's process goes, its lane at the grace's end: a's frames stay */
+	grace_end(&b);
 	a.hold = true;
 	CHECK(send1(a.ln, 2) == 0, "a frame toward a peer with no path");
 	pump(&a, &b);
@@ -1323,7 +1561,8 @@ static void t_claim_order(void)
 	CHECK(lcore_paths(ln) == 0 && ln->state == RDMANY_TB_ST_QUIET && ev_find(EV_PATHS_ACT, 0, e0) > ev_find(EV_RX_IDX_WRITE, 0, e0),
 	      "the paths once a descriptor is there");
 	lcore_release(ln);
-	CHECK(list_empty(&a.pos.lanes), "released");
+	grace_end(&a);
+	CHECK(list_empty(&a.pos.lanes), "released, the grace passed");
 
 	a.paths_fail = true;
 	e0 = nev;
@@ -1339,63 +1578,72 @@ static void t_claim_order(void)
 	fini(&a, &b);
 }
 
-/* A claim made while the peer sends (found on the bench with 0.4.1: 2 to 32 of 255 descriptors lost). The peer's
- * frames wait at the peer (end-to-end flow control, `hold`) while this end has no path. With 0.4.2's order none
- * can land during the claim's posting: the answer gives the whole ring (tail 0, head ring - 1), the frames land
- * after the paths from descriptor 0, where the owner's view starts, and the first look hears them. With 0.4.1's
- * back end (paths in rings_start) they land while the descriptors are posted, the next post reaps them, lcore_paths
- * clears `heard`: the claim answers QUIET with its tail past them (never handed out) and the ring short by as
- * many for the lane's life. */
+/* A claim made while the peer sends (found on the bench with the paths first: 2 to 32 of 255 descriptors lost). The
+ * peer's frames wait at the peer (end-to-end flow control, `hold`) while this end has no path. With the core's order
+ * none can land during the claim's posting: the answer gives the whole ring (tail 0, head ring - 1), the
+ * frames land after the paths from descriptor 0, where the owner's view starts, and the last post hears them. With
+ * the paths first (the paths-first back end, and the fallback when a queue refuses to start before its paths:
+ * `queue_needs_paths`) they land while the descriptors are posted and the next post reaps them: an answer at the
+ * kernel's tail before the last post would leave the first 32 behind its tail, never handed out, the ring short by as
+ * many for the lane's life; the answer at the ring's first descriptor (where the kernel's posting began) hands all 40
+ * to the owner, and the ring is whole once it gives their descriptors back. */
 static void t_claim_peer_sending(void)
 {
+	static const char *const names[] = { "the core's order", "the paths-first back end",
+					     "the fallback, a queue refused" };
 	struct mac a, b;
-	int legacy, k, done;
+	int how, k, done;
 	unsigned long d0;
 	u32 given, i;
 
-	for (legacy = 0; legacy < 2; legacy++) {
+	for (how = 0; how < 3; how++) {
 		macs(&a, &b);
 		a.hold = true;
 		hello2(&a, &b);
-		shell_release(&b);              /* b's process ends; its drained lane goes */
+		shell_release(&b);              /* b's process ends; its drained lane goes at the grace's end */
+		grace_end(&b);
 		for (k = 0; k < 40; k++)
 			CHECK(send1(a.ln, 1 + (u32)k) == 0, "a's frame %d", k);
 		pump(&a, &b);
 		CHECK(lcore_tx_pending(a.ln) == 40, "a's 40 frames wait: %u", lcore_tx_pending(a.ln));
-		b.paths_first = legacy;
+		b.paths_first = how == 1;
+		b.queue_needs_paths = how == 2;
 		d0 = a.delivered;
-		CHECK(shell_claim_full(&b, 64, 9, 9, false, false, &a, NULL) == 0, "b claims while a sends (%s)",
-		      legacy ? "0.4.1's order" : "0.4.2's order");
+		CHECK(shell_claim_full(&b, 64, 9, 9, false, false, &a, NULL) == 0, "b claims while a sends (%s)", names[how]);
 		given = (b.ans_rx_head + 64 - b.ans_rx_tail) % 64;
-		if (!legacy) {
+		CHECK(how != 2 || b.sl->paths_first_used, "%s: the fallback did not run", names[how]);
+		if (!how) {
 			/* none during the posting; they land once the paths are up (62 descriptors given), before the last
-			 * post, whose reap moves the kernel's tail past them and hears them; the answer's tail is the one
-			 * before that post: the owner reads them all */
-			CHECK(b.pre_paths == d0, "%lu frames landed during the claim's posting", b.pre_paths - d0);
+			 * post, whose reap moves the kernel's tail past them and hears them */
+			CHECK(b.pre_paths == d0 && !b.reaped, "%lu frames landed during the claim's posting, %u reaped by it",
+			      b.pre_paths - d0, b.reaped);
 			CHECK(a.delivered - d0 == 40, "%lu of a's frames landed after the paths", a.delivered - d0);
-			CHECK(b.ans_rx_tail == 0 && b.ans_rx_head == 63 && given == 63, "answered tail %u head %u", b.ans_rx_tail,
-			      b.ans_rx_head);
-			CHECK(b.ln->state == RDMANY_TB_ST_HEARD && b.ln->krx.tail == 40, "state %u, the kernel's tail %u",
-			      b.ln->state, b.ln->krx.tail);
-			for (i = 0, done = 0; i < 64; i++)
-				done += (b.sl->rxd[(b.ans_rx_tail + i) % 64].word & RDMANY_TB_D_DONE) != 0;
-			CHECK(done == 40 && (b.sl->rxd[b.ans_rx_tail].word & RDMANY_TB_D_DONE), "%d frames from the answer's tail on",
-			      done);
-			/* the owner takes them and gives their 40 descriptors back: the ring is whole again */
-			for (i = 0; i < 40; i++) {
-				struct rdmany_tb_post_entry e = { .slot = (63 + i) % 64, .word = 0 };
-
-				CHECK(lcore_post(b.ln, RDMANY_TB_RING_RX, 1, &e) == 0, "descriptor %u given back", i);
-			}
-			CHECK((b.ln->krx.head + 64 - b.ln->krx.tail) % 64 == 63, "the ring after the give-back: head %u tail %u",
-			      b.ln->krx.head, b.ln->krx.tail);
+			CHECK(b.ans_prelast_rx_tail == 0, "the kernel's tail before the last post %u", b.ans_prelast_rx_tail);
 		} else {
-			/* the defect 0.4.2 removes, as the core and 0.4.1's back end make it: the first 32 frames land during
-			 * the posting, the next post reaps them, and they lie behind the answer's tail for good */
-			CHECK(b.pre_paths - d0 == 40, "%lu frames landed during the claim's posting", b.pre_paths - d0);
-			CHECK(b.ans_rx_tail == 32 && given == 31, "0.4.1's order: tail %u, %u descriptors given", b.ans_rx_tail,
-			      given);
+			/* the first 32 land during the posting and the second post reaps them; the last 8 land in its own
+			 * descriptors, the last post reaps them and hears them (lcore_paths cleared `heard` before) */
+			CHECK(b.pre_paths - d0 == 40 && b.reaped == 32, "%s: %lu frames landed during the claim's posting, %u reaped",
+			      names[how], b.pre_paths - d0, b.reaped);
+			CHECK(b.ans_prelast_rx_tail == 32, "%s: the kernel's tail before the last post %u (an answer there: "
+			      "31 descriptors given, 32 frames lost)", names[how], b.ans_prelast_rx_tail);
 		}
+		/* every way: the answer's tail at descriptor 0, the whole ring given, all 40 frames from it on */
+		CHECK(b.ans_rx_tail == 0 && b.ans_rx_head == 63 && given == 63, "%s: answered tail %u head %u", names[how],
+		      b.ans_rx_tail, b.ans_rx_head);
+		CHECK(b.ln->state == RDMANY_TB_ST_HEARD && b.ln->krx.tail == 40, "%s: state %u, the kernel's tail %u",
+		      names[how], b.ln->state, b.ln->krx.tail);
+		for (i = 0, done = 0; i < 64; i++)
+			done += (b.sl->rxd[(b.ans_rx_tail + i) % 64].word & RDMANY_TB_D_DONE) != 0;
+		CHECK(done == 40 && (b.sl->rxd[b.ans_rx_tail].word & RDMANY_TB_D_DONE), "%s: %d frames from the answer's tail on",
+		      names[how], done);
+		/* the owner takes them and gives their 40 descriptors back: the ring is whole again */
+		for (i = 0; i < 40; i++) {
+			struct rdmany_tb_post_entry e = { .slot = (63 + i) % 64, .word = 0 };
+
+			CHECK(lcore_post(b.ln, RDMANY_TB_RING_RX, 1, &e) == 0, "%s: descriptor %u given back", names[how], i);
+		}
+		CHECK((b.ln->krx.head + 64 - b.ln->krx.tail) % 64 == 63, "%s: the ring after the give-back: head %u tail %u",
+		      names[how], b.ln->krx.head, b.ln->krx.tail);
 		shell_release(&b);
 		shell_release(&a);
 		no_harm(&a, &b, 0);
@@ -1404,7 +1652,7 @@ static void t_claim_peer_sending(void)
 }
 
 /* A receive ring whose software index the family leaves at 5, not 0, at its start: the kernel's posting (which
- * begins at the core's index, 0) is refused and the lane let go; the old behaviour's fill begins at the ring's own
+ * begins at the core's index, 0) is refused and the lane let go; the eager claim's fill begins at the ring's own
  * index and its answer says so. */
 static void t_ring_start_index(void)
 {
@@ -1416,7 +1664,7 @@ static void t_ring_start_index(void)
 	a.rx_start_at = 5;
 	CHECK(shell_claim(&a, 64, 9, &ad) == -EIO && !a.ln && list_empty(&a.pos.lanes) &&
 	      ev_find(EV_PATHS_ACT, 0, 0) < 0, "a kernel posting that would not begin at the ring's index");
-	CHECK(shell_claim_full(&a, 64, 9, 9, false, true, NULL, &ad) == 0 && !ad, "the old behaviour's claim");
+	CHECK(shell_claim_full(&a, 64, 9, 9, false, true, NULL, &ad) == 0 && !ad, "the eager claim");
 	CHECK(a.ans_rx_tail == 5 && a.ans_rx_head == 4 && (a.sl->rx_word & 0xFFFF) == 4, "answered tail %u head %u, index %u",
 	      a.ans_rx_tail, a.ans_rx_head, a.sl->rx_word & 0xFFFF);
 	for (i = 0; i < 63; i++) {
@@ -1439,7 +1687,7 @@ static void t_ring_start_index(void)
 }
 
 /* A family that refuses to start a queue before its paths are active: hw_mac.cpp activates them first and starts
- * again (0.4.1's order, INFO's RTBM_INFO_PATHS_FIRST); the claim succeeds, paths_on has nothing left to do, the
+ * again (the paths-first order, INFO's RTBM_INFO_PATHS_FIRST); the claim succeeds, paths_on has nothing left to do, the
  * lane works. */
 static void t_queue_needs_paths(void)
 {
@@ -1466,24 +1714,528 @@ static void t_queue_needs_paths(void)
 	fini(&a, &b);
 }
 
+/* ---- a previous owner's data (H4) ---------------------------------------------------------------------------
+ *
+ * What an adopter may map in ring mode (MAP, rdmany_tb.cpp doMap): the transmit and receive buffers, both descriptor
+ * rings, the register pages (index words only) and the service's status page (the core's counters, copied). The
+ * scenarios below are written so that they build against the core before the fix too (`make laneclear-base`: no
+ * buf_clear in the back end), where they fail. */
+
+/* the owner's process at trust 2: one transmit descriptor of its own, `len` bytes from device address `addr` */
+static void proc_send_at(struct mac *m, u64 addr, u32 len)
+{
+	struct sim_lane *sl = m->sl;
+	struct rdmany_tb_desc *d = &sl->txd[m->p_txh];
+
+	d->addr = addr;
+	d->time = 0;
+	d->word = (len & RDMANY_TB_D_LEN_MASK) | (1u << RDMANY_TB_D_SOF_SHIFT) | (2u << RDMANY_TB_D_EOF_SHIFT) |
+		  RDMANY_TB_D_POSTED;
+	m->p_txh = (m->p_txh + 1) % sl->size;
+	if (m->regs_mapped)
+		sl->tx_word = m->p_txh << 16;
+}
+
+/* ... and one receive descriptor of its own, at the software index it holds (the receive word's low half) */
+static void proc_rx_post_at(struct mac *m, u64 addr)
+{
+	struct sim_lane *sl = m->sl;
+	u32 sw = (sl->rx_word & 0xFFFF) % sl->size;
+	struct rdmany_tb_desc *d = &sl->rxd[sw];
+
+	d->addr = addr;
+	d->time = 0;
+	d->word = RDMANY_TB_D_POSTED;
+	if (m->regs_mapped)
+		sl->rx_word = (sw + 1) % sl->size;
+}
+
+/* the bytes of [b, b + len) equal to one of `pats` */
+static u64 lc_scan(const uint8_t *b, u64 len, const uint8_t *pats, unsigned int npat)
+{
+	u64 i, n = 0;
+	unsigned int p;
+
+	for (i = 0; i < len; i++)
+		for (p = 0; p < npat; p++)
+			n += b[i] == pats[p];
+	return n;
+}
+
+/* the shell's registration handed to the lane at its owner's release (ringRelease, lcore_orphan_add): the region stays
+ * mapped for the controller until the core says no descriptor can reach it */
+static struct mac *lc_orphan_mac;
+static int lc_orphan_released;
+
+static void lc_orphan_release(struct lcore_orphan *o)
+{
+	(void)o;
+	lc_orphan_released++;
+	if (lc_orphan_mac)
+		lc_orphan_mac->reg = NULL;      /* unmapped: a frame landing there now is an IOMMU fault */
+}
+
+/* the shell's bound on a park whose frames do not leave (ringParkBound, RTBM_PARK_TEARDOWN_MS), at `now` */
+static unsigned int shell_park_bound(struct mac *m, u64 now)
+{
+	struct lcore_lane *ln;
+	u32 id = 0, ho = 0, hi = 0, pending = 0;
+	bool found = false;
+
+	mutex_lock(&m->pos.lock);
+	list_for_each_entry(ln, &m->pos.lanes, node)
+		if (!ln->owner && ln->state == RDMANY_TB_ST_PARKED && !ln->lost) {
+			found = true;
+			id = ln->id;
+			ho = ln->hop_out;
+			hi = ln->hop_in;
+			mutex_lock(&ln->lock);
+			pending = lcore_tx_pending(ln);
+			mutex_unlock(&ln->lock);
+		}
+	mutex_unlock(&m->pos.lock);
+	if (!found || !pending) {
+		m->park_lane = 0;
+		return 0;
+	}
+	if (m->park_lane != id || pending < m->park_pending) {
+		m->park_lane = id;
+		m->park_pending = pending;
+		m->park_since = now;
+		return RTBM_PARK_TEARDOWN_MS;
+	}
+	if (now - m->park_since < RTBM_PARK_TEARDOWN_MS)
+		return (unsigned int)(RTBM_PARK_TEARDOWN_MS - (now - m->park_since));
+	lcore_teardown_parked(&m->pos, ho, hi);
+	m->park_lane = 0;
+	m->park_expired++;
+	return 0;
+}
+
+/* The must-fail scenario: the owner A, at trust 2 with a registered region, sends and receives a pattern and leaves
+ * its lane kept, every receive descriptor it aimed at the region filled (one still posted there makes the lane
+ * foreign: t_rx_foreign_ring); frames come while nobody owns it, and while the adoption clears it; B adopts and reads
+ * every map */
+static void t_laneclear_ring(void)
+{
+	static const uint8_t pats[] = { 0xA1, 0xA2, 0xA3, 0xA5 };
+	struct mac a, b;
+	struct lcore_lane *ln;
+	u64 tx_posted, sunk;
+	uint8_t *region;
+	bool ad = false;
+	u32 s, i, head;
+
+	macs(&a, &b);
+	a.pos.keep_paths = true;        /* the shell, after an administrator's claim with RTBM_CLAIM_KEEP */
+	hello2(&a, &b);
+	/* A's sends of its pattern through the kernel (0xA1), and b's to A (0xA2), which land in A's receive slots */
+	for (s = 1; s <= 8; s++) {
+		memset(a.sl->txb + (u64)s * RDMANY_TB_FRAME, 0xA1, RDMANY_TB_FRAME);
+		memset(b.sl->txb + (u64)s * RDMANY_TB_FRAME, 0xA2, RDMANY_TB_FRAME);
+		CHECK(send1(a.ln, s) == 0 && send1(b.ln, s) == 0, "the patterns' frames %u", s);
+	}
+	pump(&a, &b);
+	CHECK(lc_scan(a.sl->rxb, a.sl->rx_len, pats + 1, 1) >= 8 * 64, "b's frames did not land in A's receive slots");
+	/* A takes the rings (trust 2) and registers a region (0xA3): sends from it, receives into it */
+	a_unlocks(&a);
+	a.reg_len = 16 * RDMANY_TB_FRAME;
+	a.reg = region = calloc(1, a.reg_len);
+	a.reg_base = 0x7000000000ull;
+	memset(a.reg, 0xA3, a.reg_len);
+	for (i = 0; i < 4; i++)
+		proc_send_at(&a, a.reg_base + (u64)i * RDMANY_TB_FRAME, 0);
+	head = (a.sl->rx_word & 0xFFFF) % a.sl->size;
+	for (i = 0; i < 4; i++)
+		proc_rx_post_at(&a, a.reg_base + (u64)(8 + i) * RDMANY_TB_FRAME);
+	/* b fills every receive descriptor A's ring had posted before and the four of the region's (one turn of the
+	 * ring minus the nine frames already in, plus four) */
+	for (s = 0; s < 64 - 1 - 9 + 4; s++) {
+		memset(b.sl->txb + (u64)(10 + s) * RDMANY_TB_FRAME, 0xA2, RDMANY_TB_FRAME);
+		CHECK(send1(b.ln, 10 + s) == 0, "b's frame %u", s);
+	}
+	pump(&a, &b);
+	CHECK(b.delivered >= 4 && a.sl->rxd[head].addr == a.reg_base + 8 * RDMANY_TB_FRAME &&
+	      (a.sl->rxd[head].word & RDMANY_TB_D_DONE) && (a.sl->rxd[(head + 3) % 64].word & RDMANY_TB_D_DONE),
+	      "the region's receive descriptors were not all filled");
+	/* A's process ends: the shell takes its maps back (no registration is under a descriptor any more), then the
+	 * core keeps the drained lane with its paths (keep_paths) */
+	ln = a.ln;
+	shell_release(&a);
+	CHECK(lane_of(&a) == ln && ln->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(ln) == 0, "A's lane not kept");
+	/* while nobody owns it: the sink gives back what comes (0xA5) */
+	lcore_pos_janitor(&a.pos);
+	for (s = 0; s < 3; s++) {
+		memset(b.sl->txb + (u64)(100 + s) * RDMANY_TB_FRAME, 0xA5, RDMANY_TB_FRAME);
+		CHECK(send1(b.ln, 100 + s) == 0, "a frame for nobody %u", s);
+	}
+	pump(&a, &b);
+	lcore_pos_janitor(&a.pos);
+	CHECK(lc_scan(a.sl->rxb, a.sl->rx_len, pats + 3, 1) >= 3 * 64, "the frames for nobody did not land in A's slots");
+	tx_posted = ln->status->tx_posted;
+	sunk = ln->status->sunk;
+	CHECK(ln->status->posts > 0, "the previous owner's posts were not counted");
+	/* and two more that land while the adoption clears the receive buffer */
+	for (s = 0; s < 2; s++) {
+		memset(b.sl->txb + (u64)(110 + s) * RDMANY_TB_FRAME, 0xA5, RDMANY_TB_FRAME);
+		CHECK(send1(b.ln, 110 + s) == 0, "a frame during the adoption %u", s);
+	}
+	a.pump_in_clear = true;
+	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && ad && a.ln == ln, "B did not adopt A's kept lane");
+	a.pump_in_clear = false;
+	/* B's maps: the two buffers */
+	CHECK(lc_scan(a.sl->txb, a.sl->tx_len, pats, 4) == 0, "B's transmit map holds the previous owner's bytes: %llu",
+	      (unsigned long long)lc_scan(a.sl->txb, a.sl->tx_len, pats, 4));
+	CHECK(lc_scan(a.sl->rxb, a.sl->rx_len, pats, 4) == 0,
+	      "B's receive map holds the previous owner's bytes, or bytes that came for nobody: %llu",
+	      (unsigned long long)lc_scan(a.sl->rxb, a.sl->rx_len, pats, 4));
+	/* the descriptor rings: every transmit descriptor aimed at the lane's own slot, done, nothing of A's word;
+	 * every receive descriptor not posted, and every one the kernel gave back, at its own slot */
+	for (i = 0; i < 64; i++) {
+		struct rdmany_tb_desc *t = &a.sl->txd[i], *r = &a.sl->rxd[i];
+
+		CHECK(t->addr == a.sl->tx_base + (u64)i * RDMANY_TB_FRAME && t->word == RDMANY_TB_D_DONE && !t->time,
+		      "transmit descriptor %u: address %#llx word %#x", i, (unsigned long long)t->addr, t->word);
+		CHECK(r->addr == a.sl->rx_base + (u64)i * RDMANY_TB_FRAME &&
+		      (r->word == RDMANY_TB_D_POSTED || r->word == 0 || (r->word & RDMANY_TB_D_DONE)),
+		      "receive descriptor %u: address %#llx word %#x", i, (unsigned long long)r->addr, r->word);
+		CHECK(r->addr < a.reg_base || r->addr >= a.reg_base + a.reg_len,
+		      "receive descriptor %u still names the previous owner's region", i);
+	}
+	/* the status page: the previous owner's counts of commands from 0, the lane's counts of frames kept */
+	CHECK(!ln->status->posts && !ln->status->kicks && ln->status->tx_posted == tx_posted && ln->status->sunk >= sunk,
+	      "the adopter's counters: posts %llu kicks %llu tx_posted %llu (was %llu)",
+	      (unsigned long long)ln->status->posts, (unsigned long long)ln->status->kicks,
+	      (unsigned long long)ln->status->tx_posted, (unsigned long long)tx_posted);
+	CHECK(a.clears_whole == 2 && a.clears_part >= 2, "the core's clears: %u whole, %u partial", a.clears_whole,
+	      a.clears_part);
+	/* B's own traffic from here on: b's next frame lands intact, its slot's tail zero */
+	memset(b.sl->txb + 120ull * RDMANY_TB_FRAME, 0xB2, RDMANY_TB_FRAME);
+	CHECK(send1(b.ln, 120) == 0, "b's frame to B");
+	pump(&a, &b);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && lc_scan(a.sl->rxb, a.sl->rx_len, (const uint8_t *)"\xB2", 1) == 64,
+	      "B did not hear b's frame, or not all of it");
+	shell_release(&a);
+	shell_release(&b);
+	no_harm(&a, &b, 0);
+	free(region);
+	fini(&a, &b);
+}
+
+/* M13 (the other direction): A, at trust 2, leaves receive descriptors aimed at its registered region posted. A lane
+ * whose receive ring may still write outside its own buffer is never handed over (the core's lcore_rx_foreign()): kept
+ * and drained, it goes at its owner's release; parked over a frame, the claim waits (-EAGAIN) and the lane goes once
+ * drained; the next claim is fresh, never adopted, and no frame of the next peer reaches A's region */
+static void t_rx_foreign_ring(void)
+{
+	static const uint8_t pats[] = { 0xB2 };
+	static struct lcore_orphan orphan;
+	struct mac a, b;
+	uint8_t *region;
+	bool ad = true;
+	u32 i, s;
+	int round;
+
+	for (round = 0; round < 2; round++) {
+		macs(&a, &b);
+		a.pos.keep_paths = true;        /* kept: an administrator's claim */
+		a.hold = round == 1;            /* round 1: A's last frame stays queued toward a peer with no lane */
+		hello2(&a, &b);
+		a_unlocks(&a);
+		a.reg_len = 8 * RDMANY_TB_FRAME;
+		a.reg = region = calloc(1, a.reg_len);
+		a.reg_base = 0x7100000000ull;
+		/* the ring's free descriptors (b's hello used one) aimed at the region, which stay posted */
+		proc_rx_post_at(&a, a.reg_base);
+		CHECK(a.sl->rxd[63].addr == a.reg_base, "the steered descriptor not where the process left it");
+		lc_orphan_mac = &a;
+		lc_orphan_released = 0;
+		memset(&orphan, 0, sizeof(orphan));
+		orphan.release = lc_orphan_release;
+		if (round == 1) {
+			shell_release(&b);      /* the peer's process ends: A's next frame finds no path */
+			grace_end(&b);
+			proc_send_at(&a, a.sl->tx_base + 5 * RDMANY_TB_FRAME, 64);
+			pump(&a, &b);
+		}
+		CHECK(lcore_orphan_add(a.ln, &orphan), "round %d: the registration was not held by the lane", round);
+		shell_release(&a);
+		if (round == 0) {
+			/* at the release itself: the test reads a ring the process drove from the controller's index word (the
+			 * core at 0561fbb; at 0de9948 the lane stayed kept until the janitor's first pass) */
+			CHECK(list_empty(&a.pos.lanes) && lc_orphan_released == 1,
+			      "round 0: a kept, drained lane aimed outside its buffer was not torn down at its release: lanes %d, "
+			      "released %d", !list_empty(&a.pos.lanes), lc_orphan_released);
+		} else {
+			CHECK(lane_of(&a) && lcore_tx_pending(lane_of(&a)) == 1, "round 1: not parked over its frame");
+			CHECK(shell_claim(&a, 64, 9, &ad) == -EAGAIN && !a.ln, "round 1: the claim over the frame");
+			CHECK(shell_claim(&b, 64, 9, NULL) == 0, "round 1: the peer's next process");
+			pump(&a, &b);           /* A's frame leaves into b's new lane */
+			lcore_pos_janitor(&a.pos);
+			CHECK(list_empty(&a.pos.lanes) && lc_orphan_released == 1,
+			      "round 1: the foreign lane was not torn down at the pass that found it drained");
+		}
+		/* the next claim: fresh, with zeroed buffers and its own descriptors */
+		CHECK(shell_claim(&a, 64, 9, &ad) == 0 && !ad, "round %d: the next claim adopted the foreign lane", round);
+		for (i = 0; i < 63; i++)
+			CHECK(a.sl->rxd[i].addr == a.sl->rx_base + (u64)i * RDMANY_TB_FRAME,
+			      "round %d: the fresh lane's receive descriptor %u", round, i);
+		/* the next peer speaks: its frames land in the new owner's slots, never in A's region */
+		for (s = 0; s < 4; s++) {
+			memset(b.sl->txb + (u64)(20 + s) * RDMANY_TB_FRAME, 0xB2, RDMANY_TB_FRAME);
+			send1(b.ln, 20 + s);
+			pump(&a, &b);
+		}
+		CHECK(lc_scan(region, 8 * RDMANY_TB_FRAME, pats, 1) == 0, "round %d: the next peer's bytes in A's region",
+		      round);
+		CHECK(lc_scan(a.sl->rxb, a.sl->rx_len, pats, 1) >= 64, "round %d: the new owner did not get the next peer's frame",
+		      round);
+		shell_release(&a);
+		shell_release(&b);
+		no_harm(&a, &b, 0);
+		free(region);
+		fini(&a, &b);
+		lc_orphan_mac = NULL;
+	}
+}
+
+/* A leaves with frames toward a peer that never takes them: the claim waits (-EAGAIN), the shell's bound tears the
+ * parked lane down over them, and the next claim makes a fresh, zeroed lane */
+static void t_park_bound_ring(void)
+{
+	static const uint8_t pats[] = { 0xA1 };
+	struct mac a, b;
+	bool ad = true;
+	u64 t0 = 500000;
+	unsigned int d;
+	u32 s;
+
+	macs(&a, &b);
+	a.hold = true;          /* the question F4 answered "held": frames toward an end with no path stay queued */
+	hello2(&a, &b);
+	shell_release(&b);
+	grace_end(&b);
+	for (s = 1; s <= 3; s++) {
+		memset(a.sl->txb + (u64)s * RDMANY_TB_FRAME, 0xA1, RDMANY_TB_FRAME);
+		CHECK(send1(a.ln, s) == 0, "A's frame %u", s);
+	}
+	pump(&a, &b);
+	shell_release(&a);
+	CHECK(lane_of(&a) && lcore_tx_pending(lane_of(&a)) == 3, "not parked over three frames");
+	CHECK(shell_claim(&a, 64, 9, &ad) == -EAGAIN && !a.ln, "B adopted the lane over A's frames");
+	CHECK((d = shell_park_bound(&a, t0)) == RTBM_PARK_TEARDOWN_MS, "the bound's first look: %u", d);
+	lcore_pos_janitor(&a.pos);
+	CHECK((d = shell_park_bound(&a, t0 + 1000)) == RTBM_PARK_TEARDOWN_MS - 1000 && lane_of(&a), "1 s: %u", d);
+	CHECK(shell_claim(&a, 64, 9, &ad) == -EAGAIN, "B adopted the lane before the bound");
+	CHECK(shell_park_bound(&a, t0 + RTBM_PARK_TEARDOWN_MS) == 0 && !lane_of(&a) && a.park_expired == 1,
+	      "the lane whose frames never left was not torn down at the bound");
+	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && !ad && lc_scan(a.sl->txb, a.sl->tx_len, pats, 1) == 0,
+	      "the next claim did not make a fresh, zeroed lane");
+	/* the independent read's finding 3: a lane watched for 1.9 s drains, is adopted, used and parked again with as many
+	 * frames, all between two passes; the bound must start again for its new frames, not tear it down at once */
+	CHECK(send1(a.ln, 1) == 0, "the new owner's probe");
+	pump(&a, &b);
+	shell_release(&a);
+	CHECK(lane_of(&a) && lcore_tx_pending(lane_of(&a)) == 1, "parked over the probe");
+	t0 += 10000;
+	CHECK(shell_park_bound(&a, t0) == RTBM_PARK_TEARDOWN_MS, "the watch of the probe's park");
+	CHECK(shell_claim(&b, 64, 9, NULL) == 0, "b takes the probe");
+	pump(&a, &b);
+	CHECK(shell_claim(&a, 64, 9, &ad) == 0 && ad, "the drained lane adopted");
+	CHECK(send1(a.ln, 2) == 0, "the next owner's frame");
+	shell_release(&b);
+	grace_end(&b);
+	pump(&a, &b);
+	shell_release(&a);
+	CHECK(lane_of(&a) && lcore_tx_pending(lane_of(&a)) == 1, "parked again over one frame");
+	CHECK(shell_park_bound(&a, t0 + RTBM_PARK_TEARDOWN_MS - 100) == RTBM_PARK_TEARDOWN_MS && lane_of(&a),
+	      "the bound tore down the next owner's lane at once, over its first frame");
+	CHECK(shell_park_bound(&a, t0 + 2 * RTBM_PARK_TEARDOWN_MS) == 0 && !lane_of(&a) && a.park_expired == 2,
+	      "the next owner's park was not ended at its own bound");
+	no_harm(&a, &b, 2);     /* the two teardowns over pending frames: the bound's */
+	fini(&a, &b);
+}
+
+#ifndef LANECLEAR_BASE  /* `make laneclear-base`: the core before the fix has neither rx_held nor lanes_max */
+/* ---- two options of the link core on a Mac ------------------------------------------------------------------
+ *
+ * rx_last_after_paths (an option of the link core): before a fresh lane's paths the core shows the
+ * controller all its receive descriptors but the last, and lcore_paths shows the last; the shell's claim does the
+ * same itself (ringClaimL), in both claim forms. A fresh lane's receive index is written after its paths
+ * exactly once, and it shows the whole ring (index ring - 1): with the shell's order and the core's option off, in
+ * both forms. With both on, the kernel's form writes it twice after the paths (the core shows ring - 2 at lcore_paths,
+ * calling it the last, then the shell's last post shows ring - 1); the eager claim's form is out of the core's
+ * reach (the process owns the index: lcore_kick). The other way the two could be combined, the core's option on and
+ * the shell posting every descriptor before the paths, also writes it once (the kernel's form only), and is checked
+ * here so that the note's comparison stands on a run of both. */
+static void t_rx_last_once(void)
+{
+	static const char *const forms[] = { "the kernel's posting", "the eager claim (RTBM_CLAIM_EAGER)" };
+	struct rdmany_tb_claim rq = mac_rq(64, 9, 9);
+	struct mac a, b;
+	struct lcore_lane *ln;
+	unsigned int after;
+	bool ad = true;
+	int form, opt, p;
+
+	CHECK(lcore_rx_last_after_paths == 0, "the shell's rx_last_after_paths is %d, not 0", lcore_rx_last_after_paths);
+	for (opt = 0; opt < 2; opt++)
+		for (form = 0; form < 2; form++) {
+			macs(&a, &b);
+			lcore_rx_last_after_paths = opt;
+			kshim_watch = "(rx_last_after_paths)";
+			kshim_watched = 0;
+			CHECK(shell_claim_full(&a, 64, 9, 9, false, form == 1, NULL, &ad) == 0 && !ad, "%s, option %d: the claim",
+			      forms[form], opt);
+			p = ev_find(EV_PATHS_ON, 0, 0);
+			after = p < 0 ? 0 : ev_count(EV_RX_IDX_WRITE, 0, (unsigned int)p);
+			CHECK(p >= 0 && (a.sl->rx_word & 0xFFFF) == 63, "%s, option %d: paths_on at %d, the index shown at the end %u",
+			      forms[form], opt, p, a.sl->rx_word & 0xFFFF);
+			if (opt && !form) {
+				/* both orders at once: doubled */
+				CHECK(after == 2 && a.rx_at_paths == 61 && kshim_watched == 1,
+				      "both orders: %u receive index writes after the paths, %u shown at the paths, %u core lines",
+				      after, a.rx_at_paths, kshim_watched);
+			} else {
+				CHECK(after == 1 && a.rx_at_paths == 62 && !kshim_watched,
+				      "%s, option %d: %u receive index writes after the paths (1), %u shown at the paths (62), %u core lines",
+				      forms[form], opt, after, a.rx_at_paths, kshim_watched);
+			}
+			if (!form) {
+				/* the lane works: b probes, a hears it in descriptor 0 and answers */
+				CHECK(shell_claim(&b, 64, 9, NULL) == 0 && send1(b.ln, 0) == 0, "%s, option %d: b probes",
+				      forms[form], opt);
+				pump(&a, &b);
+				CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && (a.sl->rxd[0].word & RDMANY_TB_D_DONE) &&
+				      send1(a.ln, 0) == 0, "%s, option %d: a heard b", forms[form], opt);
+				pump(&a, &b);
+				CHECK(state(b.ln) == RDMANY_TB_ST_HEARD, "%s, option %d: b heard a", forms[form], opt);
+				shell_release(&a);
+				shell_release(&b);
+			} else {
+				a.regs_mapped = true;
+				shell_release(&a);
+				if (lane_of(&a))
+					lcore_teardown_parked(&a.pos, 9, 9);
+			}
+			lcore_rx_last_after_paths = 0;
+			kshim_watch = NULL;
+			no_harm(&a, &b, 0);
+			fini(&a, &b);
+		}
+
+	/* the other combination: the core's option on, every receive descriptor posted by the kernel before the paths */
+	macs(&a, &b);
+	lcore_rx_last_after_paths = 1;
+	kshim_watch = "(rx_last_after_paths)";
+	kshim_watched = 0;
+	CHECK(lcore_claim(&a.pos, &rq, &a, false, &ln, &ad) == 0 && !ad && lcore_start(ln) == 0, "the core's form: claim, rings");
+	CHECK(post_rx_pumped(ln, 0, 63, NULL) == 0 && (a.sl->rx_word & 0xFFFF) == 62 && ln->rx_held,
+	      "the core's form: 63 posted, %u shown", a.sl->rx_word & 0xFFFF);
+	CHECK(lcore_paths(ln) == 0 && ln->state == RDMANY_TB_ST_QUIET && !ln->rx_held, "the core's form: the paths");
+	p = ev_find(EV_PATHS_ON, 0, 0);
+	after = p < 0 ? 0 : ev_count(EV_RX_IDX_WRITE, 0, (unsigned int)p);
+	CHECK(after == 1 && a.rx_at_paths == 62 && (a.sl->rx_word & 0xFFFF) == 63 && kshim_watched == 1,
+	      "the core's form: %u receive index writes after the paths, %u shown at the paths, %u at the end, %u core lines",
+	      after, a.rx_at_paths, a.sl->rx_word & 0xFFFF, kshim_watched);
+	lcore_release(ln);
+	lcore_rx_last_after_paths = 0;
+	kshim_watch = NULL;
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/* lanes_max (an option of the link core) is 0 on a Mac: no cap. A service holds one ring pair, so a lane
+ * beside a parked one is the back end's -EBUSY whatever the cap. A cap of 1 would answer the core's -ENOSPC first, and
+ * the shell's two answers to -EBUSY would stop there: the first-free walk (the next wire hop) and the REMAKE claim (the
+ * drained parked lane taken down, then the claim again). */
+static void t_lanes_max(void)
+{
+	struct mac a, b;
+	bool ad = true;
+	int cap, ret;
+
+	CHECK(lcore_lanes_max == 0, "the shell's lanes_max is %d, not 0", lcore_lanes_max);
+	for (cap = 0; cap < 2; cap++) {
+		macs(&a, &b);
+		lcore_lanes_max = cap;
+		kshim_watch = "its lanes_max is";
+		kshim_watched = 0;
+		CHECK(lcore_pos_lanes_max(&a.pos) == (u32)cap, "cap %d: the core reads %u", cap, lcore_pos_lanes_max(&a.pos));
+		hello2(&a, &b);
+		a.pos.keep_paths = true;
+		shell_release(&a);
+		CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED && lane_of(&a)->hop_out == 9,
+		      "cap %d: kept on wire hop 9", cap);
+		CHECK(shell_claim2(&a, 64, 10, 10, false, &ad) == (cap ? -ENOSPC : -EBUSY), "cap %d: other wire hops", cap);
+		CHECK(shell_claim_first_free(&a, 10, 64, &ad) == (cap ? -ENOSPC : -EBUSY), "cap %d: first free from 10", cap);
+		ret = shell_remake(&a, 64, 10, &ad);
+		if (!cap) {
+			CHECK(ret == 0 && !ad && a.ln && a.ln->hop_out == 10 && !kshim_watched,
+			      "no cap: the remake on other wire hops answered %d, %u cap lines", ret, kshim_watched);
+			a.pos.keep_paths = false;
+			shell_release(&a);
+			grace_end(&a);
+		} else {
+			CHECK(ret == -ENOSPC && lane_of(&a) && lane_of(&a)->hop_out == 9 && kshim_watched == 3,
+			      "a cap of 1: the remake answered %d, %u cap lines (3)", ret, kshim_watched);
+			a.pos.keep_paths = false;
+			CHECK(lcore_teardown_parked(&a.pos, 9, 9) == 0, "a cap of 1: the kept lane torn down");
+		}
+		CHECK(list_empty(&a.pos.lanes), "cap %d: lanes left at a", cap);
+		lcore_lanes_max = 0;
+		kshim_watch = NULL;
+		shell_release(&b);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+}
+#endif
+
+#define T(f) { #f, f }
+static const struct { const char *name; void (*fn)(void); } scenarios[] = {
+	T(t_claim_quiet_heard),
+	T(t_release_pending),
+	T(t_adopt),
+	T(t_release_grace_ring),
+	T(t_link_loss),
+	T(t_link_loss_parked),
+	T(t_peer_only_gone),
+	T(t_eager_claim),
+	T(t_hops),
+	T(t_index_lag),
+	T(t_keep),
+	T(t_claim_order),
+	T(t_claim_peer_sending),
+	T(t_queue_needs_paths),
+	T(t_ring_start_index),
+	T(t_laneclear_ring),
+	T(t_rx_foreign_ring),
+	T(t_park_bound_ring),
+#ifndef LANECLEAR_BASE
+	T(t_rx_last_once),
+	T(t_lanes_max),
+#endif
+};
+#undef T
+
+/* -v: the core's log lines; a scenario's name: that one alone (`make laneclear-base` runs the lane-clear ones each in
+ * a process of its own, since against the core before the fix an earlier scenario may stop the program) */
 int main(int argc, char **argv)
 {
-	if (argc > 1 && !strcmp(argv[1], "-v"))
-		kshim_quiet = 0;
-	t_claim_quiet_heard();
-	t_release_pending();
-	t_adopt();
-	t_link_loss();
-	t_link_loss_parked();
-	t_peer_only_gone();
-	t_old_behaviour();
-	t_hops();
-	t_index_lag();
-	t_keep();
-	t_claim_order();
-	t_claim_peer_sending();
-	t_queue_needs_paths();
-	t_ring_start_index();
+	const char *only = NULL;
+	unsigned int i;
+	int a;
+
+	for (a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "-v"))
+			kshim_quiet = 0;
+		else
+			only = argv[a];
+	}
+	for (i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++)
+		if (!only || !strcmp(only, scenarios[i].name))
+			scenarios[i].fn();
 	printf("ring mode against the link core: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

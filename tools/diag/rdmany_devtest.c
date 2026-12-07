@@ -29,10 +29,6 @@
  *   rdmany_devtest rclike <devA> <devB>     the calls a consumer written for rdma-core's reliable queue pairs
  *                                     makes (llama.cpp's sizes, attributes and order), without the
  *                                     completion channel
- *   rdmany_devtest rcold <devA> <devB> <end> a reliable send posted before the peer exists, toward an end whose
- *                                     library does not acknowledge (<end>: that end's number for the engine,
- *                                     1 or 2; 0: the control, both acknowledge); with "silent" as a
- *                                     fifth word the other end makes no call after its transitions
  *   rdmany_devtest eighth <devA> <devB> [big] seven queue pairs toward one peer connect, the eighth is refused
  *                                     with a message; "big": each with llama.cpp's 6 MiB of receives, to
  *                                     show what the memory a host receives into from one peer holds
@@ -45,6 +41,7 @@
  *                                     to it; an arrival wakes a sleeper, a completion of the consumer's own
  *                                     call raises its queue, nothing happening raises nothing, one event per
  *                                     arming, never armed is never raised, leaving with an event not read,
+ *                                     an unreliable send's event on the channel when its post returns,
  *                                     the glue's counts of events and its wait at a queue's destruction
  *                                     (RDMANY_TEST_GLUE_EVENT_COUNT=1 is set on devA's end), a lost link
  *                                     (the peer on devB is killed) wakes a sleeper
@@ -125,11 +122,14 @@ struct lane {
 	unsigned int nmaps;
 };
 
+/* HEARD goes as struct rdmany_tb_heard, with the word 0 (this tool's ends make their receive rings anew for each
+ * process); every other lane command is the header alone */
 static int lane_cmd(struct lane *l, uint32_t cmd, struct rdmany_tb_lane_info *out)
 {
-	struct rdmany_tb_lane_cmd c = { .hdr = { .cmd = cmd, .lane = l->info.lane } };
+	struct rdmany_tb_heard c = { .hdr = { .cmd = cmd, .lane = l->info.lane } };
+	size_t len = cmd == RDMANY_TB_CMD_HEARD ? sizeof(c) : sizeof(struct rdmany_tb_lane_cmd);
 
-	return rdmany_cmd(l->ctx, &c, sizeof(c), out, out ? sizeof(*out) : 0);
+	return rdmany_cmd(l->ctx, &c, len, out, out ? sizeof(*out) : 0);
 }
 
 static void *map(struct lane *l, uint64_t key, size_t len, int prot)
@@ -1577,82 +1577,6 @@ static int cmd_rclike(const char *da, const char *db)
 	return bad ? 1 : 0;
 }
 
-/* A reliable send posted before the peer exists, toward an end whose library does not acknowledge (an
- * older one: RDMANY_TEST_NO_TAKEN=<its end>): through the provider nothing of the cable is opened before
- * a queue pair is given its peer, so this order is possible here and not in the engine's own tests. The
- * send must not complete before the peer is there, and must never complete as a success. `old_end` 0: the
- * control, both ends acknowledge and the send succeeds once the peer has taken the message. */
-static int cmd_rcold(const char *da, const char *db, const char *old_end, int silent)
-{
-	struct ibv_sge sge;
-	struct ibv_send_wr wr = { .wr_id = 77, .sg_list = &sge, .num_sge = 1, .opcode = IBV_WR_SEND,
-		.send_flags = IBV_SEND_SIGNALED }, *bad_wr;
-	struct rcl_end a, b;
-	struct ibv_wc wc, rwc;
-	int ret, i, n, done = 0, got = 0;
-	int old = atoi(old_end);
-
-	if (old)
-		setenv("RDMANY_TEST_NO_TAKEN", old_end, 1);
-	EXPECT((ret = rcl_open(&a, da)) == 0 && (ret = rcl_open(&b, db)) == 0, "two reliable queue pairs made, neither given its peer (%d)", ret);
-	if (bad)
-		return 1;
-	ret = ibv_modify_qp(a.qp, &(struct ibv_qp_attr){ .qp_state = IBV_QPS_RTR, .path_mtu = IBV_MTU_4096,
-		.dest_qp_num = b.qp->qp_num, .rq_psn = 1, .max_dest_rd_atomic = 1, .min_rnr_timer = 1,
-		.ah_attr = { .is_global = 1, .port_num = 1, .grh = { .dgid = b.gid, .hop_limit = 1, .sgid_index = 1 } } },
-		IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | IBV_QP_MAX_DEST_RD_ATOMIC |
-		IBV_QP_MIN_RNR_TIMER);
-	if (!ret)
-		ret = ibv_modify_qp(a.qp, &(struct ibv_qp_attr){ .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7,
-			.rnr_retry = 7, .sq_psn = 1, .max_rd_atomic = 1 },
-			IBV_QP_STATE | IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_SQ_PSN | IBV_QP_MAX_QP_RD_ATOMIC);
-	EXPECT(ret == 0, "the first end is ready-to-send while the other end has opened nothing of the cable");
-	memset(a.tx, 0x5a, 500);
-	sge = (struct ibv_sge){ .addr = (uintptr_t)a.tx, .length = 500, .lkey = a.tx_mr->lkey };
-	EXPECT(ibv_post_send(a.qp, &wr, &bad_wr) == 0, "a reliable send posted toward a peer that is not there yet");
-	for (i = 0, n = 0; i < 300 && n == 0; i++) {
-		n = ibv_poll_cq(a.scq, 1, &wc);
-		usleep(1000);
-	}
-	EXPECT(n == 0, "the send did not complete before the peer was there%s", n ? " (IT DID)" : "");
-	EXPECT((ret = rcl_connect(&b, &a)) == 0, "the other end is given its peer now (%d)", ret);
-	if (silent) {
-		/* The other end makes no call at all from here on, as a program that waits on something
-		 * else would: its queue pair must come up all the same (the peer may send to it), and a
-		 * reliable send to it completes only once it polls. */
-		for (i = 0; i < 1000 && !done; i++) {
-			done = ibv_poll_cq(a.scq, 1, &wc) == 1;
-			usleep(1000);
-		}
-		if (old)
-			EXPECT(done && wc.status != IBV_WC_SUCCESS,
-			       "with the other end silent and not acknowledging, the send %s within a second (status %d)",
-			       done ? "failed" : "did NOT complete", done ? (int)wc.status : -1);
-		else
-			EXPECT(!done, "with the other end silent the reliable send did not complete in a second%s",
-			       done ? " (IT DID)" : "");
-	}
-	for (i = 0; i < 10000000 && !done; i++) {
-		if (ibv_poll_cq(a.scq, 1, &wc) == 1)
-			done = 1;
-		else if (!got && ibv_poll_cq(b.rcq, 1, &rwc) == 1 && rwc.status == IBV_WC_SUCCESS)
-			got = 1;	/* a flushed receive is no delivery */
-	}
-	if (old)
-		/* <end> names the peer's end: the sender's queue pair fails. If it names the sender's own end
-		 * the peer's queue pair fails instead and the send waits: either way it is never a success. */
-		EXPECT(!(done && wc.status == IBV_WC_SUCCESS) && !got,
-		       "with an end that does not acknowledge the send %s (status %d: %s); the message %s delivered",
-		       !done ? "did not complete" : wc.status == IBV_WC_SUCCESS ? "COMPLETED AS A SUCCESS" : "completed as a failure",
-		       done ? (int)wc.status : -1, done ? ibv_wc_status_str(wc.status) : "-", got ? "WAS" : "was not");
-	else
-		EXPECT(done && wc.status == IBV_WC_SUCCESS, "control, both ends acknowledge: the send %s (status %d)",
-		       done ? "completed" : "never completed", done ? (int)wc.status : -1);
-	rcl_close(&a);
-	rcl_close(&b);
-	return bad ? 1 : 0;
-}
-
 /* The eighth queue pair toward one peer: the engine's link carries seven per process and peer. Seven
  * connect and carry a message each; the eighth is refused at ready-to-receive, with ENOSPC and a line of
  * the provider's, its record reads the error state, and the seven go on working. */
@@ -1912,8 +1836,8 @@ static int cmd_loss(const char *da, const char *db, const char *type, const char
  * queues bound to it, one for sends and one for receives, as llama.cpp makes them, and a queue pair. X has
  * a second set (channel, two queues, queue pair) for case E7, which destroys it; Y has a second queue pair
  * on its own queues to face it. Y never arms: it polls, and does what X asks over a pipe. The cases run as
- * E5 (before anything is armed), E1, E2, E3, E4, E8 (X alone, on objects of its own), E7, and E6 last, since
- * it kills Y.
+ * E5 (before anything is armed), E1, E2, E3, E3b (unreliable only), E4, E8 (X alone, on objects of its own), E7,
+ * and E6 last, since it kills Y.
  *
  * The trial keeps a book of what it armed: it arms a queue only once the event of its last arming has been
  * read, so that every event read can be matched to one arming; an event for a queue the trial had not
@@ -2434,6 +2358,11 @@ static void ev_arrivals(struct ev_end *e, int rd, int wr, int delayed)
 		qsort(lat, (size_t)nlat, sizeof(lat[0]), ev_cmp);
 		printf("      wake-up latency, from Y's clock before its post to X's return from poll(): min %.1f, median %.1f, max %.1f us (%d rounds)\n",
 		       lat[0], lat[nlat / 2], lat[nlat - 1], nlat);
+		/* Y commits at its post, and X's link helper naps RDMANY_LINK_EVENT_US (50 us) while its queue is armed
+		 * (docs 14.9): tens of microseconds on a quiet host. A figure, not a check: a loaded host's scheduling,
+		 * not the code, sets it (the arrival waking the sleeper is E1's check, above) */
+		printf("      %s: median %.1f us (tens of microseconds on a quiet host)\n",
+		       lat[nlat / 2] < 250.0 ? "as expected" : "LATE, a loaded host?", lat[nlat / 2]);
 	}
 	if (early)
 		printf("      %d round%s found the message after a wake that came before Y's post: left out of the figures\n", early,
@@ -2465,10 +2394,58 @@ static void ev_case3(struct ev_end *e, int rd, int wr)
 	EXPECT(ok, "E3: an event came %.0f us after the post (%u read), then the poll gave the send's completion: %s",
 	       n == 1 ? (double)(t - t0) / 1e3 : 0.0, wakes,
 	       n == 1 ? ibv_wc_status_str(wc.status) : n ? "an error (above)" : "nothing within 2 s");
+	/* an unreliable send completes at its post, and the glue raises the armed queue from the post itself: that it is
+	 * there when the post returns is E3b's check; how soon this sleeper saw it is a figure (the host's scheduling) */
 	if (ev_answer(rd, &rep, 6000, "E3") >= 0)
 		EXPECT(rep.status == 0, "E3: the peer received the message whole (%d)", rep.status);
 	if (!ok || rep.status)
 		ev_lost = 1;
+}
+
+/* E3b (unreliable only): the event of a completion the post made is on the channel when ibv_post_send returns, ten
+ * times: the glue raises an armed queue from the post itself, not at the link helper's next pass */
+static void ev_case3b(struct ev_end *e, int rd, int wr)
+{
+	struct ev_set *s = &e->s[0];
+	struct ev_reply rep;
+	struct ibv_wc wc;
+	uint64_t t = 0, id = 0;
+	unsigned int wakes = 0;
+	int r, k, n, at_once = 0, done = 0;
+
+	printf("== E3b, the same ten times, unreliable: X arms its send queue, posts one send and looks at the channel at once\n");
+	for (r = 0; r < 10 && !ev_lost; r++) {
+		uint32_t seed = 310 + (uint32_t)r;
+
+		if (ev_tell(wr, 'c', seed, 0))
+			break;
+		if (ev_arm(s, EV_SQ))
+			break;
+		if (ev_send(e, s->qp, seed, &id)) {
+			FAILF("E3b round %d: the send could not be posted", r);
+			break;
+		}
+		n = ev_wait(s, 0, &k, &t);
+		if (n == 1 && k == EV_SQ) {
+			at_once++;
+			n = ibv_poll_cq(s->cq[EV_SQ], 1, &wc);
+		} else if (n == 0) {
+			n = ev_sleep(s, EV_SQ, 2000, &wc, &t, &wakes);
+		} else {
+			n = -1;
+		}
+		if (n != 1 || wc.status != IBV_WC_SUCCESS || wc.wr_id != id) {
+			FAILF("E3b round %d: the send's completion did not come (%d)", r, n);
+			ev_lost = 1;
+		}
+		if (ev_answer(rd, &rep, 6000, "E3b") != 0) {
+			FAILF("E3b round %d: the peer did not receive the message whole (%d)", r, rep.status);
+			ev_lost = 1;
+		}
+		done += !ev_lost;
+	}
+	EXPECT(done == 10 && at_once == 10, "E3b: the event was on the channel when post_send returned %d times of %d", at_once,
+	       done);
 }
 
 /* E4: nothing happens means no event, and one event per arming */
@@ -2785,6 +2762,8 @@ static int ev_x(const char *dev, enum ibv_qp_type type, int rd, int wr, int read
 		ev_arrivals(&e, rd, wr, 0);
 	if (!ev_lost)
 		ev_case3(&e, rd, wr);
+	if (!ev_lost && type == IBV_QPT_UC)
+		ev_case3b(&e, rd, wr);
 	if (!ev_lost)
 		ev_case4(&e, rd, wr);
 	if (!ev_lost)
@@ -3383,8 +3362,6 @@ int main(int argc, char **argv)
 		ret = cmd_strand(argv[2]);
 	else if (argc >= 4 && !strcmp(argv[1], "eighth"))
 		ret = cmd_eighth(argv[2], argv[3], argc >= 5 && !strcmp(argv[4], "big"));
-	else if (argc >= 5 && !strcmp(argv[1], "rcold"))
-		ret = cmd_rcold(argv[2], argv[3], argv[4], argc >= 6 && !strcmp(argv[5], "silent"));
 	else if (argc >= 4 && !strcmp(argv[1], "rclike"))
 		ret = cmd_rclike(argv[2], argv[3]);
 	else if (argc >= 6 && !strcmp(argv[1], "loss"))

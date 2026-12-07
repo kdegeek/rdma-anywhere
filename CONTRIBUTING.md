@@ -2,7 +2,8 @@
 
 ## Where things go
 
-The tree is module first, host second (`README.md`, "The tree"). A change to
+The tree is module first, host second (`docs/building.md`, "How the tree is
+organised"). A change to
 the verbs library's port goes under `rdma-core/<host>/`; to the provider,
 under `rdmany/` (the engine, the glue and the link core are common to every
 host; what differs goes in `rdmany/sys/<host>/`); a new physical layer gets

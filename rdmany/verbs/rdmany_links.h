@@ -32,6 +32,8 @@ struct rdmany_link {
 	char spec[RDMANY_LINK_SPEC_MAX];	/* "" when free */
 	char label[RDMANY_LINK_LABEL_MAX];
 	int qps;			/* queue pairs with a twin on this link (atomic) */
+	int rs_qps;			/* of those, whose owner reads their statuses (atomic; provider.c,
+					 * rdmanydv_qp_reads_status): a loss of the link is an error for them, not a stop */
 };
 
 /*
@@ -86,6 +88,7 @@ static inline struct rdmany_link *rdmany_links_get(struct rdmany_link *tab, size
 	if (found) {
 		rdmany_link_write_begin(found);
 		__atomic_store_n(&found->qps, 0, __ATOMIC_RELEASE);
+		__atomic_store_n(&found->rs_qps, 0, __ATOMIC_RELEASE);
 		rdmany_link_store_str(found->label, sizeof(found->label), label);
 		rdmany_link_store_str(found->spec, sizeof(found->spec), spec);
 		rdmany_link_write_end(found);
@@ -106,7 +109,7 @@ static inline void rdmany_links_put(struct rdmany_link *l)
 /* ---- readers (any thread, no lock) ---- */
 
 /* A whole copy of the entry: 1, or 0 when a writer was at it all along (the entry is being made or emptied). */
-static inline int rdmany_link_copy(const struct rdmany_link *l, char *spec, char *label, int *qps)
+static inline int rdmany_link_copy(const struct rdmany_link *l, char *spec, char *label, int *qps, int *rs_qps)
 {
 	for (int tries = 0; tries < 1000; tries++) {
 		unsigned int s = __atomic_load_n(&l->seq, __ATOMIC_ACQUIRE);
@@ -118,6 +121,7 @@ static inline int rdmany_link_copy(const struct rdmany_link *l, char *spec, char
 		for (size_t i = 0; i < RDMANY_LINK_LABEL_MAX; i++)
 			label[i] = __atomic_load_n(&l->label[i], __ATOMIC_ACQUIRE);
 		*qps = __atomic_load_n(&l->qps, __ATOMIC_ACQUIRE);
+		*rs_qps = __atomic_load_n(&l->rs_qps, __ATOMIC_ACQUIRE);
 		if (__atomic_load_n(&l->seq, __ATOMIC_RELAXED) == s) {
 			spec[RDMANY_LINK_SPEC_MAX - 1] = '\0';
 			label[RDMANY_LINK_LABEL_MAX - 1] = '\0';
@@ -127,21 +131,29 @@ static inline int rdmany_link_copy(const struct rdmany_link *l, char *spec, char
 	return 0;
 }
 
-/* The entry that `reported` names (rdmany_link_names): 1, its queue pairs in *qps and its label copied into
- * label[cap]; or 0. Any thread, no lock. */
-static inline int rdmany_links_find(struct rdmany_link *tab, size_t n, const char *reported, int *qps, char *label,
-				    size_t cap)
+/* The entry that `reported` names (rdmany_link_names): 1, its queue pairs in *qps, those of them whose owner reads
+ * their statuses in *rs_qps (NULL: not wanted) and its label copied into label[cap]; or 0. Any thread, no lock. */
+static inline int rdmany_links_find_rs(struct rdmany_link *tab, size_t n, const char *reported, int *qps, int *rs_qps,
+				       char *label, size_t cap)
 {
 	char spec[RDMANY_LINK_SPEC_MAX], lab[RDMANY_LINK_LABEL_MAX];
-	int q;
+	int q, c;
 
 	for (struct rdmany_link *l = tab; l < tab + n; l++)
-		if (rdmany_link_copy(l, spec, lab, &q) && spec[0] && rdmany_link_names(spec, reported)) {
+		if (rdmany_link_copy(l, spec, lab, &q, &c) && spec[0] && rdmany_link_names(spec, reported)) {
 			*qps = q;
+			if (rs_qps)
+				*rs_qps = c;
 			snprintf(label, cap, "%s", lab);
 			return 1;
 		}
 	return 0;
+}
+
+static inline int rdmany_links_find(struct rdmany_link *tab, size_t n, const char *reported, int *qps, char *label,
+				    size_t cap)
+{
+	return rdmany_links_find_rs(tab, n, reported, qps, NULL, label, cap);
 }
 
 #endif /* RDMANY_LINKS_H */

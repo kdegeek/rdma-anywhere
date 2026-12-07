@@ -19,11 +19,25 @@
  * the device's trust_max and the host interface sits behind a translating
  * IOMMU. Who holds a lane is shown by the device's "lanes" attribute; queue
  * pairs show in `rdma res`.
+ *
+ * Names. A Thunderbolt/USB4 position's device is named by where its cable
+ * sits, never by the order in which peers appeared (main.c, "RDMA device
+ * names"): rdmany<rank> for its host interface's lowest-numbered USB4 port,
+ * rdmany<rank>_<adapter> for any other adapter, the rank being the host
+ * interface's index in PCI order among the functions the driver thunderbolt
+ * matches at the module's load, bound or not (for example: 0000:c7:00.5 rdmany0,
+ * 0000:c7:00.6 rdmany1, whichever is cabled). The USB4 ports are read when a
+ * position is registered; a host interface that shows none then has only the
+ * second form. A host interface not ranked at load, or a name taken
+ * already, falls back to rdmany16 and up, with one kernel line. The software
+ * cable's devices keep their own names (soft_name: rdmanys0, rdmanys1, ...),
+ * and every device's parent is still rdmany_tb.<position index>.
  */
 #include <linux/capability.h>
 #include <linux/device.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/random.h>
 #include <linux/sched.h>
 #include <linux/xarray.h>
 #include <rdma/ib_umem.h>
@@ -35,6 +49,7 @@
 
 #include "rdmany_kernel.h"
 #include "hw_soft.h"
+#include "hands.h"
 
 /* a lane's mmap window: (lane id << 16) pages, and inside it */
 #define RDMANYK_PG_STATUS	0x0000
@@ -54,14 +69,21 @@ struct rdmanyk_ibdev {
 	struct ib_device ibdev;		/* first */
 	struct lcore_pos *pos;
 	struct rdmanyk_parent *parent;
-	struct ida qpns, keys;
-	struct xarray mrs;		/* by local key */
+	struct mutex qpn_lock;		/* the queue pair numbers below (rdmanyk_qpn_take) */
+	unsigned long *qpn_used;	/* indices handed out */
+	unsigned long *qpn_genset;	/* indices handed out at least once */
+	u8 *qpn_gen;			/* the generation last handed out at each index */
+	atomic_t nkeys;			/* regions of this device (RDMANY_TB_MAX_MR at most) */
+	struct xarray mrs;		/* by key index (rdmanyk_key_index) */
 	struct mutex gid_lock;
 	union ib_gid gid[RDMANY_TB_GID_TBL_LEN];
+	atomic_t ahs;			/* address handles made, not destroyed (RDMANY_TB_MAX_AH) */
+	atomic64_t ud[RDMANY_TB_UD_NCOUNTS];	/* datagram counts of the device, as its processes report them */
 	unsigned int trust_max;
 	atomic_t contexts;		/* made, not freed: the users the automatic reset awaits */
 	atomic_t qps;			/* queue pairs made and not destroyed: at most RDMANY_TB_MAX_QP, the figure
 					 * query_device reports */
+	atomic_t srqs;			/* shared receive queues made, not destroyed */
 };
 
 struct rdmanyk_ulane;
@@ -83,9 +105,12 @@ struct rdmanyk_ulane {
 
 struct rdmanyk_ucontext {
 	struct ib_ucontext ibuc;	/* first */
+	u64 ud_last[RDMANY_TB_UD_NCOUNTS];	/* the datagram counts this context reported last (lock) */
 	struct mutex lock;		/* the lanes; held across a command */
 	struct rdmanyk_ulane *lanes[RDMANY_TB_MAX_LANES];
 	struct address_space *mapping;	/* of the command descriptor, once something was mapped */
+	struct list_head mrs;		/* its regions (struct rdmanyk_mr, node), under lock: what a release of one of
+					 * its lanes hands over (lcore_hand_regions()) */
 };
 
 struct rdmanyk_pd {
@@ -98,80 +123,145 @@ struct rdmanyk_cq {
 
 struct rdmanyk_qp {
 	struct ib_qp ibqp;
+	spinlock_t lock;		/* state and the two flags below, against an event raised meanwhile */
 	enum ib_qp_state state;
 	struct ib_qp_attr attr;		/* what was set, for query */
 	struct ib_qp_cap cap;
 	int sq_sig_all;
-	bool own_qpn;			/* the number came from the device's allocator */
+	bool own_qpn;			/* the number came from the device's allocator (rdmanyk_qpn_take) */
+	bool err_said;			/* an affiliated error was raised for this entry into the error state */
+	bool last_wqe_said;		/* and LAST_WQE_REACHED */
 };
 
-struct rdmanyk_pin;
-
-struct rdmanyk_pin_ref {
-	struct lcore_orphan o;
-	struct rdmanyk_pin *pin;
+/* A shared receive queue: a record. Its receives live in the process, as a queue pair's do. */
+struct rdmanyk_srq {
+	struct ib_srq ibsrq;
+	spinlock_t lock;		/* limit */
+	u32 max_wr, max_sge, limit;
 };
 
-/*
- * The pinned pages of a region. They outlive the region's deregistration
- * while a running lane of the same context may still hold a descriptor that
- * points into them (linkcore.h, orphans), and with it the RDMA device they were
- * registered through (rdmanyk_pin_put()).
- */
-struct rdmanyk_pin {
-	struct ib_umem *umem;
-	atomic_t refs;
-	struct rdmanyk_pin_ref ref[RDMANY_TB_MAX_LANES];
-	struct lcore_pos *high;		/* a mapped address is at or above 4 GiB: counted there */
-	struct device *dev;		/* the RDMA device's own, with a reference: its memory */
-};
-
-struct rdmanyk_mr {
-	struct ib_mr ibmr;
-	struct rdmanyk_ucontext *uc;
-	struct rdmanyk_pin *pin;
-	u64 length;
-	int access;
-};
+/* a region's pinned pages and the nodes a lane holds them by: hands.h */
 
 static DEFINE_MUTEX(rdmanyk_map_lock);	/* entry->ul; taken inside mmap_lock, outside lane->lock */
 
 #define to_rdev(d)	container_of(d, struct rdmanyk_ibdev, ibdev)
 #define to_ruc(c)	container_of(c, struct rdmanyk_ucontext, ibuc)
 
+/* ---- keys ------------------------------------------------------------------------------- */
+
+/*
+ * A region's key: index << RDMANY_TB_KEY_SHIFT | tag, for every context. The index comes from one allocator for all
+ * the module's devices, so that devices a process joins into one link never give two of its regions one index, and it
+ * is the first free one from a random start, so that a peer cannot know which indexes are in use: a guessed key then
+ * names a region about once in 2^32 per region exposed. The tag is random and never the one its index had before, so
+ * that a stale key never names the region that took its index next. The format lives here alone.
+ */
+static DEFINE_IDA(rdmanyk_key_ida);
+static u32 rdmanyk_key_last_tag[RDMANY_TB_KEY_INDEX_MAX + 1];	/* an index's entry is its holder's alone */
+
+/* A key's index: 0 (never given) for a key below 1 << RDMANY_TB_KEY_SHIFT, which names no region. */
+static u32 rdmanyk_key_index(u32 key)
+{
+	return key >> RDMANY_TB_KEY_SHIFT;
+}
+
+/* A new key for a region of `dev`; 0, or a negative errno. */
+static int rdmanyk_key_new(struct rdmanyk_ibdev *dev, u32 *key)
+{
+	int index;
+	u32 tag, start;
+
+	if (atomic_inc_return(&dev->nkeys) > RDMANY_TB_MAX_MR) {
+		atomic_dec(&dev->nkeys);
+		return -ENOMEM;
+	}
+	start = get_random_u32_below(RDMANY_TB_KEY_INDEX_MAX) + 1;
+	index = ida_alloc_range(&rdmanyk_key_ida, start, RDMANY_TB_KEY_INDEX_MAX, GFP_KERNEL);
+	if (index == -ENOSPC && start > 1)
+		index = ida_alloc_range(&rdmanyk_key_ida, 1, start - 1, GFP_KERNEL);
+	if (index < 0) {
+		atomic_dec(&dev->nkeys);
+		return index;
+	}
+	do
+		tag = get_random_u32() & RDMANY_TB_KEY_TAG_MASK;
+	while (tag == rdmanyk_key_last_tag[index]);
+	rdmanyk_key_last_tag[index] = tag;
+	*key = (u32)index << RDMANY_TB_KEY_SHIFT | tag;
+	return 0;
+}
+
+static void rdmanyk_key_free(struct rdmanyk_ibdev *dev, u32 key)
+{
+	ida_free(&rdmanyk_key_ida, rdmanyk_key_index(key));
+	atomic_dec(&dev->nkeys);
+}
+
+/*
+ * The caller's region that `key` names on `dev`, or NULL. The table of regions is the device's, shared by every
+ * context of every process, and a key's index is a small number anyone can name: a region of another context is
+ * never returned, and nothing of a region is read outside the table's lock unless it is the caller's.
+ *
+ * Why the region cannot be freed under the caller. The key and the owner are checked under the table's lock,
+ * which rdmanyk_dereg_mr()'s xa_erase() takes too: a region found here has not been erased, so it is not freed while
+ * the lock is held. Once the check has passed, the region is the caller's, and the caller holds its own uc->lock
+ * for the whole command (the command method takes it). The region's deregistration goes, in this order:
+ * xa_erase() (the table's lock), mutex_lock(&uc->lock) of the region's own context, the pages put, kfree(). So it
+ * cannot reach kfree() until the command that found the region has ended, and a command that comes after the
+ * erase does not find it. A region of another context is never dereferenced after the table's lock is dropped:
+ * its owner's uc->lock is not the caller's and protects nothing here.
+ */
+static struct rdmanyk_mr *rdmanyk_mr_own(struct rdmanyk_ibdev *dev, struct rdmanyk_ucontext *uc, u32 key)
+{
+	struct rdmanyk_mr *mr;
+
+	lockdep_assert_held(&uc->lock);
+	xa_lock(&dev->mrs);
+	mr = xa_load(&dev->mrs, rdmanyk_key_index(key));
+	if (mr && (mr->ibmr.lkey != key || mr->uc != uc))
+		mr = NULL;
+	xa_unlock(&dev->mrs);
+	return mr;
+}
+
 /* ---- identifiers ---------------------------------------------------------------------- */
 
 static void rdmanyk_gids_init(struct rdmanyk_ibdev *dev)
 {
-	struct lcore_pos *pos = dev->pos;
-	u64 host = rdmanyk_host_id(pos->local_uuid);
-	u8 *g;
-
 	memset(dev->gid, 0, sizeof(dev->gid));
-	/* index 0: this host, the same on every device of the host */
-	dev->gid[0].global.subnet_prefix = cpu_to_be64(0xfe80000000000000ull);
-	dev->gid[0].global.interface_id = (__force __be64)host;
-	/* index 1: an IPv4-mapped address: synthetic until root designates one */
-	g = dev->gid[1].raw;
-	g[10] = 0xff;
-	g[11] = 0xff;
-	host ^= (u64)(pos->index + 1) * 0x9e3779b97f4a7c15ull;	/* per cable position */
-	g[12] = 169;
-	g[13] = 254;
-	g[14] = host >> 8;
-	g[15] = (host & 0xfe) | 1;
+	/* index 0: this host, the same on every device of the host; index 1: an IPv4-mapped address, synthetic until
+	 * root designates one (main.c, rdmanyk_ids: from the load's random host value, nothing of the domain UUIDs) */
+	rdmanyk_pos_gids(dev->pos, dev->gid[0].raw, dev->gid[1].raw);
+}
+
+/*
+ * A device made anew for a position whose root had designated entries (linkcore.c: lcore_pos_designate()): its host
+ * interface's driver was unbound and bound again (a reset, by the recipe or automatic), or the software cable's fake
+ * controller was. Each such entry comes back as it was, with one line. Before the device is registered: no reader yet.
+ */
+static void rdmanyk_gids_restore(struct rdmanyk_ibdev *dev)
+{
+	u8 raw[16];
+	u32 i;
+
+	for (i = 1; i < RDMANY_TB_GID_TBL_LEN; i++) {
+		if (!lcore_pos_designated(dev->pos, i, raw))
+			continue;
+		memcpy(dev->gid[i].raw, raw, sizeof(raw));
+		lcore_log(dev->pos,
+			"GID entry %u restored to the designated %pI6c: root's designation is kept on the position across the end of its RDMA device (its host interface's driver was unbound and bound again)",
+			i, raw);
+	}
 }
 
 /* ---- queries -------------------------------------------------------------------------- */
 
 static int rdmanyk_query_device(struct ib_device *ibdev, struct ib_device_attr *attr, struct ib_udata *udata)
 {
-	struct rdmanyk_ibdev *dev = to_rdev(ibdev);
-
 	if (udata && udata->inlen && !ib_is_udata_cleared(udata, 0, udata->inlen))
 		return -EINVAL;
 	memset(attr, 0, sizeof(*attr));
-	attr->sys_image_guid = (__force __be64)rdmanyk_host_id(dev->pos->local_uuid);
+	attr->sys_image_guid = (__force __be64)rdmanyk_host_id();
 	attr->max_mr_size = (u64)rdmanyk_reg_max_mb << 20;
 	attr->page_size_cap = PAGE_SIZE;
 	attr->hw_ver = RDMANY_TB_UVERBS_ABI_VERSION;
@@ -179,13 +269,26 @@ static int rdmanyk_query_device(struct ib_device *ibdev, struct ib_device_attr *
 	attr->max_qp_wr = RDMANY_TB_MAX_WR;
 	attr->max_send_sge = RDMANY_TB_MAX_SGE;
 	attr->max_recv_sge = RDMANY_TB_MAX_SGE;
-	attr->max_sge_rd = 0;
+	/* one-sided operations, done by the provider's engine (RDMA write, read; the provider reports the same from its
+	 * engine, and nothing where a system's keys are not of the engine's format) */
+	attr->max_sge_rd = RDMANY_TB_MAX_SGE;
+	attr->max_qp_rd_atom = RDMANY_TB_MAX_RD;
+	attr->max_qp_init_rd_atom = RDMANY_TB_MAX_RD;
+	attr->max_res_rd_atom = RDMANY_TB_MAX_QP * RDMANY_TB_MAX_RD;
 	attr->max_cq = RDMANY_TB_MAX_CQ;
 	attr->max_cqe = 1 << 20;
 	attr->max_mr = RDMANY_TB_MAX_MR;
 	attr->max_pd = 65536;
+	attr->max_ah = RDMANY_TB_MAX_AH;
 	attr->max_pkeys = 1;
-	attr->atomic_cap = IB_ATOMIC_NONE;
+	/* atomics, done by the provider's engine as one CPU atomic instruction on the target word (atomic with the
+	 * target's own CPU atomics: GLOB); the provider reports the same from its engine, and IB_ATOMIC_NONE where the
+	 * engine runs with RDMANY_ATOMIC=0 */
+	attr->atomic_cap = IB_ATOMIC_GLOB;
+	/* receives taken by the process's engine, as a queue pair's own are; no resize (IB_DEVICE_SRQ_RESIZE) */
+	attr->max_srq = RDMANY_TB_MAX_SRQ;
+	attr->max_srq_wr = RDMANY_TB_MAX_WR;
+	attr->max_srq_sge = RDMANY_TB_MAX_SGE;
 	return 0;
 }
 
@@ -211,6 +314,8 @@ static int rdmanyk_query_port(struct ib_device *ibdev, u32 port, struct ib_port_
 	attr->lid = (memcmp(pos->local_uuid, pos->remote_uuid, 16) < 0 ? 1 : 2) + 1;
 	attr->max_msg_sz = RDMANY_TB_MAX_MSG;
 	attr->max_vl_num = 1;
+	/* datagrams of another QKey, as the processes report them (RDMANY_TB_CMD_UD_COUNTS), as rxe counts them */
+	attr->qkey_viol_cntr = min_t(u64, atomic64_read(&to_rdev(ibdev)->ud[RDMANY_TB_UD_RX_DROP_QKEY]), 0xFFFF);
 	/* the nearest codes: 10 Gb/s lanes ("QDR") times a width */
 	attr->active_speed = IB_SPEED_QDR;
 	attr->active_width = gbps >= 80 ? IB_WIDTH_8X : gbps >= 40 ? IB_WIDTH_4X :
@@ -483,8 +588,24 @@ static int rdmanyk_entries_add(struct rdmanyk_ulane *ul, struct rdmany_tb_lane_k
 
 /* ---- lanes of a context --------------------------------------------------------------- */
 
-/* uc->lock held. The owner's mappings go first, then the lane is the core's to tear down, keep or park. */
-static void rdmanyk_ulane_release(struct rdmanyk_ucontext *uc, unsigned int i)
+static void rdmanyk_pin_put(struct rdmanyk_pin *pin);
+
+/* a node of a region handed to a lane (hands.c, lcore_hand_regions()), let go once its descriptors have turned */
+void rdmanyk_pin_hand_release(struct lcore_orphan *o)
+{
+	struct rdmanyk_pin_hand *h = container_of(o, struct rdmanyk_pin_hand, o);
+
+	rdmanyk_pin_put(h->pin);
+	kfree(h);
+}
+
+/*
+ * uc->lock held. The owner's mappings go first, then the regions of the context are handed to the lane
+ * (`hands`: the nodes rdmanyk_hands_make() made for it; NULL where the context has no region under the lane: a
+ * claim that failed, or the context's end, which comes after its regions were destroyed), then the lane is
+ * the core's to tear down, keep or park.
+ */
+static void rdmanyk_ulane_release(struct rdmanyk_ucontext *uc, unsigned int i, struct list_head *hands)
 {
 	struct rdmanyk_ulane *ul = uc->lanes[i];
 	unsigned int k;
@@ -501,6 +622,8 @@ static void rdmanyk_ulane_release(struct rdmanyk_ucontext *uc, unsigned int i)
 	for (k = 0; k < ARRAY_SIZE(ul->ent); k++)
 		if (ul->ent[k])
 			rdma_user_mmap_entry_remove(&ul->ent[k]->rdma_entry);
+	if (hands)
+		lcore_hand_regions(&uc->mrs, ul->ln, hands);
 	lcore_release(ul->ln);
 	__free_page(ul->blank);
 	kfree(ul);
@@ -606,7 +729,7 @@ static int rdmanyk_cmd_claim(struct rdmanyk_ibdev *dev, struct rdmanyk_ucontext 
 	uc->lanes[slot] = ul;
 	ret = rdmanyk_entries_add(ul, &keys);
 	if (ret) {
-		rdmanyk_ulane_release(uc, slot);
+		rdmanyk_ulane_release(uc, slot, NULL);	/* nothing of this context was posted on it */
 		return ret;
 	}
 	rdmanyk_fill_info(dev, ul, info);
@@ -663,8 +786,8 @@ static int rdmanyk_cmd_post_mem(struct rdmanyk_ibdev *dev, struct rdmanyk_uconte
 
 		if (e->offset & 3)
 			return -EINVAL;
-		mr = xa_load(&dev->mrs, e->lkey);
-		if (!mr || mr->uc != uc)
+		mr = rdmanyk_mr_own(dev, uc, e->lkey);
+		if (!mr)
 			return -EINVAL;
 		/* a receive may be written to for a whole frame whatever the sender's length */
 		if (!tx && !(mr->access & IB_ACCESS_LOCAL_WRITE))
@@ -684,11 +807,11 @@ static int rdmanyk_cmd_post_mem(struct rdmanyk_ibdev *dev, struct rdmanyk_uconte
 static int rdmanyk_cmd_mr_segs(struct rdmanyk_ibdev *dev, struct rdmanyk_ucontext *uc, const struct rdmany_tb_mr_segs *rq,
 			   struct rdmany_tb_mr_segs_resp *resp)
 {
-	struct rdmanyk_mr *mr = xa_load(&dev->mrs, rq->lkey);
+	struct rdmanyk_mr *mr = rdmanyk_mr_own(dev, uc, rq->lkey);
 	struct scatterlist *sg;
 	int i;
 
-	if (!mr || mr->uc != uc)
+	if (!mr)
 		return -EINVAL;
 	/* device addresses are for a process that may write descriptors itself */
 	if (!rdmanyk_may_unlock(dev, 1))
@@ -730,7 +853,7 @@ static int UVERBS_HANDLER(RDMANY_TB_METHOD_CMD)(struct uverbs_attr_bundle *attrs
 
 	mutex_lock(&uc->lock);
 	if (hdr->cmd != RDMANY_TB_CMD_CLAIM && hdr->cmd != RDMANY_TB_CMD_MR_SEGS &&
-	    hdr->cmd != RDMANY_TB_CMD_TEARDOWN) {
+	    hdr->cmd != RDMANY_TB_CMD_TEARDOWN && hdr->cmd != RDMANY_TB_CMD_UD_COUNTS) {
 		ul = rdmanyk_ulane_find(uc, hdr->lane);
 		ret = -ENOENT;
 		if (!ul)
@@ -805,21 +928,29 @@ static int UVERBS_HANDLER(RDMANY_TB_METHOD_CMD)(struct uverbs_attr_bundle *attrs
 	}
 	case RDMANY_TB_CMD_HEARD:
 	case RDMANY_TB_CMD_INFO:
-		/* either form of HEARD: the header alone, or struct rdmany_tb_heard */
-		if (hdr->cmd == RDMANY_TB_CMD_HEARD)
-			lcore_heard_peer(ul->ln, hdr, len);
+		/* HEARD is struct rdmany_tb_heard: a shorter command is refused (never after UNLOCK's fall) */
+		if (hdr->cmd == RDMANY_TB_CMD_HEARD) {
+			RDMANYK_NEED(struct rdmany_tb_heard);
+			lcore_heard_peer(ul->ln, ((const struct rdmany_tb_heard *)hdr)->peer);
+		}
 		info = kzalloc(sizeof(*info), GFP_KERNEL);
 		ret = info ? 0 : -ENOMEM;
 		if (info)
 			rdmanyk_fill_info(dev, ul, info);
 		break;
 	case RDMANY_TB_CMD_RELEASE: {
+		LIST_HEAD(hands);
 		unsigned int i;
 
+		/* the nodes first: a release that could not hand its context's regions over does not happen,
+		 * and the lane stays as it is */
+		ret = rdmanyk_hands_make(&uc->mrs, ul->ln, &hands);
+		if (ret)
+			break;
 		for (i = 0; i < RDMANY_TB_MAX_LANES; i++)
 			if (uc->lanes[i] == ul)
-				rdmanyk_ulane_release(uc, i);
-		ret = 0;
+				rdmanyk_ulane_release(uc, i, &hands);
+		rdmanyk_hands_free(&hands);
 		break;
 	}
 	case RDMANY_TB_CMD_MR_SEGS: {
@@ -838,6 +969,20 @@ static int UVERBS_HANDLER(RDMANY_TB_METHOD_CMD)(struct uverbs_attr_bundle *attrs
 
 		RDMANYK_NEED(*t);
 		ret = capable(CAP_SYS_ADMIN) ? lcore_teardown_parked(dev->pos, t->hop_out, t->hop_in) : -EPERM;
+		break;
+	}
+	case RDMANY_TB_CMD_UD_COUNTS: {
+		const struct rdmany_tb_ud_counts *c = (const void *)hdr;
+		unsigned int i;
+
+		RDMANYK_NEED(*c);
+		/* what grew since this context's last report; a count that went back is not taken */
+		for (i = 0; i < RDMANY_TB_UD_NCOUNTS; i++)
+			if (c->count[i] > uc->ud_last[i]) {
+				atomic64_add(c->count[i] - uc->ud_last[i], &dev->ud[i]);
+				uc->ud_last[i] = c->count[i];
+			}
+		ret = 0;
 		break;
 	}
 	default:
@@ -877,8 +1022,103 @@ DECLARE_UVERBS_NAMED_METHOD(
 	RDMANY_TB_METHOD_CQ_EVENT,
 	UVERBS_ATTR_IDR(RDMANY_TB_ATTR_CQ_EVENT_CQ, UVERBS_OBJECT_CQ, UVERBS_ACCESS_READ, UA_MANDATORY));
 
+/*
+ * An asynchronous event of a queue pair or a shared receive queue: the process's engine saw it happen (the objects
+ * live in the process), and the kernel delivers it as a card's driver would, through the object's own handler,
+ * which the uverbs layer set to put it on the owning context's asynchronous descriptor with the user's handle (and
+ * whose acknowledgement ibv_destroy_qp / ibv_destroy_srq then wait for). The handle is looked up among the caller's
+ * own objects. What the kernel lets a process say, so that it cannot make up events of other kinds:
+ *   LAST_WQE_REACHED                        a queue pair with a shared receive queue, whose record says the error
+ *                                           state; once per entry into it
+ *   QP_FATAL, QP_ACCESS_ERR, QP_REQ_ERR     a queue pair whose record says the error state; one of them once per
+ *                                           entry into it (the affiliated error)
+ *   SRQ_LIMIT_REACHED                       a shared receive queue whose limit is armed; the record's limit is
+ *                                           disarmed in the same step, as the event disarms it
+ * Anything else: -EINVAL. The record's state is the provider's to keep true (it moves a queue pair the engine failed
+ * to the error state here first).
+ */
+static int rdmanyk_qp_event(struct ib_qp *ibqp, u32 type)
+{
+	struct rdmanyk_qp *qp = container_of(ibqp, struct rdmanyk_qp, ibqp);
+	struct ib_event ev = { .device = ibqp->device, .element.qp = ibqp, .event = type };
+	int ret = -EINVAL;
+
+	spin_lock(&qp->lock);
+	if (qp->state == IB_QPS_ERR) {
+		switch (type) {
+		case IB_EVENT_QP_LAST_WQE_REACHED:
+			if (ibqp->srq && !qp->last_wqe_said) {
+				qp->last_wqe_said = true;
+				ret = 0;
+			}
+			break;
+		case IB_EVENT_QP_FATAL:
+		case IB_EVENT_QP_ACCESS_ERR:
+		case IB_EVENT_QP_REQ_ERR:
+			if (!qp->err_said) {
+				qp->err_said = true;
+				ret = 0;
+			}
+			break;
+		default:
+			break;
+		}
+	}
+	spin_unlock(&qp->lock);
+	if (!ret && ibqp->event_handler)
+		ibqp->event_handler(&ev, ibqp->qp_context);
+	return ret;
+}
+
+static int rdmanyk_srq_event(struct ib_srq *ibsrq, u32 type)
+{
+	struct rdmanyk_srq *srq = container_of(ibsrq, struct rdmanyk_srq, ibsrq);
+	struct ib_event ev = { .device = ibsrq->device, .element.srq = ibsrq, .event = type };
+	int ret = -EINVAL;
+
+	spin_lock(&srq->lock);
+	if (type == IB_EVENT_SRQ_LIMIT_REACHED && srq->limit) {
+		srq->limit = 0;
+		ret = 0;
+	}
+	spin_unlock(&srq->lock);
+	if (!ret && ibsrq->event_handler)
+		ibsrq->event_handler(&ev, ibsrq->srq_context);
+	return ret;
+}
+
+static int UVERBS_HANDLER(RDMANY_TB_METHOD_OBJ_EVENT)(struct uverbs_attr_bundle *attrs)
+{
+	bool has_qp = uverbs_attr_is_valid(attrs, RDMANY_TB_ATTR_OBJ_EVENT_QP);
+	bool has_srq = uverbs_attr_is_valid(attrs, RDMANY_TB_ATTR_OBJ_EVENT_SRQ);
+	u32 type;
+	int ret;
+
+	if (has_qp == has_srq)
+		return -EINVAL;
+	ret = uverbs_copy_from(&type, attrs, RDMANY_TB_ATTR_OBJ_EVENT_TYPE);
+	if (ret)
+		return ret;
+	if (has_qp) {
+		struct ib_qp *qp = uverbs_attr_get_obj(attrs, RDMANY_TB_ATTR_OBJ_EVENT_QP);
+
+		return IS_ERR(qp) ? PTR_ERR(qp) : rdmanyk_qp_event(qp, type);
+	}
+	{
+		struct ib_srq *srq = uverbs_attr_get_obj(attrs, RDMANY_TB_ATTR_OBJ_EVENT_SRQ);
+
+		return IS_ERR(srq) ? PTR_ERR(srq) : rdmanyk_srq_event(srq, type);
+	}
+}
+
+DECLARE_UVERBS_NAMED_METHOD(
+	RDMANY_TB_METHOD_OBJ_EVENT,
+	UVERBS_ATTR_IDR(RDMANY_TB_ATTR_OBJ_EVENT_QP, UVERBS_OBJECT_QP, UVERBS_ACCESS_READ, UA_OPTIONAL),
+	UVERBS_ATTR_IDR(RDMANY_TB_ATTR_OBJ_EVENT_SRQ, UVERBS_OBJECT_SRQ, UVERBS_ACCESS_READ, UA_OPTIONAL),
+	UVERBS_ATTR_PTR_IN(RDMANY_TB_ATTR_OBJ_EVENT_TYPE, UVERBS_ATTR_TYPE(u32), UA_MANDATORY));
+
 ADD_UVERBS_METHODS(rdmanyk_device_methods, UVERBS_OBJECT_DEVICE, &UVERBS_METHOD(RDMANY_TB_METHOD_CMD),
-		   &UVERBS_METHOD(RDMANY_TB_METHOD_CQ_EVENT));
+		   &UVERBS_METHOD(RDMANY_TB_METHOD_CQ_EVENT), &UVERBS_METHOD(RDMANY_TB_METHOD_OBJ_EVENT));
 
 static const struct uapi_definition rdmanyk_uapi_defs[] = {
 	UAPI_DEF_CHAIN_OBJ_TREE(UVERBS_OBJECT_DEVICE, &rdmanyk_device_methods),
@@ -900,10 +1140,15 @@ static int lcore_alloc_ucontext(struct ib_ucontext *ibuc, struct ib_udata *udata
 	 */
 	if (lcore_pos_reset_closing(pos))
 		return -ENETDOWN;
+	/* the command carries no driver data: anything but zeros there is refused */
+	if (udata->inlen && !ib_is_udata_cleared(udata, 0, udata->inlen))
+		return -EINVAL;
 	mutex_init(&uc->lock);
+	INIT_LIST_HEAD(&uc->mrs);
 	resp.abi = RDMANY_TB_UVERBS_ABI_VERSION;
-	resp.features = RDMANY_TB_FEAT_CQ_EVENT | RDMANY_TB_FEAT_HEARD_PEER |
-			(lcore_pos_keep_one(pos) ? RDMANY_TB_FEAT_KEEP_ONE : 0);
+	/* the interface says the rest (rdmany-abi.h): what depends on the position, and shared receive queues'
+	 * events, which every module of it has */
+	resp.features = RDMANY_TB_FEAT_OBJ_EVENT | (lcore_pos_keep_one(pos) ? RDMANY_TB_FEAT_KEEP_ONE : 0);
 	resp.iommu = pos->ops->iommu(pos);
 	resp.trust_max = rdmanyk_may_unlock(dev, 2) ? 2 : rdmanyk_may_unlock(dev, 1) ? 1 : 0;
 	resp.ctrl_vendor = pos->ctrl_vendor;
@@ -922,12 +1167,15 @@ static int lcore_alloc_ucontext(struct ib_ucontext *ibuc, struct ib_udata *udata
 	 * attribute, refused while the position holds a lane) happen to the position after this.
 	 * The port's state and the attributes say what is true now. RDMANY_TB_POS_KEEP_PATHS is
 	 * the policy when the context was made; a lane's fate at its release follows the policy
-	 * of that moment.
+	 * of that moment. RDMANY_TB_POS_SEND_FIRST is the position's policy, or R1's tie-break
+	 * toward the host cabled now (linkcore.c): the end it chose is told it may send first, so that
+	 * its process speaks first after a departure too, while the kernel holds the lane's first
+	 * frame back until the tie-break's wait has passed (-EAGAIN, "not now").
 	 */
 	resp.flags = (pos->present ? RDMANY_TB_POS_PRESENT : 0) |
 		     (READ_ONCE(pos->keep_paths) ? RDMANY_TB_POS_KEEP_PATHS : 0) |
-		     (pos->send_first ? RDMANY_TB_POS_SEND_FIRST : 0) | (pos->soft ? RDMANY_TB_POS_SOFT : 0) |
-		     (lcore_pos_stuck(pos) ? RDMANY_TB_POS_STUCK : 0);
+		     (lcore_pos_send_first(pos) ? RDMANY_TB_POS_SEND_FIRST : 0) |
+		     (pos->soft ? RDMANY_TB_POS_SOFT : 0) | (lcore_pos_stuck(pos) ? RDMANY_TB_POS_STUCK : 0);
 	memcpy(resp.local_uuid, pos->local_uuid, 16);
 	memcpy(resp.remote_uuid, pos->remote_uuid, 16);
 	if (udata->outlen && ib_copy_to_udata(udata, &resp, min(sizeof(resp), udata->outlen)))
@@ -942,10 +1190,12 @@ static void rdmanyk_dealloc_ucontext(struct ib_ucontext *ibuc)
 	unsigned int i;
 
 	/* the last reference to the descriptor is gone, and with it every mapping; queue pairs and
-	 * regions were destroyed before this by the framework */
+	 * regions were destroyed before this by the framework, each region handed to the lanes it could
+	 * be under at its deregistration */
 	mutex_lock(&uc->lock);
+	WARN_ON_ONCE(!list_empty(&uc->mrs));
 	for (i = 0; i < RDMANY_TB_MAX_LANES; i++)
-		rdmanyk_ulane_release(uc, i);
+		rdmanyk_ulane_release(uc, i, NULL);
 	mutex_unlock(&uc->lock);
 	atomic_dec(&to_rdev(ibuc->device)->contexts);
 }
@@ -978,6 +1228,131 @@ static int rdmanyk_destroy_cq(struct ib_cq *ibcq, struct ib_udata *udata)
 	return 0;
 }
 
+/*
+ * Address handles (the engine's design notes, section 24). The provider resolves the address to a link and carries
+ * datagrams in the process; this twin checks the address and counts the handles, and nothing of the cable is
+ * touched. The core has already checked the port and, for an address with a GRH, found the source GID in its cache
+ * (an empty entry is refused there); the table is read again here, under its lock, since root may clear a designated
+ * entry at any moment. A program that only probes which GIDs work (UCX makes one handle toward each of its own GIDs)
+ * costs a record and nothing more. Kernel consumers get none (create_ah is not set): the device carries nothing of
+ * theirs. Their operations are set apart from the device's main table (rdmanyk_ud_ops), added to it at registration.
+ */
+struct rdmanyk_ah {
+	struct ib_ah ibah;
+};
+
+static int rdmanyk_create_ah(struct ib_ah *ibah, struct rdma_ah_init_attr *init, struct ib_udata *udata)
+{
+	struct rdmanyk_ibdev *dev = to_rdev(ibah->device);
+	const struct rdma_ah_attr *a = init->ah_attr;
+	int ret = 0;
+
+	if (!udata)
+		return -EOPNOTSUPP;
+	if (rdma_ah_get_port_num(a) != 1)
+		return -EINVAL;
+	if (rdma_ah_get_ah_flags(a) & IB_AH_GRH) {
+		const struct ib_global_route *grh = rdma_ah_read_grh(a);
+		static const union ib_gid zero;
+
+		if (grh->sgid_index >= RDMANY_TB_GID_TBL_LEN || !memcmp(&grh->dgid, &zero, sizeof(zero)))
+			return -EINVAL;
+		mutex_lock(&dev->gid_lock);
+		if (!memcmp(&dev->gid[grh->sgid_index], &zero, sizeof(zero)))
+			ret = -EINVAL;
+		mutex_unlock(&dev->gid_lock);
+		if (ret)
+			return ret;
+	}
+	if (atomic_inc_return(&dev->ahs) > RDMANY_TB_MAX_AH) {
+		atomic_dec(&dev->ahs);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+static int rdmanyk_destroy_ah(struct ib_ah *ibah, u32 flags)
+{
+	atomic_dec(&to_rdev(ibah->device)->ahs);
+	return 0;
+}
+
+/* The port's datagram counts (RDMANY_TB_CMD_UD_COUNTS): /sys/class/infiniband/<device>/ports/1/hw_counters/ and
+ * `rdma statistic` show them. */
+static const struct rdma_stat_desc rdmanyk_ud_stat_descs[RDMANY_TB_UD_NCOUNTS] = {
+	[RDMANY_TB_UD_TX].name = "ud_tx",
+	[RDMANY_TB_UD_TX_DROP].name = "ud_tx_drop",
+	[RDMANY_TB_UD_RX].name = "ud_rx",
+	[RDMANY_TB_UD_RX_DROP_NO_RECV].name = "ud_rx_drop_no_recv",
+	[RDMANY_TB_UD_RX_DROP_QKEY].name = "ud_rx_drop_qkey",
+	[RDMANY_TB_UD_RX_DROP_NO_QP].name = "ud_rx_drop_no_qp",
+	[RDMANY_TB_UD_RX_DROP_OTHER].name = "ud_rx_drop_other",
+};
+
+static struct rdma_hw_stats *rdmanyk_alloc_hw_port_stats(struct ib_device *ibdev, u32 port)
+{
+	return rdma_alloc_hw_stats_struct(rdmanyk_ud_stat_descs, RDMANY_TB_UD_NCOUNTS, RDMA_HW_STATS_DEFAULT_LIFESPAN);
+}
+
+static int rdmanyk_get_hw_stats(struct ib_device *ibdev, struct rdma_hw_stats *stats, u32 port, int index)
+{
+	struct rdmanyk_ibdev *dev = to_rdev(ibdev);
+	unsigned int i;
+
+	for (i = 0; i < RDMANY_TB_UD_NCOUNTS; i++)
+		stats->value[i] = atomic64_read(&dev->ud[i]);
+	return RDMANY_TB_UD_NCOUNTS;
+}
+
+static const struct ib_device_ops rdmanyk_ud_ops = {
+	.alloc_hw_port_stats = rdmanyk_alloc_hw_port_stats,
+	.create_user_ah = rdmanyk_create_ah,
+	.destroy_ah = rdmanyk_destroy_ah,
+	.get_hw_stats = rdmanyk_get_hw_stats,
+
+	INIT_RDMA_OBJ_SIZE(ib_ah, rdmanyk_ah, ibah),
+};
+
+/*
+ * A number for a new queue pair: generation << RDMANY_TB_QPN_INDEX_BITS | index, the lowest free index from
+ * 2 to 2^16 - 2 (1 is a host-level service's; 2^16 - 1 keeps 0xFFFFFF, the multicast number, out) and a
+ * random generation other than the one last handed out at that index. The library addresses a queue pair's
+ * slot by its index, and a peer's stale number never names the new queue pair. The number, or -ENOMEM.
+ */
+static int rdmanyk_qpn_take(struct rdmanyk_ibdev *dev)
+{
+	const unsigned long top = (1UL << RDMANY_TB_QPN_INDEX_BITS) - 1;
+	const u32 gens = 1U << (24 - RDMANY_TB_QPN_INDEX_BITS);
+	unsigned long idx;
+	u32 g;
+
+	mutex_lock(&dev->qpn_lock);
+	idx = find_next_zero_bit(dev->qpn_used, top, 2);
+	if (idx >= top) {
+		mutex_unlock(&dev->qpn_lock);
+		return -ENOMEM;
+	}
+	if (test_bit(idx, dev->qpn_genset)) {
+		g = get_random_u32_below(gens - 1);
+		if (g >= dev->qpn_gen[idx])
+			g++;
+	} else {
+		g = get_random_u32_below(gens);
+		__set_bit(idx, dev->qpn_genset);
+	}
+	dev->qpn_gen[idx] = g;
+	__set_bit(idx, dev->qpn_used);
+	mutex_unlock(&dev->qpn_lock);
+	return (int)(g << RDMANY_TB_QPN_INDEX_BITS | idx);
+}
+
+static void rdmanyk_qpn_give(struct rdmanyk_ibdev *dev, u32 qpn)
+{
+	mutex_lock(&dev->qpn_lock);
+	__clear_bit(qpn & ((1U << RDMANY_TB_QPN_INDEX_BITS) - 1), dev->qpn_used);
+	mutex_unlock(&dev->qpn_lock);
+}
+
 static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, struct ib_udata *udata)
 {
 	struct rdmanyk_qp *qp = container_of(ibqp, struct rdmanyk_qp, ibqp);
@@ -992,11 +1367,27 @@ static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, s
 		return -EFAULT;
 	if (ucmd.reserved || ucmd.qpn > 0xFFFFFF)
 		return -EINVAL;
+	/*
+	 * The device numbers queue pairs (interface 2): a number a process proposed would let two processes
+	 * of the device hold equal indices and so share a peer's slots. Refused, with one line.
+	 */
+	if (ucmd.qpn) {
+		pr_info_ratelimited("rdmany_tb: %s: a queue pair number proposed by %s[%d] was refused: this module "
+				    "numbers queue pairs itself (interface %u)\n", dev->pos->where, current->comm,
+				    task_pid_nr(current), RDMANY_TB_UVERBS_ABI_VERSION);
+		return -EINVAL;
+	}
 	/* Unreliable connected, and reliable connected at its first stage (ordered, acknowledged,
-	 * fail-stop: the provider's engine keeps that promise; nothing is sent again). The kernel only
-	 * records the queue pair and checks its transitions. */
-	if ((init->qp_type != IB_QPT_UC && init->qp_type != IB_QPT_RC) || init->create_flags || init->srq)
+	 * fail-stop: the provider's engine keeps that promise; nothing is sent again); and unreliable
+	 * datagram (the provider carries datagrams as its links' own operations, section 24). The kernel
+	 * only records the queue pair and checks its transitions. A shared receive queue serves the connected
+	 * types only (section 23); a datagram queue pair with one is refused until the engine offers it. */
+	if ((init->qp_type != IB_QPT_UC && init->qp_type != IB_QPT_RC && init->qp_type != IB_QPT_UD) ||
+	    init->create_flags || (init->srq && init->qp_type == IB_QPT_UD))
 		return -EOPNOTSUPP;
+	/* with a shared receive queue the receive sizes are not the queue pair's (the core holds the queue for it) */
+	if (init->srq)
+		init->cap.max_recv_wr = init->cap.max_recv_sge = 0;
 	if (init->cap.max_send_wr > RDMANY_TB_MAX_WR || init->cap.max_recv_wr > RDMANY_TB_MAX_WR ||
 	    init->cap.max_send_sge > RDMANY_TB_MAX_SGE || init->cap.max_recv_sge > RDMANY_TB_MAX_SGE ||
 	    init->cap.max_inline_data > RDMANY_TB_MAX_INLINE)
@@ -1006,18 +1397,14 @@ static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, s
 		atomic_dec(&dev->qps);
 		return -ENOMEM;
 	}
-	if (ucmd.qpn) {
-		/* the engine's own number: it is what the peer was told, the kernel only records it */
-		qpn = ucmd.qpn;
-	} else {
-		qpn = ida_alloc_range(&dev->qpns, 2, 0xFFFFFF, GFP_KERNEL);
-		if (qpn < 0) {
-			atomic_dec(&dev->qps);
-			return qpn;
-		}
-		qp->own_qpn = true;
+	qpn = rdmanyk_qpn_take(dev);
+	if (qpn < 0) {
+		atomic_dec(&dev->qps);
+		return qpn;
 	}
+	qp->own_qpn = true;
 	init->cap.max_inline_data = RDMANY_TB_MAX_INLINE;
+	spin_lock_init(&qp->lock);
 	qp->cap = init->cap;
 	qp->sq_sig_all = init->sq_sig_type == IB_SIGNAL_ALL_WR;
 	qp->state = IB_QPS_RESET;
@@ -1026,7 +1413,7 @@ static int rdmanyk_create_qp(struct ib_qp *ibqp, struct ib_qp_init_attr *init, s
 	resp.max_inline = RDMANY_TB_MAX_INLINE;
 	if (udata->outlen && ib_copy_to_udata(udata, &resp, min(sizeof(resp), udata->outlen))) {
 		if (qp->own_qpn)
-			ida_free(&dev->qpns, qpn);
+			rdmanyk_qpn_give(dev, qpn);
 		atomic_dec(&dev->qps);
 		return -EFAULT;
 	}
@@ -1040,9 +1427,9 @@ static int rdmanyk_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int ma
 
 	if (mask & ~IB_QP_ATTR_STANDARD_BITS)
 		return -EOPNOTSUPP;
-	cur = (mask & IB_QP_CUR_STATE) ? attr->cur_qp_state : qp->state;
+	cur = (mask & IB_QP_CUR_STATE) ? attr->cur_qp_state : READ_ONCE(qp->state);
 	next = (mask & IB_QP_STATE) ? attr->qp_state : cur;
-	if (cur != qp->state || !ib_modify_qp_is_ok(cur, next, ibqp->qp_type, mask))
+	if (cur != READ_ONCE(qp->state) || !ib_modify_qp_is_ok(cur, next, ibqp->qp_type, mask))
 		return -EINVAL;
 	if ((mask & IB_QP_PORT) && attr->port_num != 1)
 		return -EINVAL;
@@ -1050,6 +1437,8 @@ static int rdmanyk_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int ma
 		qp->attr.pkey_index = attr->pkey_index;
 	if (mask & IB_QP_PORT)
 		qp->attr.port_num = attr->port_num;
+	if (mask & IB_QP_QKEY)
+		qp->attr.qkey = attr->qkey;	/* a datagram queue pair's; a controlled one was refused by the core */
 	if (mask & IB_QP_ACCESS_FLAGS)
 		qp->attr.qp_access_flags = attr->qp_access_flags;
 	if (mask & IB_QP_PATH_MTU)
@@ -1074,7 +1463,14 @@ static int rdmanyk_modify_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int ma
 		qp->attr.max_rd_atomic = attr->max_rd_atomic;
 	if (mask & IB_QP_MAX_DEST_RD_ATOMIC)
 		qp->attr.max_dest_rd_atomic = attr->max_dest_rd_atomic;
+	spin_lock(&qp->lock);
 	qp->state = next;
+	if (next != IB_QPS_ERR) {
+		/* out of the error state (only to RESET): a next entry into it is said again */
+		qp->err_said = false;
+		qp->last_wqe_said = false;
+	}
+	spin_unlock(&qp->lock);
 	return 0;
 }
 
@@ -1090,6 +1486,7 @@ static int rdmanyk_query_qp(struct ib_qp *ibqp, struct ib_qp_attr *attr, int mas
 	attr->port_num = qp->attr.port_num;
 	attr->qp_access_flags = qp->attr.qp_access_flags;
 	attr->path_mtu = qp->attr.path_mtu;
+	attr->qkey = qp->attr.qkey;
 	attr->dest_qp_num = qp->attr.dest_qp_num;
 	attr->rq_psn = qp->attr.rq_psn;
 	attr->sq_psn = qp->attr.sq_psn;
@@ -1111,8 +1508,75 @@ static int rdmanyk_destroy_qp(struct ib_qp *ibqp, struct ib_udata *udata)
 	struct rdmanyk_ibdev *dev = to_rdev(ibqp->device);
 
 	if (container_of(ibqp, struct rdmanyk_qp, ibqp)->own_qpn)
-		ida_free(&dev->qpns, ibqp->qp_num);
+		rdmanyk_qpn_give(dev, ibqp->qp_num);
 	atomic_dec(&dev->qps);
+	return 0;
+}
+
+/* Shared receive queues: records, as queue pairs are. The core refuses a destroy while queue pairs are attached (its
+ * use count) and waits for the queue's events to be acknowledged. Basic queues only; no resize. */
+static int rdmanyk_create_srq(struct ib_srq *ibsrq, struct ib_srq_init_attr *init, struct ib_udata *udata)
+{
+	struct rdmanyk_srq *srq = container_of(ibsrq, struct rdmanyk_srq, ibsrq);
+	struct rdmanyk_ibdev *dev = to_rdev(ibsrq->device);
+
+	if (!udata)
+		return -EOPNOTSUPP;	/* the queue lives in a process: there is none for the kernel */
+	if (udata->inlen && !ib_is_udata_cleared(udata, 0, udata->inlen))
+		return -EINVAL;
+	if (init->srq_type != IB_SRQT_BASIC)
+		return -EOPNOTSUPP;
+	if (!init->attr.max_wr || init->attr.max_wr > RDMANY_TB_MAX_WR || init->attr.max_sge > RDMANY_TB_MAX_SGE)
+		return -EINVAL;
+	if (atomic_inc_return(&dev->srqs) > RDMANY_TB_MAX_SRQ) {
+		atomic_dec(&dev->srqs);
+		return -ENOMEM;
+	}
+	spin_lock_init(&srq->lock);
+	srq->max_wr = init->attr.max_wr;
+	srq->max_sge = init->attr.max_sge ? init->attr.max_sge : 1;
+	srq->limit = 0;			/* verbs ignores the limit at creation */
+	init->attr.max_sge = srq->max_sge;
+	init->attr.srq_limit = 0;
+	return 0;
+}
+
+static int rdmanyk_modify_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr, enum ib_srq_attr_mask mask,
+			  struct ib_udata *udata)
+{
+	struct rdmanyk_srq *srq = container_of(ibsrq, struct rdmanyk_srq, ibsrq);
+	int ret = 0;
+
+	if (mask & ~(IB_SRQ_MAX_WR | IB_SRQ_LIMIT))
+		return -EOPNOTSUPP;
+	if (mask & IB_SRQ_MAX_WR)
+		return -EINVAL;		/* no resize */
+	if (!(mask & IB_SRQ_LIMIT))
+		return 0;
+	spin_lock(&srq->lock);
+	if (attr->srq_limit > srq->max_wr)
+		ret = -EINVAL;
+	else
+		srq->limit = attr->srq_limit;
+	spin_unlock(&srq->lock);
+	return ret;
+}
+
+static int rdmanyk_query_srq(struct ib_srq *ibsrq, struct ib_srq_attr *attr)
+{
+	struct rdmanyk_srq *srq = container_of(ibsrq, struct rdmanyk_srq, ibsrq);
+
+	spin_lock(&srq->lock);
+	attr->max_wr = srq->max_wr;
+	attr->max_sge = srq->max_sge;
+	attr->srq_limit = srq->limit;
+	spin_unlock(&srq->lock);
+	return 0;
+}
+
+static int rdmanyk_destroy_srq(struct ib_srq *ibsrq, struct ib_udata *udata)
+{
+	atomic_dec(&to_rdev(ibsrq->device)->srqs);
 	return 0;
 }
 
@@ -1163,16 +1627,28 @@ static void rdmanyk_pin_orphan_release(struct lcore_orphan *o)
 	rdmanyk_pin_put(container_of(o, struct rdmanyk_pin_ref, o)->pin);
 }
 
+/* A DMA handle argument exists from the kernel that added struct ib_dmah on (Kbuild's probe, RDMANYK_HAS_DMAH); this
+ * device takes none. Before it (6.12, for example) the operation has no such argument. */
+#ifdef RDMANYK_HAS_DMAH
 static struct ib_mr *rdmanyk_reg_user_mr(struct ib_pd *pd, u64 start, u64 length, u64 virt, int access,
 				     struct ib_dmah *dmah, struct ib_udata *udata)
+#else
+static struct ib_mr *rdmanyk_reg_user_mr(struct ib_pd *pd, u64 start, u64 length, u64 virt, int access,
+				     struct ib_udata *udata)
+#endif
 {
 	struct rdmanyk_ibdev *dev = to_rdev(pd->device);
 	struct rdmanyk_ucontext *uc = rdma_udata_to_drv_context(udata, struct rdmanyk_ucontext, ibuc);
 	struct rdmanyk_mr *mr;
 	unsigned int i;
-	int key, ret;
+	u32 key;
+	int ret;
 
+#ifdef RDMANYK_HAS_DMAH
 	if (dmah || !uc)
+#else
+	if (!uc)
+#endif
 		return ERR_PTR(-EOPNOTSUPP);
 	if (!length || length > ((u64)rdmanyk_reg_max_mb << 20))
 		return ERR_PTR(-EINVAL);
@@ -1197,21 +1673,25 @@ static struct ib_mr *rdmanyk_reg_user_mr(struct ib_pd *pd, u64 start, u64 length
 		mr->pin->ref[i].pin = mr->pin;
 		mr->pin->ref[i].o.release = rdmanyk_pin_orphan_release;
 	}
-	/* Keys 1 to RDMANY_TB_MAX_MR, the figure the device reports: the provider's engine takes the
-	 * kernel's key as its own, and its table of regions is larger than that. */
-	key = ida_alloc_range(&dev->keys, 1, RDMANY_TB_MAX_MR, GFP_KERNEL);
-	if (key < 0) {
-		ret = key;
+	/* the provider's engine takes the kernel's key as its own (rdmanyk_key_new) */
+	ret = rdmanyk_key_new(dev, &key);
+	if (ret)
 		goto err_umem;
-	}
 	mr->uc = uc;
 	mr->length = length;
 	mr->access = access;
 	mr->ibmr.lkey = key;
 	mr->ibmr.rkey = key;
-	ret = xa_err(xa_store(&dev->mrs, key, mr, GFP_KERNEL));
+	/* on the context's list before any command can find it in the table (lcore_hand_regions()) */
+	mutex_lock(&uc->lock);
+	list_add_tail(&mr->node, &uc->mrs);
+	mutex_unlock(&uc->lock);
+	ret = xa_err(xa_store(&dev->mrs, rdmanyk_key_index(key), mr, GFP_KERNEL));
 	if (ret) {
-		ida_free(&dev->keys, key);
+		mutex_lock(&uc->lock);
+		list_del(&mr->node);
+		mutex_unlock(&uc->lock);
+		rdmanyk_key_free(dev, key);
 		goto err_umem;
 	}
 	/* a software cable maps nothing for a controller (its addresses are the kernel's own) */
@@ -1238,7 +1718,10 @@ static int rdmanyk_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 	struct rdmanyk_ucontext *uc = mr->uc;
 	unsigned int i;
 
-	xa_erase(&dev->mrs, ibmr->lkey);
+	/* The order rdmanyk_mr_own() relies on: the key leaves the table under the table's lock first, then this
+	 * context's uc->lock is taken before anything of the region is freed, so a command of this context
+	 * that found the region has ended before the pages and the region go. */
+	xa_erase(&dev->mrs, rdmanyk_key_index(ibmr->lkey));
 	/* A descriptor of a running lane of this context may still point into the pages (a receive
 	 * armed in place, a frame not yet sent): they stay pinned until that cannot be, whatever
 	 * becomes of the process. */
@@ -1250,9 +1733,12 @@ static int rdmanyk_dereg_mr(struct ib_mr *ibmr, struct ib_udata *udata)
 		if (!lcore_orphan_add(uc->lanes[i]->ln, &mr->pin->ref[i].o))
 			atomic_dec(&mr->pin->refs);
 	}
+	/* from here on a release of a lane of the context no longer hands this region over: it was
+	 * handed to every lane the context holds just now, and to those it let go before */
+	list_del(&mr->node);
 	mutex_unlock(&uc->lock);
 	rdmanyk_pin_put(mr->pin);
-	ida_free(&dev->keys, ibmr->lkey);
+	rdmanyk_key_free(dev, ibmr->lkey);
 	kfree(mr);
 	return 0;
 }
@@ -1322,13 +1808,13 @@ static DEVICE_ATTR_RO(lanes);
  * One line per lane: the state of its transmit side (linkcore.c: lcore_stall_look()): "stalled",
  * transmit stalled toward a live peer (the verdict, with its kernel line); "waiting", waiting for
  * a peer with no receiver (no line); or "ok"; since how long it has been in that state's
- * candidate period (0 when ok), the transmit descriptors pending at the last look, the stalls
- * since the lane was made and how long the last one that ended lasted (to within a look's
- * period); the lane's end-to-end flow control as claimed (bit 0: transmit ring, bit 1: receive
- * ring); and the transmit and receive descriptors the kernel has posted on the lane since it was
- * made (its status page's counts: the posts of every owner it had, an adopted lane's included,
- * and none that a process wrote itself at a higher trust level, nor the sink's). "none" when the
- * position has no lane.
+ * candidate period (0 when ok), the transmit descriptors pending at the last look (0 from an
+ * adoption until the next look), the stalls since the lane was made and how long the last one
+ * that ended lasted (to within a look's period); the lane's end-to-end flow control as claimed
+ * (bit 0: transmit ring, bit 1: receive ring); and the transmit and receive descriptors the
+ * kernel has posted on the lane since it was made (its status page's counts: the posts of every
+ * owner it had, an adopted lane's included, and none that a process wrote itself at a higher trust
+ * level, nor the sink's). "none" when the position has no lane.
  */
 static ssize_t stall_show(struct device *d, struct device_attribute *a, char *buf)
 {
@@ -1423,11 +1909,14 @@ static ssize_t position_show(struct device *d, struct device_attribute *a, char 
 {
 	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
 	struct lcore_pos *pos = dev->pos;
+	static const char * const tbs[] = { "none", "first", "wait", "off" };
 	const char *ctl = "none";
 	bool keep;
 	u8 peer[16];
 	u64 dropped;
+	u32 tb;
 
+	tb = lcore_pos_tiebreak(pos);	/* takes the position's lock itself */
 	mutex_lock(&pos->lock);
 	keep = pos->keep_paths;		/* root may change it (keep_paths), under this lock */
 	dropped = pos->lost_dropped;
@@ -1439,10 +1928,11 @@ static ssize_t position_show(struct device *d, struct device_attribute *a, char 
 	}
 	mutex_unlock(&pos->lock);
 	/* controller: ok, suspect (deactivated over pending frames, watched until seen sending) or
-	 * stuck (its transmit side has stopped: the log holds the recipe) */
-	return sysfs_emit(buf, "%s present %d keep_paths %d send_first %d local %pUb peer %pUb drop_pending %d lost_dropped %llu revive %d controller %s\n",
+	 * stuck (its transmit side has stopped: the log holds the recipe); tiebreak: R1's tie-break
+	 * toward the host cabled now (linkcore.h: LCORE_TB_*), none where it does not apply */
+	return sysfs_emit(buf, "%s present %d keep_paths %d send_first %d local %pUb peer %pUb drop_pending %d lost_dropped %llu revive %d controller %s tiebreak %s\n",
 			  pos->where, pos->present, keep, pos->send_first, pos->local_uuid, peer,
-			  pos->drop_pending, dropped, pos->revive, ctl);
+			  pos->drop_pending, dropped, pos->revive, ctl, tb < 4 ? tbs[tb] : "?");
 }
 static DEVICE_ATTR_RO(position);
 
@@ -1582,31 +2072,70 @@ static ssize_t keep_one_store(struct device *d, struct device_attribute *a, cons
 static DEVICE_ATTR_RW(keep_one);
 
 /*
+ * The position's policy lanes_max (linkcore.c: lcore_claim()): the most lanes it holds at once, 0 for no
+ * cap, which is what every controller starts with. Root may change it at any
+ * time: it is read at each claim, and lanes already made stay. The module parameter lanes_max,
+ * when it is not -1, decides at every position instead.
+ */
+static ssize_t lanes_max_show(struct device *d, struct device_attribute *a, char *buf)
+{
+	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
+
+	return sysfs_emit(buf, "%u\n", READ_ONCE(dev->pos->lanes_max));
+}
+
+static ssize_t lanes_max_store(struct device *d, struct device_attribute *a, const char *buf,
+			       size_t count)
+{
+	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
+	unsigned int n;
+
+	if (kstrtouint(buf, 0, &n) || n > RDMANY_TB_MAX_LANES)
+		return -EINVAL;
+	lcore_pos_set_lanes_max(dev->pos, n);
+	return count;
+}
+static DEVICE_ATTR_RW(lanes_max);
+
+/*
  * The position's policy for the automatic reset of its host interface (linkcore.c, "the automatic
  * reset"): "0" off, "1" asked for (one kernel line and a uevent on this device), "2" run by the
- * module; the module parameter auto_reset when the position was made. "clear": the host interface's
- * mark, left by a failed attempt or by a reading within the rate limit, is cleared (-EBUSY while a
- * request is handled). Root only. Read: the policy, then the host interface's state (idle, asked,
- * users, back, control_watch, light), its mark, and the time since its last reset began.
+ * module, each set by root from then on; "auto": the rule (0, or by what the host interface
+ * carries where that decides: linkcore.c, lcore_ctl_carry()); the module parameter auto_reset when the
+ * position was made. "clear": the host interface's mark, left by a failed attempt or by a reading
+ * within the rate limit, is cleared (-EBUSY while a request is handled). Root only. Read: the policy,
+ * then the host interface's state (idle, asked, users, back, control_watch, light, clear), its mark,
+ * the time since its last reset began, whether the policy was set or is the default, and where the
+ * default goes by what the host interface carries, its count of device routers (unknown: not counted
+ * yet). The line's first character is the policy's digit, and stays so: the bench's scripts read it
+ * with head -c1.
  */
 static ssize_t auto_reset_show(struct device *d, struct device_attribute *a, char *buf)
 {
 	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
 	struct lcore_reset_info i;
+	char since[24], carry[48];
 
 	lcore_pos_reset_info(dev->pos, &i);
-	if (!i.reset_ever)
-		return sysfs_emit(buf, "%u state %s mark %d since_reset_ms none\n", i.level,
-				  i.state, i.mark);
-	return sysfs_emit(buf, "%u state %s mark %d since_reset_ms %llu\n", i.level, i.state,
-			  i.mark, i.since_reset_ms);
+	if (i.reset_ever)
+		snprintf(since, sizeof(since), "%llu", i.since_reset_ms);
+	else
+		snprintf(since, sizeof(since), "none");
+	if (!i.set && i.carry >= 0)
+		snprintf(carry, sizeof(carry), " device_routers %d", i.carry);
+	else if (!i.set && READ_ONCE(dev->pos->ctl) && READ_ONCE(dev->pos->ctl->by_carry))
+		snprintf(carry, sizeof(carry), " device_routers unknown");
+	else
+		carry[0] = 0;
+	return sysfs_emit(buf, "%u state %s mark %d since_reset_ms %s policy %s%s\n", i.level, i.state,
+			  i.mark, since, i.set ? "set" : "default", carry);
 }
 
 static ssize_t auto_reset_store(struct device *d, struct device_attribute *a, const char *buf,
 				size_t count)
 {
 	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
-	int ret;
+	int ret = 0;
 
 	if (!capable(CAP_SYS_ADMIN))
 		return -EPERM;
@@ -1616,6 +2145,8 @@ static ssize_t auto_reset_store(struct device *d, struct device_attribute *a, co
 		ret = lcore_pos_set_auto_reset(dev->pos, 1);
 	else if (sysfs_streq(buf, "2"))
 		ret = lcore_pos_set_auto_reset(dev->pos, 2);
+	else if (sysfs_streq(buf, "auto"))
+		lcore_pos_auto_reset_default(dev->pos);
 	else if (sysfs_streq(buf, "clear"))
 		ret = lcore_pos_reset_clear(dev->pos);
 	else
@@ -1624,16 +2155,30 @@ static ssize_t auto_reset_store(struct device *d, struct device_attribute *a, co
 }
 static DEVICE_ATTR_RW(auto_reset);
 
+/*
+ * Root's designations, one at a time: the position's copy (kept across the device's end) and the device's table
+ * change together, so that two writers cannot leave them different. Taken alone, nothing under it but pos->lock (in
+ * lcore_pos_designate()) and the table's gid_lock, one after the other.
+ */
+static DEFINE_MUTEX(rdmanyk_designate_lock);
+
 /* "<index> <IPv4 address>": the address that stands for this cable in GID entry 1 to 3, as
- * ::ffff:a.b.c.d; "<index> none" clears it */
+ * ::ffff:a.b.c.d; "<index> none" clears it (an all-zero entry until the device is made anew, when entry 1 is the
+ * synthetic address again, as on a device never designated). Kept on the position (a host interface and a route),
+ * not on the host cabled there: a device made anew for it after a reset of its host interface has it again
+ * (rdmanyk_gids_restore()), whatever host is then cabled at that position */
 static ssize_t designated_store(struct device *d, struct device_attribute *a, const char *buf, size_t count)
 {
 	struct rdmanyk_ibdev *dev = rdma_device_to_drv_device(d, struct rdmanyk_ibdev, ibdev);
 	struct ib_event ev = { .device = &dev->ibdev, .event = IB_EVENT_GID_CHANGE, .element.port_num = 1 };
 	unsigned int idx, b[4];
 	union ib_gid gid = { };
+	char word[8];
+	bool none = false;
+	int end = 0, ret;
 
-	if (sscanf(buf, "%u %u.%u.%u.%u", &idx, &b[0], &b[1], &b[2], &b[3]) == 5) {
+	if (sscanf(buf, "%u %u.%u.%u.%u %n", &idx, &b[0], &b[1], &b[2], &b[3], &end) == 5 &&
+	    end > 0 && !buf[end]) {
 		if (b[0] > 255 || b[1] > 255 || b[2] > 255 || b[3] > 255)
 			return -EINVAL;
 		gid.raw[10] = 0xff;
@@ -1642,14 +2187,24 @@ static ssize_t designated_store(struct device *d, struct device_attribute *a, co
 		gid.raw[13] = b[1];
 		gid.raw[14] = b[2];
 		gid.raw[15] = b[3];
-	} else if (sscanf(buf, "%u none", &idx) != 1) {
+	} else if (sscanf(buf, "%u %7s %n", &idx, word, &end) == 2 &&
+		   !strcmp(word, "none") && end > 0 && !buf[end]) {
+		none = true;
+	} else {
 		return -EINVAL;
 	}
 	if (idx < 1 || idx >= RDMANY_TB_GID_TBL_LEN)
 		return -EINVAL;
-	mutex_lock(&dev->gid_lock);
-	dev->gid[idx] = gid;
-	mutex_unlock(&dev->gid_lock);
+	mutex_lock(&rdmanyk_designate_lock);
+	ret = lcore_pos_designate(dev->pos, idx, none ? NULL : gid.raw);
+	if (!ret) {
+		mutex_lock(&dev->gid_lock);
+		dev->gid[idx] = gid;
+		mutex_unlock(&dev->gid_lock);
+	}
+	mutex_unlock(&rdmanyk_designate_lock);
+	if (ret)
+		return ret;
 	ib_dispatch_event(&ev);
 	return count;
 }
@@ -1679,6 +2234,7 @@ static struct attribute *rdmanyk_dev_attrs[] = {
 	&dev_attr_keep_paths.attr,
 	&dev_attr_restart_tx.attr,
 	&dev_attr_keep_one.attr,
+	&dev_attr_lanes_max.attr,
 	&dev_attr_auto_reset.attr,
 	&dev_attr_designated.attr,
 	NULL,
@@ -1791,13 +2347,23 @@ bool lcore_env_reset_uevent(struct lcore_pos *pos, const char *function, const c
 	return true;
 }
 
+/* The queue pair numbers' tables: by dealloc_driver once the device's operations are set, by
+ * rdmanyk_ibdev_add's own unwinding before. */
+static void rdmanyk_qpn_free(struct rdmanyk_ibdev *dev)
+{
+	bitmap_free(dev->qpn_used);
+	bitmap_free(dev->qpn_genset);
+	kvfree(dev->qpn_gen);
+	dev->qpn_used = dev->qpn_genset = NULL;
+	dev->qpn_gen = NULL;
+}
+
 static void rdmanyk_dealloc_driver(struct ib_device *ibdev)
 {
 	struct rdmanyk_ibdev *dev = to_rdev(ibdev);
 
 	xa_destroy(&dev->mrs);
-	ida_destroy(&dev->qpns);
-	ida_destroy(&dev->keys);
+	rdmanyk_qpn_free(dev);
 	if (dev->parent)
 		device_unregister(&dev->parent->dev);
 }
@@ -1812,23 +2378,27 @@ static const struct ib_device_ops rdmanyk_dev_ops = {
 	.alloc_ucontext = lcore_alloc_ucontext,
 	.create_cq = rdmanyk_create_cq,
 	.create_qp = rdmanyk_create_qp,
+	.create_srq = rdmanyk_create_srq,
 	.dealloc_driver = rdmanyk_dealloc_driver,
 	.dealloc_pd = rdmanyk_dealloc_pd,
 	.dealloc_ucontext = rdmanyk_dealloc_ucontext,
 	.dereg_mr = rdmanyk_dereg_mr,
 	.destroy_cq = rdmanyk_destroy_cq,
 	.destroy_qp = rdmanyk_destroy_qp,
+	.destroy_srq = rdmanyk_destroy_srq,
 	.device_group = &rdmanyk_dev_group,
 	.get_dev_fw_str = rdmanyk_fw_str,
 	.get_port_immutable = rdmanyk_port_immutable,
 	.mmap = rdmanyk_mmap,
 	.mmap_free = rdmanyk_mmap_free,
 	.modify_qp = rdmanyk_modify_qp,
+	.modify_srq = rdmanyk_modify_srq,
 	.query_device = rdmanyk_query_device,
 	.query_gid = rdmanyk_query_gid,
 	.query_pkey = rdmanyk_query_pkey,
 	.query_port = rdmanyk_query_port,
 	.query_qp = rdmanyk_query_qp,
+	.query_srq = rdmanyk_query_srq,
 	.reg_user_mr = rdmanyk_reg_user_mr,
 	/* No post_send, post_recv, poll_cq, req_notify_cq or get_dma_mr, on purpose: the device is
 	 * then closed to the kernel's own consumers. */
@@ -1836,8 +2406,29 @@ static const struct ib_device_ops rdmanyk_dev_ops = {
 	INIT_RDMA_OBJ_SIZE(ib_cq, rdmanyk_cq, ibcq),
 	INIT_RDMA_OBJ_SIZE(ib_pd, rdmanyk_pd, ibpd),
 	INIT_RDMA_OBJ_SIZE(ib_qp, rdmanyk_qp, ibqp),
+	INIT_RDMA_OBJ_SIZE(ib_srq, rdmanyk_srq, ibsrq),
 	INIT_RDMA_OBJ_SIZE(ib_ucontext, rdmanyk_ucontext, ibuc),
 };
+
+/* a Thunderbolt position's registration under one name (main.c: rdmanyk_tb_devname_place()) */
+struct rdmanyk_reg {
+	struct ib_device *ibdev;
+	struct device *dma_dev;
+	const struct lcore_pos *pos;
+};
+
+/*
+ * -ENFILE: the name is taken. The RDMA core's assign_name() says so before any other step of the registration and
+ * leaves nothing behind but the name it set, so the same device may be registered again under another name. The
+ * node GUID goes with the name tried (main.c, rdmanyk_ids).
+ */
+static int rdmanyk_reg_try(void *ctx, const char *name)
+{
+	struct rdmanyk_reg *r = ctx;
+
+	r->ibdev->node_guid = (__force __be64)rdmanyk_pos_node_guid(r->pos, name);
+	return ib_register_device(r->ibdev, name, r->dma_dev);
+}
 
 int rdmanyk_ibdev_add(struct lcore_pos *pos)
 {
@@ -1851,13 +2442,23 @@ int rdmanyk_ibdev_add(struct lcore_pos *pos)
 	dev->pos = pos;
 	dev->trust_max = rdmanyk_trust_default;
 	mutex_init(&dev->gid_lock);
-	ida_init(&dev->qpns);
-	ida_init(&dev->keys);
+	mutex_init(&dev->qpn_lock);
+	atomic_set(&dev->nkeys, 0);
 	xa_init(&dev->mrs);
 	rdmanyk_gids_init(dev);
+	rdmanyk_gids_restore(dev);
+	dev->qpn_used = bitmap_zalloc(1U << RDMANY_TB_QPN_INDEX_BITS, GFP_KERNEL);
+	dev->qpn_genset = bitmap_zalloc(1U << RDMANY_TB_QPN_INDEX_BITS, GFP_KERNEL);
+	dev->qpn_gen = kvzalloc(1U << RDMANY_TB_QPN_INDEX_BITS, GFP_KERNEL);
+	if (!dev->qpn_used || !dev->qpn_genset || !dev->qpn_gen) {
+		rdmanyk_qpn_free(dev);			/* (no operations yet: no dealloc_driver) */
+		ib_dealloc_device(&dev->ibdev);
+		return -ENOMEM;
+	}
 
 	dev->parent = kzalloc(sizeof(*dev->parent), GFP_KERNEL);
 	if (!dev->parent) {
+		rdmanyk_qpn_free(dev);
 		ib_dealloc_device(&dev->ibdev);
 		return -ENOMEM;
 	}
@@ -1870,6 +2471,7 @@ int rdmanyk_ibdev_add(struct lcore_pos *pos)
 	if (ret) {
 		put_device(&dev->parent->dev);
 		dev->parent = NULL;
+		rdmanyk_qpn_free(dev);
 		ib_dealloc_device(&dev->ibdev);
 		return ret;
 	}
@@ -1877,12 +2479,21 @@ int rdmanyk_ibdev_add(struct lcore_pos *pos)
 	dev->ibdev.node_type = RDMA_NODE_UNSPECIFIED;
 	dev->ibdev.phys_port_cnt = 1;
 	dev->ibdev.num_comp_vectors = 1;
-	/* the device's own: this end's link identifier and the position */
-	dev->ibdev.node_guid = (__force __be64)(rdmanyk_hash(pos->local_uuid, 16) ^ ((u64)(pos->index + 1) << 56));
 	dev->ibdev.dev.parent = &dev->parent->dev;
 	dev->ibdev.driver_def = rdmanyk_uapi_defs;
 	ib_set_device_ops(&dev->ibdev, &rdmanyk_dev_ops);
-	ret = ib_register_device(&dev->ibdev, pos->soft ? rdmanyk_soft_devname() : "rdmany%d", dma_dev);
+	ib_set_device_ops(&dev->ibdev, &rdmanyk_ud_ops);
+	if (pos->soft) {
+		/* the device's own node GUID: the load's host value and the position (main.c, rdmanyk_ids) */
+		dev->ibdev.node_guid = (__force __be64)rdmanyk_pos_node_guid(pos, NULL);
+		ret = ib_register_device(&dev->ibdev, rdmanyk_soft_devname(), dma_dev);
+	} else {
+		/* by its host interface's rank and its adapter, never by the order of the peers (main.c); the node GUID
+		 * with the name (rdmanyk_reg_try) */
+		struct rdmanyk_reg reg = { .ibdev = &dev->ibdev, .dma_dev = dma_dev, .pos = pos };
+
+		ret = rdmanyk_tb_devname_place(dma_dev, pos->route, rdmanyk_reg_try, &reg);
+	}
 	if (ret) {
 		/* dealloc_driver is set: it undoes the parent */
 		ib_dealloc_device(&dev->ibdev);

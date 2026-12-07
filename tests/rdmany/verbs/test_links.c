@@ -6,18 +6,71 @@
  *
  *   test_links      exit 0 when every check passes
  */
+#include <errno.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "rdmany_links.h"
 
 static int g_checks, g_failed;
 
-#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, \
-	__LINE__, #cond); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+/* The line formatted in b (cap bytes; n, the length it would have had, may pass cap), ended by its newline and written
+ * with one write(2) to fd, so that what other threads or processes write meanwhile lands before it or after it, never
+ * inside (a runner looks for a text on a whole line); a line longer than the buffer is cut, and ends in " [line cut]".
+ * errno kept. */
+#define FLINE_MAX 16384
+
+static void fline_put(int fd, char *b, size_t cap, size_t n)
+{
+	static const char cut[] = " [line cut]\n";
+	const char *p = b;
+	int e = errno;
+
+	if (n < cap) {
+		b[n++] = '\n';
+	} else {
+		memcpy(b + cap - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
+		n = cap;
+	}
+	while (n > 0) {
+		ssize_t w = write(fd, p, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			break;
+		p += w;
+		n -= (size_t)w;
+	}
+	errno = e;
+}
+
+/* a FAIL line, "FAIL file:line: condition: " and the message, written whole */
+static void __attribute__((format(printf, 4, 5))) fline_check(const char *file, int line, const char *cond,
+								 const char *fmt, ...)
+{
+	char b[FLINE_MAX];
+	va_list ap;
+	size_t n;
+	int k = snprintf(b, sizeof(b), "FAIL %s:%d: %s: ", file, line, cond);
+
+	n = k > 0 ? (size_t)k : 0;
+	if (n < sizeof(b)) {
+		va_start(ap, fmt);
+		k = vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+		va_end(ap);
+		n += k > 0 ? (size_t)k : 0;
+	}
+	fline_put(fileno(stderr), b, sizeof(b), n);
+}
+
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; fline_check(__FILE__, __LINE__, #cond, \
+	__VA_ARGS__); } } while (0)
 
 static void names(void)
 {

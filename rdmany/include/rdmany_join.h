@@ -31,6 +31,7 @@
 #ifndef RDMANY_JOIN_H
 #define RDMANY_JOIN_H
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -252,6 +253,90 @@ static inline int rdmany_join_find(const struct rdmany_join *j, const char *dev)
 		if (!strcmp(j->member[i], dev))
 			return i;
 	return -1;
+}
+
+/* 1 when automatic / per-context multi-cable joining is explicitly disabled in the environment. */
+static inline int rdmany_join_is_off(const char *join, const char *rdmany_join)
+{
+	return (join && !strcmp(join, "off")) || (rdmany_join && !strcmp(rdmany_join, "off"));
+}
+
+/*
+ * Store a per-context join or single-device selection into *j, preserving the exact order given in devs[0..n-1]
+ * (canonical cable-key order for n >= 2, or a single named device for n == 1). Returns 0 or EINVAL.
+ */
+static inline int rdmany_join_set(struct rdmany_join *j, const char *const *devs, int n)
+{
+	struct rdmany_join tmp;
+	size_t lat = 0;
+
+	if (!j || !devs || n < 1 || n > RDMANY_JOIN_MAX)
+		return EINVAL;
+	memset(&tmp, 0, sizeof(tmp));
+	for (int i = 0; i < n; i++) {
+		size_t len;
+
+		if (!devs[i] || !devs[i][0])
+			return EINVAL;
+		len = strlen(devs[i]);
+		if (len >= RDMANY_JOIN_NAME_MAX)
+			return EINVAL;
+		for (int k = 0; k < i; k++)
+			if (!strcmp(tmp.member[k], devs[i]))
+				return EINVAL;
+		memcpy(tmp.member[i], devs[i], len + 1);
+		if (i)
+			rdmany_join_cat(tmp.label, sizeof(tmp.label), &lat, "+");
+		rdmany_join_cat(tmp.label, sizeof(tmp.label), &lat, devs[i]);
+	}
+	tmp.n = n;
+	*j = tmp;
+	return 0;
+}
+
+/*
+ * Build an order-independent canonical key for a trunk's member devices (lexicographically sorted, joined by '+').
+ * Used so an env-ranked join and a cable-key-ordered per-context join over the same devices reuse the same trunk
+ * instead of colliding with two different labels.
+ */
+static inline void rdmany_join_sorted_key(const char (*members)[RDMANY_JOIN_NAME_MAX], int n,
+					  char *out, size_t cap)
+{
+	int ord[RDMANY_JOIN_MAX];
+	size_t at = 0;
+
+	if (!out || !cap)
+		return;
+	out[0] = '\0';
+	if (!members || n < 1 || n > RDMANY_JOIN_MAX)
+		return;
+	for (int i = 0; i < n; i++)
+		ord[i] = i;
+	for (int i = 1; i < n; i++) {
+		int cur = ord[i], k = i - 1;
+
+		while (k >= 0 && strcmp(members[ord[k]], members[cur]) > 0) {
+			ord[k + 1] = ord[k];
+			k--;
+		}
+		ord[k + 1] = cur;
+	}
+	for (int i = 0; i < n; i++) {
+		if (i)
+			rdmany_join_cat(out, cap, &at, "+");
+		rdmany_join_cat(out, cap, &at, members[ord[i]]);
+	}
+}
+
+/*
+ * Whether an existing trunk (trunk_key, trunk_ncables) matches the requested canonical trunk key and cable count.
+ * Matching by canonical set key allows one process to hold distinct joined and single-cable trunks toward different
+ * peers at the same time, and lets env-ranked and per-context joins over the same cables share one trunk.
+ */
+static inline int rdmany_join_match_trunk(const char *trunk_name, int trunk_ncables,
+					  const char *want_name, int want_ncables)
+{
+	return trunk_name && want_name && trunk_ncables == want_ncables && !strcmp(trunk_name, want_name);
 }
 
 #endif /* RDMANY_JOIN_H */

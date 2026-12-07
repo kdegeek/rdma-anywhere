@@ -17,6 +17,12 @@
  *   profile      eight threads poll one completion queue at once with RDMANY_PROF=1: the verbs profile's switch
  *                was read and written plainly by its first callers (two could register the report twice) and its
  *                sums were plain additions (five reports)
+ *   helper       a link's helper thread asked to stop during its nap runs no further pass (backend_link.c, tb_helper):
+ *                a pass runs a glue's hooks (rdmany_link_pass_hook), which may wait for a lock the thread closing the
+ *                link holds while that thread waits for the helper (tb_close). A loop link (link_loop.c) with a
+ *                helper period of 200 ms is closed 20 ms after a pass, the helper in its nap. Before the helper
+ *                looked at its stop again after its nap, it ran one more pass: "a helper asked to stop during its
+ *                nap ran 1 more pass(es)"
  * RDMANY_TEST_DIR: where the simulated fabric goes (default /dev/shm, else /tmp); removed at the end.
  */
 #define _GNU_SOURCE
@@ -221,6 +227,57 @@ static void part_profile(void)
 	       NTHREADS, POLLS);
 }
 
+/* ---- helper --------------------------------------------------------------------------------------------- */
+
+#define HELPER_SPEC	"loop:1:9"
+static _Atomic int g_hp_passes, g_hp_closing, g_hp_late;
+
+static void helper_pass(const char *spec)
+{
+	if (strcmp(spec, HELPER_SPEC))
+		return;
+	if (atomic_load(&g_hp_closing))
+		atomic_fetch_add(&g_hp_late, 1);
+	atomic_fetch_add(&g_hp_passes, 1);
+}
+
+static void part_helper(void)
+{
+	struct ibv_device *dev;
+	struct ibv_context *ctx;
+	int seen, waited = 0;
+
+	setenv("RDMANY_TB_HELPER_US", "200000", 1);    /* read at the link's open */
+	dev = rdmany_verbs_device_add(&rdmany_backend_tbloop, HELPER_SPEC, "races-helper");
+	EXPECT(dev != NULL);
+	if (!dev)
+		goto out;
+	rdmany_link_pass_hook = helper_pass;
+	ctx = ibv_open_device(dev);
+	EXPECT(ctx != NULL);
+	if (!ctx)
+		goto out;
+	while (!atomic_load(&g_hp_passes) && waited++ < 200)
+		usleep(10000);
+	EXPECT(atomic_load(&g_hp_passes) > 0);
+	seen = atomic_load(&g_hp_passes);
+	usleep(20000);                                  /* that pass is over: the helper is in its nap of 200 ms */
+	EXPECT(atomic_load(&g_hp_passes) == seen);
+	atomic_store(&g_hp_closing, 1);
+	ibv_close_device(ctx);                          /* the link's close waits for the helper to end */
+	if (atomic_load(&g_hp_late)) {
+		printf("FAIL %s:%d: a helper asked to stop during its nap ran %d more pass(es)\n", __FILE__, __LINE__,
+		       atomic_load(&g_hp_late));
+		failures++;
+	}
+	printf("helper: %d pass(es) before the close, %d after it\n", seen, atomic_load(&g_hp_late));
+out:
+	rdmany_link_pass_hook = NULL;
+	if (dev)
+		rdmany_verbs_device_del(dev);
+	unsetenv("RDMANY_TB_HELPER_US");
+}
+
 static int rm_entry(const char *path, const struct stat *sb, int flag, struct FTW *ftw)
 {
 	(void)sb;
@@ -247,6 +304,8 @@ int main(int argc, char **argv)
 		part_devices();
 	if (!only || !strcmp(only, "profile"))
 		part_profile();
+	if (!only || !strcmp(only, "helper"))
+		part_helper();
 	nftw(dir, rm_entry, 8, FTW_DEPTH | FTW_PHYS);
 	printf(failures ? "test_races: %d check(s) FAILED\n" : "test_races: all checks ok\n", failures);
 	return failures ? 1 : 0;

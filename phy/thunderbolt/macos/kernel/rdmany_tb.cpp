@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
 /*
  * rdmany_tb.cpp - the Mac kernel extension rdmany_tb (bundle rdmany_tb.kext),
- * version 0.4.2, interface 4 (rdmany_tb-macos-abi.h): RDMA between two hosts
+ * version 0.2.0, interface 4 (rdmany_tb-macos-abi.h): RDMA between two hosts
  * over a direct Thunderbolt cable, through the Mac's Thunderbolt host
  * interface rings.
  *
@@ -36,14 +36,16 @@
  *
  * Contexts (kernel-mediated). Both queues are created on OUR work loop, so the
  * family calls our completions on our work loop's thread with its gate
- * closed: they are serialized with every gated operation. They may also run
+ * closed: they are serialized with every gated operation. They also run
  * inside a submit we make under the gate, on our own thread (the gate is
- * recursive): 0.4.0's claim lost the completions of frames that came while it
- * posted its receive commands, which such calls would explain; it is not
- * established (NOTES.md 6). So a command is counted before its submit, and no
- * receive command is submitted from a completion that runs inside the claim's
- * posting (kmed.h, "The claim's posting"). The family's own calls take the
- * controller's gate inside.
+ * recursive): measured on the bench (NOTES.md 6), only during a claim's
+ * posting burst and one level deep; a claim that ignored them would lose the
+ * completions of frames that came while it posted its receive commands. So a
+ * command is counted before its submit, and no receive command is submitted
+ * from a completion that runs inside the claim's posting (kmed.h, "The
+ * claim's posting"). The claim posts the commands but the last before its
+ * paths are active, when no frame can land. The family's own calls take the controller's gate
+ * inside.
  *
  * Teardown (kernel-mediated). Stopping a queue whose work loop is not the
  * controller's does not complete the outstanding commands in the caller: it
@@ -85,18 +87,9 @@
  */
 #include "rdmany_tb_priv.h"
 
-/* ---- the systems this extension was built and tried on --------------------------------------- */
-
-/* The family's interface is private to the system and unversioned: a function that kept its name and
- * changed its meaning would be a panic. A service does not attach on a system not in this table, unless its
- * personality carries RTBM_PROP_ALLOW_UNTESTED set to true. */
-static const struct rtbm_tried {
-	int major, minor, revision;     /* the Darwin kernel release (libkern/version.h) */
-	const char *system;
-} rtbm_tried_on[] = {
-	{ 25, 3, 0, "macOS 26.3" },
-	{ 25, 4, 0, "macOS 26.4" },     /* a MacBook Pro M5 Max, 2026-11-29: 0.4.2's code with this entry */
-};
+/* The systems this extension was tried on, and the start's decision, are plain C in kmed.c (rtbm_tried_on,
+ * rtbm_system_check; kmed.h says why a service attaches on every system by default), so that the model
+ * tests reach them. */
 
 
 /* ---- the operations run under the service's command gate (kernel-mediated mode) ------------------------- */
@@ -106,6 +99,7 @@ enum {
 	OP_SEND, OP_ECHO, OP_K_SETUP_FAILED, OP_K_RELEASE, OP_K_TICK, OP_K_LINK_LOST, OP_K_WAKE, OP_K_ADMIN,
 	OP_K_TAKE, OP_K_INFO, OP_K_STATUS, OP_K_STATE, OP_K_DESC_MD, OP_K_BUF_MD,
 	OP_TD_BEGIN, OP_TD_WAIT, OP_TD_FREE, OP_TD_LEAK, OP_DETACH, OP_K_TAKE_JAN, OP_K_KEEP, OP_K_TEARING,
+	OP_K_POST_EARLY,
 };
 
 /* ---- small helpers ------------------------------------------------------------------------------ */
@@ -290,14 +284,44 @@ unsigned int lcore_stall_ms = 0;
 /* restart_tx (a kept transmit ring enabled anew at its adoption, for AMD's routers): never here; the back end
  * has no tx_restart, without which the core never restarts a ring whatever this says */
 int lcore_restart_tx = 0;
-/* keep_one (the core from rdmany-module-next 195fc00: of one owner's lanes only the lowest kept toward a peer that
+/* keep_one (the link core: of one owner's lanes only the lowest kept toward a peer that
  * makes its lanes anew, for AMD's routers): 0, off at every position, as restart_tx above; a kept lane is still only
  * what a claim with RTBM_CLAIM_KEEP asked for */
 int lcore_keep_one = 0;
-/* the automatic reset of a host interface's function (the core from rdmany-module-next 8353cfd on: a controller judged
+/* the automatic reset of a host interface's function (the link core: a controller judged
  * stuck is unbound, reset and bound again, for AMD's routers on Linux): 0, off. No Mac back end gives the core a reset
  * operation (struct lcore_ctl_ops), and a Mac's Thunderbolt controller belongs to the system's own driver */
-unsigned int lcore_auto_reset = 0;
+int lcore_auto_reset = 0;
+/* rx_last_after_paths (the link core's): 0, off, and it must stay 0 here. The core,
+ * when on, shows the controller a fresh lane's receive descriptors but the last until its paths, then the last one from
+ * lcore_paths. This shell does the same itself, in both claim forms (ringClaimL: the kernel's posts of slots 0 .. ring-3,
+ * the paths, then the post of slot ring-2; with RTBM_CLAIM_EAGER the fill and its kick, the paths, the last fill and its
+ * kick), and the eager form is out of the core's reach (the process owns the index). With both on, the core would hold
+ * back slot ring-3 of the shell's first posts and show it at the paths, and the shell's own last post would show slot
+ * ring-2 after it: two receive index writes after the paths instead of one, and the core's line would call the first
+ * "the last". NOTES.md section 4; test_mac_ring's t_rx_last_once */
+int lcore_rx_last_after_paths = 0;
+/* lanes_max (the link core's): 0, no cap at every position, whatever pos->lanes_max
+ * says (never set here: zeroed position). A service holds one ring pair (the back end's lane_alloc answers -EBUSY for
+ * a second lane), so a cap of 1 would change nothing but the answer: a claim beside a parked lane of other wire hops
+ * would get the cap's -ENOSPC (with a line about AMD's routers) before the back end's -EBUSY, so that the REMAKE claim,
+ * which tears that parked lane down on -EBUSY (remakeParked), and the first-free walk, which goes on to the next wire
+ * hop on -EBUSY (ringClaimTry), would both stop there. test_mac_ring's t_lanes_max */
+int lcore_lanes_max = 0;
+/* keep_alone (keep_one across owners): the Linux default, 1; inert here, where keep_one acts nowhere (lcore_keep_one 0,
+ * and no position keeps lanes but by RTBM_CLAIM_KEEP) */
+int lcore_keep_alone = 1;
+/* keep_one_grace_ms: how long a drained lane released by its owner stays a sink at a position that keeps no lane
+ * (the core's LCORE_GO_UNKEPT: a Mac position, keep_paths false, unless the claim asked RTBM_CLAIM_KEEP), so that what
+ * the peer still sends is taken instead of waiting at the peer for a receive descriptor; a claim during it gets a
+ * fresh lane. The Linux default, and the same bound as kernel-mediated mode's grace (RTBM_RELEASE_GRACE_MS, kmed.c),
+ * so that both modes of the extension, and both ends of a cable, wait alike (NOTES.md section 7) */
+unsigned int lcore_keep_one_grace_ms = RTBM_RELEASE_GRACE_MS;
+static_assert(RTBM_RELEASE_GRACE_MS == LCORE_KEEP_ONE_GRACE_MS, "ring mode's grace and kernel-mediated mode's differ");
+/* R1's tie-break (two ends that may both not send a lane's first frame): the Linux defaults. Inert on a Mac: a Mac
+ * may send first, and its back end gives the core no peer_listens */
+unsigned int lcore_tiebreak = 1;
+unsigned int lcore_tiebreak_ms = LCORE_TIEBREAK_MS;
 
 /* the core's own status page of a lane: kernel only, never mapped to a process */
 void *lcore_env_page_alloc(void)
@@ -381,21 +405,32 @@ OSDefineMetaClassAndStructors(ai_maurienne_rdma_anywhere_tb_Client, IOUserClient
 
 /* ---- start --------------------------------------------------------------------------------------------- */
 
-bool rtbm_lane::systemKnown()
-{
-	unsigned int i;
-	bool allow;
+/* The start's check (kmed.h): attach on every system by default; on one not in rtbm_tried_on, one line asking for a
+ * report (once per load of the module: every service of every cable starts here; each one's "attached" line says
+ * it too), and fUntested (INFO's RTBM_INFO_UNTESTED_SYSTEM, the registry's RTBM_PROP_UNTESTED); the personality's
+ * RTBM_PROP_REFUSE_UNTESTED refuses there. */
+static volatile UInt32 rtbm_untested_said;
 
-	for (i = 0; i < sizeof(rtbm_tried_on) / sizeof(rtbm_tried_on[0]); i++)
-		if (version_major == rtbm_tried_on[i].major && version_minor == rtbm_tried_on[i].minor &&
-		    version_revision == rtbm_tried_on[i].revision)
-			return true;
-	allow = bool_prop(getProperty(RTBM_PROP_ALLOW_UNTESTED));
-	RTBM_LOG("this system is Darwin %d.%d.%d; this extension was tried on Darwin %d.%d.%d (%s) only: %s", version_major,
-		 version_minor, version_revision, rtbm_tried_on[0].major, rtbm_tried_on[0].minor, rtbm_tried_on[0].revision,
-		 rtbm_tried_on[0].system, allow ? "attaching all the same (\"" RTBM_PROP_ALLOW_UNTESTED "\" is set)" :
-						   "not attaching");
-	return allow;
+bool rtbm_lane::systemCheck()
+{
+	bool refuse = bool_prop(getProperty(RTBM_PROP_REFUSE_UNTESTED));
+	uint32_t maj = (uint32_t)version_major, mnr = (uint32_t)version_minor, rev = (uint32_t)version_revision;
+	uint32_t v = rtbm_system_check(maj, mnr, rev, refuse), mmaj = 0, mmin = 0;
+	const struct rtbm_tried *t = &rtbm_tried_on[rtbm_tried_n - 1];     /* the table's latest system */
+	char sys[24];
+
+	if (rtbm_macos_of(maj, mnr, &mmaj, &mmin))
+		snprintf(sys, sizeof(sys), "macOS %u.%u", mmaj, mmin);
+	else
+		snprintf(sys, sizeof(sys), "macOS (not named)");
+	fUntested = (v & RTBM_SYS_UNTESTED) != 0;
+	if (fUntested && !(v & RTBM_SYS_ATTACH))
+		RTBM_LOG("untested %s (Darwin %u.%u.%u): not attaching, as \"" RTBM_PROP_REFUSE_UNTESTED "\" asks; tried on %u systems, the latest %s %s (Darwin %u.%u.%u) on a %s",
+			 sys, maj, mnr, rev, rtbm_tried_n, t->system, t->build, t->major, t->minor, t->revision, t->machine);
+	else if (fUntested && OSCompareAndSwap(0, 1, &rtbm_untested_said))
+		RTBM_LOG("untested %s (Darwin %u.%u.%u; the macOS version is named from it): please report the result (the Mac's model, the macOS version and build, this extension's version " RTBM_VERSION ", what ran); tried on %u systems, the latest %s %s (Darwin %u.%u.%u) on a %s; attaching",
+			 sys, maj, mnr, rev, rtbm_tried_n, t->system, t->build, t->major, t->minor, t->revision, t->machine);
+	return (v & RTBM_SYS_ATTACH) != 0;
 }
 
 bool rtbm_lane::findTopology()
@@ -429,6 +464,17 @@ void rtbm_lane::readPersonality()
 	fTrustCeiling = rtbm_trust_ceiling(t != nullptr, t ? t->unsigned64BitValue() : 0);
 	fRouterSwitch = bool_prop(getProperty(RTBM_PROP_ROUTER)) ? 1 : 0;
 	fRegLimitMB = l ? l->unsigned32BitValue() : 0;
+	/* the administrator's group of claimers: a 32-bit number, or nothing. Present but anything else (a string,
+	 * a name, a number above 32 bits) closes the claim to administrators rather than opening it to all (the start
+	 * line says so) */
+	{
+		OSObject *go = getProperty(RTBM_PROP_GROUP);
+		OSNumber *g = OSDynamicCast(OSNumber, go);
+		int r = rtbm_group_read(go != nullptr, g != nullptr, g ? g->unsigned64BitValue() : 0, &fGroup);
+
+		fGroupSet = r != 0;
+		fGroupOk = r > 0;
+	}
 }
 
 void rtbm_lane::cacheTopology()
@@ -451,7 +497,7 @@ bool rtbm_lane::start(IOService *provider)
 {
 	struct lcore_ctl *ctl;
 
-	if (!systemKnown())
+	if (!systemCheck())
 		return false;
 	if (!IOService::start(provider))
 		return false;
@@ -544,10 +590,22 @@ bool rtbm_lane::start(IOService *provider)
 	setProperty(RTBM_PROP_LANE_PORT, (unsigned long long)fLanePortNo, 32);
 	setProperty(RTBM_PROP_NHI_PORT, (unsigned long long)fNHIPortNo, 32);
 	setProperty(RTBM_PROP_ROUTE, (unsigned long long)fRouteString, 64);
+	setProperty(RTBM_PROP_UNTESTED, (unsigned long long)(fUntested ? 1 : 0), 32);
 	publish();
 	/* "rdmany_tb Channel" and the three interface 4 properties come with the personality and stay as they are */
-	RTBM_LOG("attached (" RTBM_VERSION ", channel %u): lane port %u, host interface port %u, link speed %u, max hop id %u, host interface max credits %u, trust ceiling %u, router access %u",
-		 fChannel, fLanePortNo, fNHIPortNo, fLinkSpeed, fMaxHop, fNHIMaxCredits, fTrustCeiling, fRouterSwitch);
+	{
+		char who[48];
+
+		if (fGroupSet && fGroupOk)
+			snprintf(who, sizeof(who), "administrators and group %u", fGroup);
+		else if (fGroupSet)
+			snprintf(who, sizeof(who), "administrators only (bad group)");
+		else
+			snprintf(who, sizeof(who), "any user");
+		RTBM_LOG("attached (" RTBM_VERSION ", channel %u): lane port %u, host interface port %u, link speed %u, max hop id %u, host interface max credits %u, trust ceiling %u, router access %u, claims by %s%s",
+			 fChannel, fLanePortNo, fNHIPortNo, fLinkSpeed, fMaxHop, fNHIMaxCredits, fTrustCeiling, fRouterSwitch,
+			 who, fUntested ? ", on an untested system (please report the result)" : "");
+	}
 	registerService();
 	return true;
 }
@@ -629,13 +687,13 @@ bool rtbm_lane::willTerminate(IOService *provider, IOOptionBits options)
  * What this thread waits for on another thread that may be inside a call into the family is bounded, and
  * past each bound the work is left to that thread instead of waited for (the bounds keep N-1 closed: the
  * termination thread always goes on; the waits keep T-1 closed: unless a thread is stuck, the family calls
- * for a parked lane end inside stop(), as at 0.3.0):
+ * for a parked lane end inside stop(), the shape measured on the bench):
  * - a janitor pass inside the link core's slow work (which may stop a parked lane's rings and deactivate
  *   its paths, under the position's lock): polled up to RTBM_DETACH_WAIT_MS, then the position's end is
  *   left to that pass, which does it when the core returns;
  * - the first acquisition of our gate (runOp once terminating): up to RTBM_TERM_GATE_MS, then the service
  *   keeps itself and gives up what needs the gate. Not bounded: taking the gate again after a commandSleep
- *   inside stop()'s own teardown (OP_TD_BEGIN, OP_TD_WAIT: 0.3.0's measured shape; no other thread runs a
+ *   inside stop()'s own teardown (OP_TD_BEGIN, OP_TD_WAIT: the shape measured on the bench; no other thread runs a
  *   teardown then), and OP_TD_BEGIN's wait for fBusy (set only by a claim in flight, which the lane's
  *   stop() never meets);
  * - a kernel-mediated teardown on another thread, the janitor's included: polled from outside the gate (a
@@ -653,7 +711,7 @@ void rtbm_lane::stop(IOService *provider)
 	RTBM_LOG("channel %u, lane port %u: the link went: link_alive cleared, register maps removed; the lanes end",
 		 fChannel, fLanePortNo);
 	/* fTerminating is set: a pass that has not entered the core will not enter it now. One inside it is
-	 * waited for, as 0.3.0's stop() finished this work itself, but at most RTBM_DETACH_WAIT_MS: it may be
+	 * waited for, as if stop() did this work itself, but at most RTBM_DETACH_WAIT_MS: it may be
 	 * inside a call into the family that waits for the gate this thread holds. Only past the bound is the
 	 * position's end handed to it (it runs that when the core returns). */
 	if (fJanLock) {
@@ -713,8 +771,8 @@ void rtbm_lane::stop(IOService *provider)
 		c->releaseAll();
 		c->release();
 	}
-	/* A kernel-mediated teardown on another thread, the janitor's included, finishes first, as at 0.3.0's
-	 * stop(), but the wait is made from outside our gate: a gated read of its state, each one through the
+	/* A kernel-mediated teardown on another thread, the janitor's included, finishes first, as if this stop()
+	 * ran it, but the wait is made from outside our gate: a gated read of its state, each one through the
 	 * bounded try (runOp once terminating), with 1 ms between reads, for at most RTBM_DETACH_WAIT_MS. This
 	 * thread never sleeps on our gate here, so it never has to take it back from a thread (the janitor's
 	 * tdFreeL releases family objects under it) that may wait for the gate this thread holds. Past the
@@ -935,6 +993,8 @@ IOReturn rtbm_lane::gatedOp(OSObject *o, void *op, void *a, void *b, void *c)
 		*(bool *)b = s->fJanTear;
 		return kIOReturnSuccess;
 	case OP_ACT_FAIL:
+		/* the claim's posting burst ends here when it fails before OP_START_RINGS */
+		s->probeEnd();
 		s->fBusy = false;
 		s->fGate->commandWakeup(&s->fBusy);
 		return kIOReturnSuccess;
@@ -948,22 +1008,42 @@ IOReturn rtbm_lane::gatedOp(OSObject *o, void *op, void *a, void *b, void *c)
 			     kmed_teardown_take(&s->fK);
 		s->kmedStatusL();
 		return kIOReturnSuccess;
-	case OP_K_RELEASE:
-		act = kmed_release(&s->fK, (uint32_t *)a);
+	case OP_K_RELEASE: {
+		struct kmed_bufs kb;
+
+		act = kmed_release(&s->fK, now_ns() / 1000000ull, (uint32_t *)a);
+		/* H4: parked (over frames pending, kept, or for the release's grace), the lane changes hands later with
+		 * its buffers: what the owner that left sent and received goes now, the slots its commands still hold
+		 * at their completions (kmed.h) */
+		if ((act == KMED_ACT_PARK || act == KMED_ACT_GRACE) && s->kmedBufs(&kb))
+			kmed_park_clear(&s->fK, &kb);
+		if (act == KMED_ACT_PARK || act == KMED_ACT_GRACE)
+			s->fAdoptWaitSaid = false;
 		*(bool *)b = (act == KMED_ACT_TEARDOWN || (act == KMED_ACT_NONE && kmed_teardown_due(&s->fK))) &&
 			     !s->asleep() && kmed_teardown_take(&s->fK);
 		*(uint32_t *)c = (uint32_t)act;
 		s->fEcho = false;
 		s->kmedStatusL();
 		return kIOReturnSuccess;
-	case OP_K_TICK:
-		act = kmed_tick(&s->fK, (uint32_t *)a);
+	}
+	case OP_K_TICK: {
+		uint32_t expired = s->fK.expired, out = s->fK.tx_out;
+		bool grace = s->fK.grace && !s->fK.stopping;
+
+		act = kmed_tick(&s->fK, now_ns() / 1000000ull, (uint32_t *)a);
+		if (s->fK.expired != expired)
+			RTBM_LOG("channel %u: the parked lane's %u transmit frames have not moved for %u ms: torn down over them, the next claim makes a fresh lane",
+				 s->fChannel, out, RTBM_PARK_TEARDOWN_MS);
+		else if (grace && act == KMED_ACT_TEARDOWN)
+			RTBM_LOG("channel %u: the released lane's grace (%u ms as a sink) has passed: torn down; %llu frames given back unread while parked since the service started",
+				 s->fChannel, RTBM_RELEASE_GRACE_MS, (unsigned long long)s->fK.sunk);
 		*(bool *)b = (act == KMED_ACT_TEARDOWN || (act == KMED_ACT_NONE && kmed_teardown_due(&s->fK))) &&
 			     !s->asleep() && !s->fTerminating && kmed_teardown_take(&s->fK);
 		if (*(bool *)b)
 			s->fJanTear = true;
 		s->kmedStatusL();
 		return kIOReturnSuccess;
+	}
 	case OP_K_TAKE_JAN:
 		/* the wake's work, on the janitor's thread; once termination began stop() takes it instead */
 		if (s->fTerminating || !kmed_teardown_due(&s->fK) || !kmed_teardown_take(&s->fK))
@@ -1020,9 +1100,13 @@ IOReturn rtbm_lane::gatedOp(OSObject *o, void *op, void *a, void *b, void *c)
 			return kIOReturnBusy;
 		s->fBusy = true;
 		return kIOReturnSuccess;
+	case OP_K_POST_EARLY:
+		return s->postEarlyL();
 	case OP_START_RINGS: {
 		IOReturn r = s->startRingsL();
 
+		/* the claim's posting burst is over, whatever its result */
+		s->probeEnd();
 		s->fBusy = false;
 		s->fGate->commandWakeup(&s->fBusy);
 		return r;
@@ -1054,6 +1138,9 @@ IOReturn rtbm_lane::gatedOp(OSObject *o, void *op, void *a, void *b, void *c)
 		*md = nullptr;
 		if (!s->fRingsStarted || s->fK.stopping || s->asleep() || s->fTerminating)
 			return kIOReturnOffline;
+		/* H4 (the independent read): not on a lane that changed hands (kmed_desc_map_check) */
+		if (kmed_desc_map_check(&s->fK) != KMED_OK)
+			return rtbm_kmed_ret(kmed_desc_map_check(&s->fK));
 		if (type == RTBM_MEM_TX_DESC)
 			*md = tb_TransmitQueue_copyDescriptorMemory(s->fTxQ);
 		else if (type == RTBM_MEM_RX_DESC)
@@ -1091,6 +1178,13 @@ IOReturn rtbm_lane::kmedClaimL(const struct rtbm_claim *rq, uint32_t *kind_out)
 	if (fPairMode == RTBM_PAIR_RING)
 		return kIOReturnExclusiveAccess;        /* ring mode holds the ring pair */
 	res = kmed_claim(&fK, rq, &kind);
+	if (res == KMED_AGAIN && fK.state == RTBM_ST_PARKED && fK.tx_out && !fAdoptWaitSaid) {
+		/* H4: the lane is the claim's once the previous owner's frames have left (the library repeats a
+		 * Busy claim every 2 ms for 5 s: said once per park) */
+		fAdoptWaitSaid = true;
+		RTBM_LOG("channel %u: a claim of the parked lane waits for the previous owner's %u transmit frames to leave: answered Busy until then",
+			 fChannel, fK.tx_out);
+	}
 	if (res != KMED_OK)
 		return rtbm_kmed_ret(res);
 	switch (kind) {
@@ -1104,7 +1198,14 @@ IOReturn rtbm_lane::kmedClaimL(const struct rtbm_claim *rq, uint32_t *kind_out)
 			return kIOReturnExclusiveAccess;
 		}
 		break;
-	case KMED_CLAIM_ADOPTED:
+	case KMED_CLAIM_ADOPTED: {
+		struct kmed_bufs kb;
+
+		/* H4: nothing of the previous owner is outstanding (kmed_claim waited for it): its transmit
+		 * buffer and its frames' words in the page go, before the new owner can map either */
+		if (kmedBufs(&kb))
+			kmed_adopt_clear(&fK, &kb);
+		fAdoptWaitSaid = false;
 		/* the new owner's page: an adopted lane keeps its counters and its receive log's position (the
 		 * library starts from them) */
 		statusFresh(RTBM_MODE_KMED, rq->flags, false);
@@ -1112,6 +1213,7 @@ IOReturn rtbm_lane::kmedClaimL(const struct rtbm_claim *rq, uint32_t *kind_out)
 		fEcho = false;
 		fEchoFrames = 1;
 		break;
+	}
 	case KMED_CLAIM_TEARDOWN_FIRST:
 		kmed_teardown_take(&fK);
 		break;
@@ -1162,11 +1264,15 @@ IOReturn rtbm_lane::setupL(const struct rtbm_claim *rq)
 
 	fTxBuf = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, RTBM_TX_BYTES, 16384);
 	fRxBuf = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, RTBM_RX_BYTES, 16384);
-	if (!fTxBuf || !fRxBuf) {
+	if (!fTxBuf || !fRxBuf || !fTxBuf->getBytesNoCopy() || !fRxBuf->getBytesNoCopy()) {
 		OSSafeReleaseNULL(fTxBuf);
 		OSSafeReleaseNULL(fRxBuf);
 		return kIOReturnNoMemory;
 	}
+	/* zeroed here, whatever the allocator gives: the owner maps them, and whether this allocation always
+	 * comes zero-filled is not something these sources establish */
+	bzero(fTxBuf->getBytesNoCopy(), RTBM_TX_BYTES);
+	bzero(fRxBuf->getBytesNoCopy(), RTBM_RX_BYTES);
 	statusFresh(RTBM_MODE_KMED, rq->flags, true);       /* a fresh lane's counters start at 0 */
 
 	/* transmit ring: raw mode off, the claim's flags, frame-ring type, 4 KiB frames */
@@ -1331,15 +1437,33 @@ IOReturn rtbm_lane::openRxL()
 	return kIOReturnSuccess;
 }
 
-/* Program the router (synchronous, outside our gate: the family's synchronous calls sleep until the
- * configuration is written), then start the rings and post the receive commands under the gate. fBusy keeps
- * a teardown from freeing the paths meanwhile. */
+/* The claim's order (as ring mode's): under the gate the rings started and every receive command
+ * but the last posted (OP_K_POST_EARLY); outside it the router programmed (synchronous: the family's synchronous calls
+ * sleep until the configuration is written; receive path, then transmit path); under the gate again the last command
+ * posted, SETUP ended, the commands held meanwhile posted again (OP_START_RINGS). No frame can land before the paths,
+ * so none is filled while the bulk of the commands is posted. The last command goes after the paths because its post
+ * is expected to make the controller send the receive ring's credit grant (end-to-end flow control) on this end's
+ * transmit path, now active: the USB4 host interface grants credits as descriptors are added, but whether the
+ * family's submit adds the descriptor at once (rather than later, or in batches) is not observed. What the bench must
+ * measure: the time from a fresh kernel-mediated claim (e2e 3, the peer up and sending first) to its first exchange,
+ * against the paths-first order's; a wait near a credit-resend period (milliseconds to a second) would say the grant was lost. The
+ * fallback: a queue's start refused before the paths (any code), a receive submit refused then (any code but no
+ * memory, no resources or a bad argument), or a command given
+ * back before them: the paths first, then the rest (postEarlyL). fBusy keeps a teardown from freeing the
+ * queues, commands and paths meanwhile; completions of frames that land once the paths are up run on the work loop
+ * while this thread is outside the gate, and are held by kmed (the lane is still SETUP and posting). Every way out
+ * that is not a success goes through OP_ACT_FAIL, which clears fBusy and the probe whatever OP_START_RINGS could do
+ * (it is not reached once the service is detached or leaked: the independent read's finding 5). */
 IOReturn rtbm_lane::doActivate()
 {
 	IOReturn r = runOp(OP_ACT_BEGIN);
 
 	if (r != kIOReturnSuccess)
 		return r;
+	if ((r = runOp(OP_K_POST_EARLY)) != kIOReturnSuccess) {
+		runOp(OP_ACT_FAIL);
+		return r;
+	}
 	if (!fRxActive) {
 		if ((r = tb_Path_activateSynchronous(fRxPath)) != kIOReturnSuccess) {
 			RTBM_LOG("channel %u: rx path activate 0x%x", fChannel, r);
@@ -1356,45 +1480,163 @@ IOReturn rtbm_lane::doActivate()
 		}
 		fTxActive = true;
 	}
-	return runOp(OP_START_RINGS);
+	if ((r = runOp(OP_START_RINGS)) != kIOReturnSuccess)
+		runOp(OP_ACT_FAIL);     /* idempotent: OP_START_RINGS cleared both when it ran */
+	return r;
 }
 
-/* Gated. The rings started, every receive command posted, then kmed's QUIET (or HEARD), then the commands held
- * meanwhile posted again. A peer already sending fills the first commands while the later ones are posted;
- * their completions may run inside the family's submit, on this thread under our recursive gate, or after this
- * operation (0.4.0 dropped those that ran inside: 0.4.1's fix). kmed decides what is posted: rxDone logs a
- * completion that runs inside and leaves its command held (LOG_HOLD); this loop posts every command never posted
- * (kmed_rx_next), SETUP ends (kmed_rings_started), then the held ones go back (kmed_rx_tail), each counted before
- * its submit. A completion inside one of those last submits is an ordinary one, as in the steady state, so the
- * claim always ends (0.4.1 posted the held ones first and could be kept in SETUP by a peer that filled a
- * descriptor in every submit). Between a sleep notice and its wake, and once the link's end began, nothing more
- * is submitted: during the posting the claim then fails and its lane is torn down by the usual rules; after it
- * (SETUP over, the lane the claimer's) the claim stands with the held commands left out, and the lane ends at
- * the wake or at the service's stop as any lane present then. */
-IOReturn rtbm_lane::startRingsL()
+/* Before the lane's paths are active: a refused queue start takes the fallback (the paths first, then the start:
+ * the paths-first order, which re-submits nothing) whatever its code. A refused receive submit takes it unless its code says
+ * the command itself or the system is at fault, which activating the paths cannot cure: no memory, no resources, a
+ * bad argument (the claim then fails, the log naming the code). Any other code, the family's generic error and a code
+ * not known included, takes the fallback and the command is handed out again after the paths (NOTES.md 6). */
+static bool rtbm_submit_curable(IOReturn r)
 {
+	/* compared as 32-bit words (the codes' type and sign are the SDK's; no switch over them) */
+	static const uint32_t never[] = {
+		(uint32_t)kIOReturnNoMemory, (uint32_t)kIOReturnNoResources, (uint32_t)kIOReturnBadArgument,
+	};
+
+	for (uint32_t i = 0; i < sizeof(never) / sizeof(never[0]); i++)
+		if ((uint32_t)r == never[i])
+			return false;
+	return true;
+}
+
+/* Gated, under fBusy. The queues not started yet, receive first. The family's answer of the first that refuses;
+ * `what` names it for the log. */
+IOReturn rtbm_lane::queuesStartL(const char **what)
+{
+	IOReturn r;
+
+	if (!fRxStarted) {
+		if ((r = tb_ReceiveQueue_start(fRxQ)) != kIOReturnSuccess) {
+			*what = "receive queue's start";
+			return r;
+		}
+		fRxStarted = true;
+	}
+	if (!fTxStarted) {
+		if ((r = tb_TransmitQueue_start(fTxQ)) != kIOReturnSuccess) {
+			*what = "transmit queue's start";
+			return r;
+		}
+		fTxStarted = true;
+	}
+	fRingsStarted = true;
+	return kIOReturnSuccess;
+}
+
+/* Gated, under fBusy: before the paths, the queues started and every receive command but the last posted.
+ * No frame can land yet, so no command is filled meanwhile and no completion is legitimate. The probe is on from
+ * here to the end of OP_START_RINGS (the claim's posting burst). The fallback, said once in the log with the family's
+ * code and in INFO's RTBM_INFO_PATHS_FIRST (kmed's paths_first): the paths are activated first (doActivate goes on as
+ * usual) and OP_START_RINGS starts what is not started and posts the commands left with the paths up, a posting
+ * whose held commands keep every frame that lands meanwhile. Taken when the family refuses a queue's start
+ * while no path is active whatever its code, or a receive submit while no path is active unless its code says no
+ * memory, no resources or a bad argument (rtbm_submit_curable; those fail the claim), and when it gave a command
+ * back before the paths (kmed_rx_early_back: such commands are held by kmed and go back after SETUP). A refused command is handed out again after the paths: an IOKit submit that answers an error has
+ * not taken the command, and the declarations header (AppleTBFamily.h) says only that the family calls a command's
+ * completion once per submitted command and, at a queue's stop, with an aborted status; the extension relies on that
+ * reading wherever a submit is refused (the count taken back, the command left out or handed out again).
+ * Last, kmed_paths_on: from here a completion may be a frame of the peer. */
+IOReturn rtbm_lane::postEarlyL()
+{
+	const char *what = "a";
 	enum kmed_res res;
 	uint32_t slot = 0;
 	IOReturn r;
 
-	if (fRingsStarted)
-		return kIOReturnSuccess;
 	if (fTerminating)
 		return kIOReturnNotAttached;
 	if (fK.stopping || fK.state != RTBM_ST_SETUP || asleep())
 		return kIOReturnOffline;
-	if ((r = tb_ReceiveQueue_start(fRxQ)) != kIOReturnSuccess) {
-		RTBM_LOG("channel %u: rx start 0x%x", fChannel, r);
-		return r;
+	if (fRingsStarted || fK.posting || fK.post_paths)
+		return kIOReturnBusy;
+	fProbeOn = true;
+	if ((r = queuesStartL(&what)) != kIOReturnSuccess) {
+		if (fRxActive || fTxActive || kmed_paths_first(&fK) != KMED_OK) {
+			RTBM_LOG("channel %u: kernel-mediated claim: the family refused the %s before the lane's paths were active (0x%x): the claim fails",
+				 fChannel, what, r);
+			return r;
+		}
+		RTBM_LOG("channel %u: kernel-mediated claim: the family refused the %s before the lane's paths were active (0x%x): the paths are activated first for this lane, then the queues started and every receive command posted with them up, the paths-first order (INFO's paths-first flag; frames of a peer already sending are logged and their commands posted again)",
+			 fChannel, what, r);
+		return rtbm_kmed_ret(kmed_paths_on(&fK));
 	}
-	fRxStarted = true;
-	if ((r = tb_TransmitQueue_start(fTxQ)) != kIOReturnSuccess) {
-		RTBM_LOG("channel %u: tx start 0x%x", fChannel, r);
-		return r;
-	}
-	fTxStarted = true;
-	fRingsStarted = true;
 	if ((res = kmed_rx_posting(&fK, fRxCmdN)) != KMED_OK)
+		return rtbm_kmed_ret(res);
+	for (;;) {
+		if (fTerminating || asleep()) {
+			fStatus->rx_outstanding = fK.rx_out;
+			return fTerminating ? kIOReturnNotAttached : kIOReturnOffline;
+		}
+		if (!kmed_rx_next(&fK, &slot))
+			break;
+		kmed_rx_posted(&fK, 1);
+		if ((r = rxSubmitL(slot)) != kIOReturnSuccess) {
+			kmed_rx_unposted(&fK);
+			if (!fRxActive && !fTxActive && rtbm_submit_curable(r) && kmed_rx_refused(&fK, slot) == KMED_OK) {
+				RTBM_LOG("channel %u: kernel-mediated claim: the family refused receive command %u before the lane's paths were active (0x%x): the paths are activated first for this lane, then the %u commands left posted with them up, the paths-first order (INFO's paths-first flag; the receive log is no longer vouched to count from descriptor 0)",
+					 fChannel, slot, r, fRxCmdN - slot);
+				break;
+			}
+			RTBM_LOG("channel %u: kernel-mediated claim: the family refused receive command %u (0x%x%s): the claim fails",
+				 fChannel, slot, r, fRxActive || fTxActive || rtbm_submit_curable(r) ? "" :
+				 ", before the paths, no memory, no resources or a bad argument: no fallback");
+			fStatus->rx_outstanding = fK.rx_out;
+			return r;
+		}
+	}
+	fStatus->rx_outstanding = fK.rx_out;
+	/* No completion is legitimate before the paths: a command given back meanwhile (whatever its status) is held by
+	 * kmed and goes back after SETUP; the claim takes the fallback's flag. A path active already here (never, in
+	 * doActivate's order) would leave nothing to fall back to: the claim fails. */
+	if (kmed_rx_early_back(&fK)) {
+		if (fRxActive || fTxActive || kmed_paths_first(&fK) != KMED_OK) {
+			RTBM_LOG("channel %u: kernel-mediated claim: the family gave back receive commands posted before the paths (%u of %u still with it, %u held): the claim fails",
+				 fChannel, fK.rx_out, fK.post_before, fK.post_back);
+			return kIOReturnIOError;
+		}
+		RTBM_LOG("channel %u: kernel-mediated claim: the family gave back %u of the %u receive commands posted before the lane's paths were active, %u held to be posted again after them (no frame can land before the paths): the paths are activated first for this lane, the posting goes on with them up (INFO's paths-first flag; the receive log is no longer vouched to count from descriptor 0)",
+			 fChannel, fK.post_before - fK.rx_out, fK.post_before, fK.post_back);
+	}
+	return rtbm_kmed_ret(kmed_paths_on(&fK));
+}
+
+/* Gated, under fBusy, the paths active (doActivate). The commands left posted (the last one; after the fallback
+ * every command not yet with the family, the queues started first if they were not), then kmed's QUIET (or HEARD),
+ * then the commands held meanwhile posted again. From the paths on a peer already sending fills the first
+ * commands; their completions run on the work loop while doActivate was outside the gate, or inside the family's
+ * submit, on this thread under our recursive gate, or after this operation; none is dropped. kmed decides what is
+ * posted: rxDone logs a completion during the posting and leaves its command held
+ * (LOG_HOLD); this loop posts every command never posted (kmed_rx_next), SETUP ends (kmed_rings_started), then the
+ * held ones go back (kmed_rx_tail), each counted before its submit. A completion inside one of those last submits is
+ * an ordinary one, as in the steady state, so the claim always ends (posting the held ones first, a claim could be
+ * kept in SETUP by a peer that filled a descriptor in every submit). Between a sleep notice and its wake, and once
+ * the link's end began, nothing more is submitted: during the posting the claim then fails and its lane is torn
+ * down by the usual rules; after it (SETUP over, the lane the claimer's) the claim stands with the held commands left
+ * out, and the lane ends at the wake or at the service's stop as any lane present then. */
+IOReturn rtbm_lane::startRingsL()
+{
+	const char *what = "a";
+	enum kmed_res res;
+	uint32_t slot = 0;
+	IOReturn r;
+
+	if (fTerminating)
+		return kIOReturnNotAttached;
+	if (fK.stopping || fK.state != RTBM_ST_SETUP || asleep())
+		return kIOReturnOffline;
+	/* kmed_paths_on was called at the end of the early posting, before the paths were activated */
+	if (!fK.post_paths)
+		return kIOReturnNotReady;
+	/* the fallback after a refused start: the queues start now, with their paths */
+	if (!fRingsStarted && (r = queuesStartL(&what)) != kIOReturnSuccess) {
+		RTBM_LOG("channel %u: %s with the lane's paths active: 0x%x", fChannel, what, r);
+		return r;
+	}
+	if (!fK.posting && (res = kmed_rx_posting(&fK, fRxCmdN)) != KMED_OK)
 		return rtbm_kmed_ret(res);
 	for (;;) {
 		if (fTerminating || asleep()) {
@@ -1429,9 +1671,16 @@ IOReturn rtbm_lane::startRingsL()
 		}
 	}
 	fStatus->rx_outstanding = fK.rx_out;
+	/* every command in rotation? (the independent read's finding 1) Those with the family and those still held (a sleep
+	 * notice or the link's end stopped the return) against the lane's; the rest were given back aborted after SETUP
+	 * or refused at their repost. Said once, with INFO's RTBM_INFO_RX_SHORT (kmed's rx_short) */
+	if (kmed_claim_end(&fK))
+		RTBM_LOG("channel %u: kernel-mediated claim: %u of its %u receive commands are out of rotation at its end (%llu reposts refused, the rest given back aborted after the posting): the lane runs with fewer (INFO's rx-short flag)",
+			 fChannel, fK.rx_short, fRxCmdN, (unsigned long long)fStatus->rx_repost_errors);
 	kmedStatusL();
-	RTBM_LOG("channel %u: active: rings started, %u receive commands posted, %u frames came in during the posting (%s), %u of their commands posted again after it, %u left held",
-		 fChannel, fRxCmdN, fK.post_frames, fK.state == RTBM_ST_HEARD ? "heard" : "quiet", fK.post_tail, fK.held_n);
+	RTBM_LOG("channel %u: active: rings started, %u receive commands posted, %u of them before the paths%s, %u given back by the family with no frame and posted again, %u frames came in during the posting (%s), %u commands posted again after it, %u left held",
+		 fChannel, fRxCmdN, fK.post_before, fK.paths_first ? " (paths first)" : "", fK.post_back, fK.post_frames,
+		 fK.state == RTBM_ST_HEARD ? "heard" : "quiet", fK.post_tail, fK.held_n);
 	return kIOReturnSuccess;
 }
 
@@ -1450,7 +1699,8 @@ IOReturn rtbm_lane::kmedClaim(rtbm_client *c, const struct rtbm_claim *rq, struc
 			return r;
 		if (kind != KMED_CLAIM_TEARDOWN_FIRST)
 			break;
-		/* a parked lane of another geometry has drained: it goes first, then the claim again */
+		/* a parked lane of another geometry has drained, or a lane is in its release's grace: it goes first,
+		 * then the claim again (a fresh lane) */
 		kmedTeardown();
 	}
 	if (kind == KMED_CLAIM_TEARDOWN_FIRST)
@@ -1489,7 +1739,7 @@ IOReturn rtbm_lane::kmedClaim(rtbm_client *c, const struct rtbm_claim *rq, struc
 	bzero(&i, sizeof(i));
 	runOp(OP_K_INFO, &i);
 	out->result = kind == KMED_CLAIM_ADOPTED ? RTBM_CLAIM_ADOPTED : RTBM_CLAIM_FRESH;
-	out->state = (rq->flags & RTBM_CLAIM_OLD) && i.state == RTBM_ST_QUIET ? RTBM_ST_HEARD : i.state;
+	out->state = (rq->flags & RTBM_CLAIM_EAGER) && i.state == RTBM_ST_QUIET ? RTBM_ST_HEARD : i.state;
 	out->hop_out = i.tx_wire_hop;
 	out->hop_in = i.peer_wire_hop;
 	out->tx_ring = i.tx_ring_hop;
@@ -1574,8 +1824,16 @@ void rtbm_lane::txDone(void *target, void *param, int status, IOThunderboltTrans
 	uint32_t i = (uint32_t)(uintptr_t)param;
 	struct rtbm_status *st = s->fStatus;
 
-	if (i < RTBM_TX_SLOTS && s->fTxCmd[i] == cmd)
+	if (i < RTBM_TX_SLOTS && s->fTxCmd[i] == cmd) {
 		s->fTxBusy[i] = 0;
+		/* H4: a frame of an owner that left, which the park could not zero under its command */
+		if (s->fK.clear_n) {
+			struct kmed_bufs kb;
+
+			if (s->kmedBufs(&kb))
+				kmed_done_clear(&s->fK, &kb, 1, i);
+		}
+	}
 	kmed_tx_done(&s->fK);
 	st->tx_outstanding = st->tx_pending = s->fK.tx_out;
 	if (status) {
@@ -1593,8 +1851,16 @@ void rtbm_lane::echoDone(void *target, void *param, int status, IOThunderboltTra
 	uint32_t i = (uint32_t)(uintptr_t)param;
 	struct rtbm_status *st = s->fStatus;
 
-	if (i < RTBM_RX_SLOTS && s->fEchoCmd[i] == cmd)
+	if (i < RTBM_RX_SLOTS && s->fEchoCmd[i] == cmd) {
 		s->fEchoBusy[i] = 0;
+		/* H4: the receive slot this echo read, at a park: zeroed now (kmed.h says what may race it) */
+		if (s->fK.clear_n) {
+			struct kmed_bufs kb;
+
+			if (s->kmedBufs(&kb))
+				kmed_done_clear(&s->fK, &kb, 0, i);
+		}
+	}
 	kmed_tx_done(&s->fK);
 	st->tx_outstanding = st->tx_pending = s->fK.tx_out;
 	if (status) {
@@ -1606,26 +1872,37 @@ void rtbm_lane::echoDone(void *target, void *param, int status, IOThunderboltTra
 	s->wakeIfDrained();
 }
 
-/* Gated. One of our receive submits, marked for the probe: a completion that runs inside it, on this thread, is
- * counted (rx_cb_in_submit) with the nesting depth. */
+/* Gated. One of our receive submits. During a claim's posting burst (fProbeOn) it is marked for the probe: a
+ * completion that runs inside it, on this thread, is counted (rx_cb_in_submit) with the nesting depth. Outside
+ * one, nothing but the submit (the steady state pays one branch on a local here). fProbeOn is read once:
+ * the claim sets and clears it under the gate on its own thread, never while one of its submits is in progress,
+ * so a marked submit is always unmarked. */
 IOReturn rtbm_lane::rxSubmitL(uint32_t slot)
 {
-	thread_t prev = fRxSubThread;
+	thread_t prev = nullptr;
+	bool mark = fProbeOn;
 	IOReturn r;
 
-	fRxSubThread = current_thread();
-	fRxSubDepth++;
+	if (mark) {
+		prev = fRxSubThread;
+		fRxSubThread = current_thread();
+		fRxSubDepth++;
+	}
 	r = tb_ReceiveQueue_submit(fRxQ, fRxCmd[slot]);
-	fRxSubDepth--;
-	fRxSubThread = fRxSubDepth ? prev : nullptr;
+	if (mark) {
+		fRxSubDepth--;
+		fRxSubThread = fRxSubDepth ? prev : nullptr;
+	}
 	return r;
 }
 
-/* The probe of the open question (NOTES.md 6): where this receive completion runs. Called first in rxDone, before
- * kmed is told (the posting's state is read as the completion found it). */
+/* The probe of the question answered on the bench (NOTES.md 6): where a receive completion runs.
+ * Called from rxDone only during a kernel-mediated claim's posting burst (fProbeOn: from the early posting
+ * to the return of the commands held meanwhile; the measured completions inside our submit all came then), before
+ * kmed is told (the posting's state is read as the completion found it). No store to the status page here: the
+ * counts reach it once, at the end of the burst (probeEnd), and at each claim (statusFresh). */
 void rtbm_lane::probeRx()
 {
-	fProbeAll++;
 	if (fRxSubDepth && fRxSubThread == current_thread()) {
 		fProbeInSubmit++;
 		if (fRxSubDepth > fProbeDepthMax)
@@ -1637,6 +1914,13 @@ void rtbm_lane::probeRx()
 		fProbeUngated++;
 	if (fWorkLoop && !fWorkLoop->onThread())
 		fProbeOffLoop++;
+}
+
+/* Gated: the claim's posting burst is over (OP_START_RINGS returned, or the claim failed before it: OP_ACT_FAIL).
+ * The probe goes quiet and its counts reach the page, once. */
+void rtbm_lane::probeEnd()
+{
+	fProbeOn = false;
 	probeToPage();
 }
 
@@ -1650,7 +1934,7 @@ void rtbm_lane::probeToPage()
 	fStatus->rx_cb_posting = fProbePosting;
 	fStatus->rx_cb_ungated = fProbeUngated;
 	fStatus->rx_cb_off_loop = fProbeOffLoop;
-	fStatus->probe = 1;
+	fStatus->probe = RTBM_PROBE_CLAIMS;
 }
 
 void rtbm_lane::rxDone(void *target, void *param, int status, IOThunderboltReceiveCommand *cmd)
@@ -1661,9 +1945,13 @@ void rtbm_lane::rxDone(void *target, void *param, int status, IOThunderboltRecei
 	enum kmed_rxc how;
 	enum kmed_rx act;
 
-	s->probeRx();
+	/* the probe: in the steady state one increment of a word of this object (beside fK, which kmed_rx_done writes
+	 * anyway: no page store, no barrier, no call) and one branch; the rest only during a claim's posting burst */
+	s->fProbeAll++;
+	if (s->fProbeOn)
+		s->probeRx();
 	if (slot >= RTBM_RX_SLOTS || s->fRxCmd[slot] != cmd) {     /* not one of ours: count it, touch nothing */
-		kmed_rx_done(&s->fK, KMED_RXC_ABORTED, 0);
+		kmed_rx_done(&s->fK, KMED_RXC_ABORTED, RTBM_RX_SLOTS);      /* no slot: never held (kmed holds slots < post_n) */
 		st->rx_errors++;
 		st->rx_outstanding = st->rx_pending = s->fK.rx_out;
 		st->log_from_start = s->fK.log_from_start;
@@ -1686,6 +1974,17 @@ void rtbm_lane::rxDone(void *target, void *param, int status, IOThunderboltRecei
 		/* a DROP clears log_from_start (kmed) without a change of state: the page follows (finding 5) */
 		st->log_from_start = s->fK.log_from_start;
 		s->wakeIfDrained();
+		return;
+	}
+	if (act == KMED_RX_HOLD) {
+		/* the claim's posting: a command given back with no frame (before the paths, or aborted). kmed holds it
+		 * and the claim posts it again after SETUP; nothing logged, no submit from here */
+		if (how == KMED_RXC_ABORTED)
+			st->rx_aborted++;
+		else if (status)
+			st->rx_errors++;
+		st->rx_outstanding = st->rx_pending = s->fK.rx_out;
+		st->log_from_start = s->fK.log_from_start;
 		return;
 	}
 	if (act == KMED_RX_LOG || act == KMED_RX_LOG_HOLD) {
@@ -1746,7 +2045,14 @@ void rtbm_lane::rxDone(void *target, void *param, int status, IOThunderboltRecei
 	}
 	/* LOG and SINK: the receive command is posted again from its own completion, with no setter in between
 	 * (while the lane is parked this is the sink: what arrives is given back unread). Counted before the submit,
-	 * which may run completions inside it. */
+	 * which may run completions inside it. H4: the sink zeroes the slot first, while no command holds it,
+	 * so that a frame that came for nobody is not left for the lane's next owner */
+	if (act == KMED_RX_SINK) {
+		struct kmed_bufs kb;
+
+		if (s->kmedBufs(&kb))
+			kmed_sink_clear(&kb, slot);
+	}
 	kmed_rx_posted(&s->fK, 1);
 	IOReturn r = s->rxSubmitL(slot);
 	if (r != kIOReturnSuccess) {
@@ -1903,7 +2209,7 @@ void rtbm_lane::kmedTeardown()
 	}
 	/* 5. release the commands, the queues, the paths, the buffers */
 	runOp(OP_TD_FREE);
-	RTBM_LOG("channel %u: teardown done; receive completions since the service started: %u, %u inside our own submit (deepest %u), %u during a claim's posting, %u without our gate, %u off our work loop",
+	RTBM_LOG("channel %u: teardown done; receive completions since the service started: %u; of those during the claims' posting bursts (the only ones looked at): %u inside our own submit (deepest %u), %u while a claim posted, %u without our gate, %u off our work loop",
 		 fChannel, fProbeAll, fProbeInSubmit, fProbeDepthMax, fProbePosting, fProbeUngated, fProbeOffLoop);
 }
 
@@ -1922,6 +2228,20 @@ void rtbm_lane::kmedStatusL()
 		fStatus->state = RTBM_ST_LOST;
 		fStatus->reason = fTerminating ? RTBM_END_PEER : RTBM_END_HOST;
 	}
+}
+
+/* Gated. The lane's buffers and the page as kmed's clearing of a previous owner's data sees them (kmed.h); false
+ * while the lane has no buffers (nothing to clear: a fresh set-up zeroes its own). */
+bool rtbm_lane::kmedBufs(struct kmed_bufs *b)
+{
+	if (!fTxBuf || !fRxBuf || !fStatus)
+		return false;
+	b->tx = (uint8_t *)fTxBuf->getBytesNoCopy();
+	b->rx = (uint8_t *)fRxBuf->getBytesNoCopy();
+	b->tx_busy = fTxBusy;
+	b->echo_busy = fEchoBusy;
+	b->page = fStatus;
+	return b->tx && b->rx && fTxBuf->getLength() >= RTBM_TX_BYTES && fRxBuf->getLength() >= RTBM_RX_BYTES;
 }
 
 void rtbm_lane::kmedInfoL(struct rtbm_info *i)
@@ -1950,13 +2270,15 @@ void rtbm_lane::kmedRelease(rtbm_client *c)
 	runOp(OP_K_RELEASE, &next, &take, &act);
 	if (take)
 		kmedTeardown();
-	else if (act == KMED_ACT_PARK)
+	else if (act == KMED_ACT_PARK || act == KMED_ACT_GRACE)
 		janitorArm(next);
 	c->fOwns = false;
 	c->fMode = 0;
 	c->fClaimFlags = 0;
 	RTBM_LOG("channel %u: kernel-mediated owner released: %s", fChannel,
-		 take ? "torn down" : act == KMED_ACT_PARK ? "parked, frames pending" : "nothing to do");
+		 take ? "torn down" : act == KMED_ACT_PARK ? "parked (frames pending, or kept)" :
+		 act == KMED_ACT_GRACE ? "parked as a sink for the release's grace (nothing pending), then torn down" :
+		 "nothing to do");
 	publish();
 }
 
@@ -2227,10 +2549,12 @@ int rtbm_lane::ringClaimTry(rtbm_client *c, const struct rtbm_claim *rq, bool no
 }
 
 /* RTBM_CLAIM_REMAKE when the parked lane is on other wire hops than those asked (the core's "never adopt"
- * only meets a lane on the wire hops asked): a parked lane nobody owns that has drained is taken down here,
- * then the claim is made again. Its pending count is read with no register access (a parked lane's
- * descriptors are the kernel's: the done marks); it cannot grow while nobody owns the lane. */
-bool rtbm_lane::remakeParked()
+ * only meets a lane on the wire hops asked), and (`grace`) any claim refused for room at a position that keeps no
+ * lane, whose parked lane is then the sink of the release's grace (the core's LCORE_GO_UNKEPT): a parked lane nobody
+ * owns that has drained is taken down here, then the claim is made again, so that no claim waits for the grace's
+ * end, whatever wire hops it asks. Its pending count is read with no register access (a parked lane's descriptors
+ * are the kernel's: the done marks); it cannot grow while nobody owns the lane. */
+bool rtbm_lane::remakeParked(bool grace)
 {
 	struct lcore_lane *ln;
 	struct rdmany_tb_lane_info li;
@@ -2252,17 +2576,80 @@ bool rtbm_lane::remakeParked()
 	bzero(&li, sizeof(li));
 	if (!ringSnap(nullptr, &li, &lost, core, false) || li.hop_out != ho || li.hop_in != hi || li.tx_pending)
 		return false;
-	/* -ENOENT: the janitor or an administrator removed it meanwhile; the pair is free all the same */
-	ret = lcore_teardown_parked(&fPos, ho, hi);
-	if (!ret)
+	/* -ENOENT: the janitor or an administrator removed it meanwhile; the pair is free all the same. In the grace,
+	 * lcore_end_sink: only a drained sink of the release's grace, refusing any other lane (-EBUSY: a kept one), torn
+	 * down as the grace's end does, with the core's own line and the release's reason */
+	ret = grace ? lcore_end_sink(&fPos, ho, hi) : lcore_teardown_parked(&fPos, ho, hi);
+	if (!ret && !grace)
 		RTBM_LOG("channel %u: a remake: the drained parked lane on wire hops %u out %u in was taken down first",
 			 fChannel, ho, hi);
 	return ret == 0 || ret == -ENOENT;
 }
 
+/* The janitor's pass, inside the core's window (fInCore), ring mode: the bound on a park whose frames do not
+ * leave, as kmed_tick keeps it in the other mode (RTBM_PARK_TEARDOWN_MS, kmed.h). The link core refuses a
+ * claim of a parked lane while transmit descriptors of its previous owner are pending (-EAGAIN, Busy: H4), and only
+ * the peer takes them: toward a peer that never does (no receive ring on that wire hop, its credits withheld) the lane
+ * would stay parked and every claim refused for good. The core's own janitor keeps no such bound (on Linux a teardown
+ * over pending descriptors can stop an AMD router's transmit side for good); a Mac tolerates one, as an administrator's
+ * TEARDOWN shows. So: the pending count of the parked lane nobody owns, its peer not gone, read with no register access
+ * (a parked lane's descriptors are the kernel's: their done marks); its clock starts at the first pass that sees it
+ * and starts again whenever the count falls (it cannot grow while nobody owns the lane), so a slow drain is not cut;
+ * past the bound, lcore_teardown_parked() (the core's TEARDOWN, which logs it as root's), under fClaimLock so that no
+ * claim adopts the lane in between. Returns the delay to the pass that must look again, or 0. */
+unsigned int rtbm_lane::ringParkBound()
+{
+	struct lcore_lane *ln;
+	uint64_t now = now_ns() / 1000000ull;
+	uint32_t id = 0, ho = 0, hi = 0, pending = 0;
+	bool found = false;
+	int ret;
+
+	IOLockLock(fClaimLock);
+	mutex_lock(&fPos.lock);
+	list_for_each_entry(ln, &fPos.lanes, node)
+		if (!ln->owner && ln->state == RDMANY_TB_ST_PARKED && !READ_ONCE(ln->lost)) {
+			found = true;
+			id = ln->id;
+			ho = ln->hop_out;
+			hi = ln->hop_in;
+			/* the count the claim's refusal goes by (the core's lcore_tx_pending: the index word, as the core's
+			 * janitor loads it for a parked lane), so that the bound and the wait it bounds never disagree */
+			mutex_lock(&ln->lock);
+			pending = lcore_tx_pending(ln);
+			mutex_unlock(&ln->lock);
+		}
+	mutex_unlock(&fPos.lock);
+	if (!found || !pending) {
+		fParkLane = 0;
+		IOLockUnlock(fClaimLock);
+		return 0;
+	}
+	if (fParkLane != id || pending < fParkPending) {
+		fParkLane = id;
+		fParkPending = pending;
+		fParkSince = now;
+		IOLockUnlock(fClaimLock);
+		return RTBM_PARK_TEARDOWN_MS;
+	}
+	if (now - fParkSince < RTBM_PARK_TEARDOWN_MS) {
+		IOLockUnlock(fClaimLock);
+		return (unsigned int)(RTBM_PARK_TEARDOWN_MS - (now - fParkSince));
+	}
+	RTBM_LOG("channel %u: the parked lane %u's %u transmit frames have not moved for %u ms: torn down over them, the next claim makes a fresh lane",
+		 fChannel, id, pending, RTBM_PARK_TEARDOWN_MS);
+	ret = lcore_teardown_parked(&fPos, ho, hi);
+	fParkLane = 0;
+	fParkExpired++;
+	IOLockUnlock(fClaimLock);
+	if (ret && ret != -ENOENT)
+		RTBM_LOG("channel %u: the parked lane's teardown at the bound answered %d", fChannel, ret);
+	return 0;
+}
+
 IOReturn rtbm_lane::ringClaim(rtbm_client *c, const struct rtbm_claim *rq, struct rtbm_claim_out *out)
 {
-	bool fresh = (rq->flags & RTBM_CLAIM_OLD) != 0;
+	bool fresh = (rq->flags & RTBM_CLAIM_EAGER) != 0;
 	bool noadopt = fresh || (rq->flags & RTBM_CLAIM_REMAKE);
 	IOReturn r;
 
@@ -2284,20 +2671,23 @@ IOReturn rtbm_lane::ringClaimL(rtbm_client *c, const struct rtbm_claim *rq, stru
 	struct rdmany_tb_lane_info li;
 	struct lcore_lane *ln = nullptr;
 	bool adopted = false, lost = false;
-	uint32_t oldFrom = 0, oldTo = 0, size, rxTail = 0, rxHead0 = 0;
+	uint32_t eagerFrom = 0, eagerTo = 0, size, rxTail = 0, rxHead0 = 0, reaped = 0;
 	unsigned long flags;
 	uint64_t core[4];
 	int ret;
 
 	ret = ringClaimTry(c, rq, noadopt, &ln, &adopted);
-	if (ret == -EBUSY && (rq->flags & RTBM_CLAIM_REMAKE) && remakeParked())
+	/* a claim refused for room: a remake's, or any at a position that keeps no lane (keep_paths is the previous
+	 * claim's RTBM_CLAIM_KEEP: false, its drained parked lane is the release's grace sink), takes that lane down */
+	if (ret == -EBUSY && ((rq->flags & RTBM_CLAIM_REMAKE) || !fPos.keep_paths) &&
+	    remakeParked(!(rq->flags & RTBM_CLAIM_REMAKE)))
 		ret = ringClaimTry(c, rq, noadopt, &ln, &adopted);
 	if (ret)
 		return rtbm_errno_ret(ret);
 	ln->front = c;
 	if (!adopted) {
-		/* interface 3's behaviour, asked by the claim: the process writes descriptors and index words from
-		 * the start (the ceiling is 2: rtbm_claim_check) */
+		/* the eager claim (RTBM_CLAIM_EAGER): the process writes descriptors and index words from the start
+		 * (the ceiling is 2: rtbm_claim_check) */
 		if (fresh && !(ret = lcore_unlock_early(ln, RDMANY_TB_UNLOCKED_DESC | RDMANY_TB_UNLOCKED_REGS)))
 			c->fUnlock |= RTBM_UNLOCKED_DESC | RTBM_UNLOCKED_REGS;
 		if (!ret)
@@ -2305,47 +2695,58 @@ IOReturn rtbm_lane::ringClaimL(rtbm_client *c, const struct rtbm_claim *rq, stru
 		size = ln->ring_size;
 		/* The kernel's posting writes the receive ring from the core's index (krx.head, 0 for a fresh lane): a
 		 * ring whose software index the family left elsewhere at its start would get descriptors the controller
-		 * does not look at. Refused, said once per claim; never seen. */
+		 * does not look at. Refused, said once per claim; never seen. -EIO: the claim answers IOError below,
+		 * which the library does not repeat (it repeats Busy only, tbk4_claim). */
 		if (!ret && !fresh) {
 			spin_lock_irqsave(&ln->bell, flags);
 			rxHead0 = ln->krx.head;
 			spin_unlock_irqrestore(&ln->bell, flags);
 			if (ln->rx_sw_start != rxHead0) {
-				RTBM_LOG("channel %u: lane %u: the receive ring's software index is %u after its start, the kernel's posting begins at %u: refused (a fresh ring is taken to start at its index 0)",
+				RTBM_LOG("channel %u: lane %u: the receive ring's software index is %u after its start, the kernel's posting begins at %u: refused (a fresh ring is taken to start at its index 0); the claim answers IOError, not to be repeated",
 					 fChannel, ln->id, ln->rx_sw_start, rxHead0);
 				ret = -EIO;
 			}
 		}
-		/* The receive descriptors before the paths (the core's R4; the back end activates the paths in
-		 * rings_start no longer), all but the last: by the kernel through the core; with the old behaviour,
+		/* The receive descriptors before the paths (the core's R4; the back end's rings_start activates no
+		 * path), all but the last: by the kernel through the core; with the eager claim,
 		 * whose process holds the descriptors from the start and could post none before this call returns,
 		 * written here as that process would write them, descriptor d at slot d from the index the rings
 		 * started at, and the index stored through the core (BELL's call). Then the paths. Then the last
 		 * descriptor: with end-to-end flow control the receive ring's credit grant goes out on this end's
 		 * transmit path, so a grant sent before the paths may be lost, and the peer, whose sends wait for
 		 * credits, would wait for the next one (every tE2ERate, up to 1 s, if this controller sends them); the
-		 * last post makes one on an active path. The answer gives the indexes the owner starts from: the old
-		 * behaviour's, which the library takes as they are (tbk4_ring_old); the kernel's, with the tail as it
-		 * was before that last post, so that frames come in between the paths and that post, which the post's
-		 * reap moves the kernel's tail past, are still the owner's to read. */
+		 * last post makes one on an active path. This order is the shell's alone: the link core's form of it
+		 * (rx_last_after_paths) stays off (its definition above says why), so that the controller is
+		 * shown a receive descriptor after the paths exactly once. The answer gives the indexes the owner
+		 * starts from: the eager claim's, which the library takes as they are (tbk4_ring_old); the kernel's,
+		 * with the tail at the ring's first descriptor, where the kernel's posting began (not the kernel's tail
+		 * before the last post, which is the same index unless the paths-first fallback ran), so that every
+		 * frame that came in since the paths, which the claim's own posts reap and move the kernel's tail past,
+		 * is the owner's to read: those between the paths and the last post (then the core may promote the lane
+		 * to HEARD in that post: a clean frame came in, the claim answers HEARD, as kernel-mediated mode does),
+		 * and, after the fallback, those that landed during the posting itself (left behind the answer, they
+		 * would leave the ring short by as many for the lane's life; they do not make the lane HEARD:
+		 * lcore_paths clears `heard`, the next frame does). */
 		if (!ret && !fresh)
 			ret = postRx(ln, 0, size - 2);
 		if (!ret && fresh) {
-			oldFrom = ln->rx_sw_start;
-			oldTo = (oldFrom + size - 1) % size;
-			ret = rtbm_hw_rx_fill(ln, oldFrom, size - 2) ?
-				lcore_kick(ln, RDMANY_TB_RING_RX, (oldFrom + size - 2) % size) : -ENETDOWN;
+			eagerFrom = ln->rx_sw_start;
+			eagerTo = (eagerFrom + size - 1) % size;
+			ret = rtbm_hw_rx_fill(ln, eagerFrom, size - 2) ?
+				lcore_kick(ln, RDMANY_TB_RING_RX, (eagerFrom + size - 2) % size) : -ENETDOWN;
 		}
 		if (!ret)
 			ret = lcore_paths(ln);
 		if (!ret && !fresh) {
+			/* frames the claim's own posts reaped before the paths were its (the fallback only): for the log */
 			spin_lock_irqsave(&ln->bell, flags);
 			rxTail = ln->krx.tail;
 			spin_unlock_irqrestore(&ln->bell, flags);
+			reaped = (rxTail + size - rxHead0) % size;
 			ret = postRx(ln, size - 2, 1);
 		}
 		if (!ret && fresh)
-			ret = rtbm_hw_rx_fill(ln, (oldFrom + size - 2) % size, 1) ? lcore_kick(ln, RDMANY_TB_RING_RX, oldTo) :
+			ret = rtbm_hw_rx_fill(ln, (eagerFrom + size - 2) % size, 1) ? lcore_kick(ln, RDMANY_TB_RING_RX, eagerTo) :
 										     -ENETDOWN;
 		if (ret) {
 			RTBM_LOG("channel %u: ring-mode claim failed after the lane was made (%d): released", fChannel, ret);
@@ -2364,6 +2765,9 @@ IOReturn rtbm_lane::ringClaimL(rtbm_client *c, const struct rtbm_claim *rq, stru
 		}
 	}
 	c->fLane = ln;
+	/* the bound's watch starts again at the lane's next park (ringParkBound): what it counted belonged to the
+	 * owner before this claim (fClaimLock is held) */
+	fParkLane = 0;
 	c->fOwns = true;
 	c->fMode = RTBM_MODE_RING;
 	c->fClaimFlags = rq->flags;
@@ -2405,17 +2809,22 @@ IOReturn rtbm_lane::ringClaimL(rtbm_client *c, const struct rtbm_claim *rq, stru
 	out->rx_head = li.rx_head;
 	out->rx_tail = li.rx_tail;
 	if (fresh && !adopted) {
-		/* the old behaviour: the descriptors the shell wrote for the process (the core keeps no count of a ring
+		/* the eager claim: the descriptors the shell wrote for the process (the core keeps no count of a ring
 		 * the process drives) */
-		out->rx_tail = oldFrom;
-		out->rx_head = oldTo;
+		out->rx_tail = eagerFrom;
+		out->rx_head = eagerTo;
 	} else if (!adopted) {
-		/* the tail before the last post (above): frames reaped by it are the owner's */
-		out->rx_tail = rxTail;
+		/* the ring's first descriptor, where the kernel's posting began (above): every frame reaped since is the
+		 * owner's */
+		out->rx_tail = rxHead0;
 	}
-	RTBM_LOG("channel %u: ring-mode claim: lane %u %s, wire hops %u out %u in, %u frames pending, receive ring tail %u head %u%s",
-		 fChannel, li.lane, adopted ? "adopted" : "fresh", li.hop_out, li.hop_in, li.tx_pending, out->rx_tail,
-		 out->rx_head, fHw.pathsFirst ? "; paths activated before the queues (0.4.1's order)" : "");
+	RTBM_LOG("channel %u: ring-mode claim: lane %u %s, %s, wire hops %u out %u in, %u frames pending, receive ring tail %u head %u%s",
+		 fChannel, li.lane, adopted ? "adopted" : "fresh", out->state == RTBM_ST_HEARD ? "heard" : "quiet", li.hop_out,
+		 li.hop_in, li.tx_pending, out->rx_tail, out->rx_head,
+		 fHw.pathsFirst ? "; paths activated before the receive descriptors (the paths-first fallback)" : "");
+	if (fHw.pathsFirst && !adopted && !fresh && reaped)
+		RTBM_LOG("channel %u: lane %u: %u frames landed during the claim's posting (paths first): handed to the owner from the receive ring's first descriptor",
+			 fChannel, li.lane, reaped);
 	statusRefresh(c);
 	publish();
 	return kIOReturnSuccess;
@@ -2435,7 +2844,7 @@ void rtbm_lane::ringRelease(rtbm_client *c)
 	struct lcore_lane *ln = c->fLane;
 	struct rtbm_reg *later = nullptr, *r;
 	uint32_t hop_out = c->fHopOut, hop_in = c->fHopIn, i;
-	bool old = (c->fClaimFlags & RTBM_CLAIM_OLD) != 0;
+	bool eager = (c->fClaimFlags & RTBM_CLAIM_EAGER) != 0;
 
 	if (fStatus)
 		fStatus->link_alive = 0;
@@ -2462,10 +2871,10 @@ void rtbm_lane::ringRelease(rtbm_client *c)
 		}
 		lcore_release(ln);        /* the caller's pointer is dead afterwards */
 		c->fLane = nullptr;
-		if (old) {
-			/* interface 3's behaviour, asked by the claim: a lane left parked is torn down at close */
+		if (eager) {
+			/* the eager claim (RTBM_CLAIM_EAGER): a lane left parked is torn down at close */
 			if (!lcore_teardown_parked(&fPos, hop_out, hop_in))
-				RTBM_LOG("channel %u: old behaviour: the lane left parked was torn down at close", fChannel);
+				RTBM_LOG("channel %u: eager claim: the lane left parked was torn down at close", fChannel);
 		}
 	}
 	while ((r = later)) {
@@ -2510,7 +2919,7 @@ IOReturn rtbm_lane::info(rtbm_client *c, struct rtbm_info *i)
 	bool lost = false, ring = false;
 
 	bzero(i, sizeof(*i));
-	/* interface 3's prefix, from values kept at start */
+	/* the prefix (RTBM_INFO_MIN_BYTES), from values kept at start */
 	i->route_string = fRouteString;
 	i->lane_port_number = fLanePortNo;
 	i->nhi_port_number = fNHIPortNo;
@@ -2572,6 +2981,8 @@ IOReturn rtbm_lane::info(rtbm_client *c, struct rtbm_info *i)
 	i->adoptions += fAdoptions;
 	if (fStatus && fStatus->link_alive)
 		i->flags |= RTBM_INFO_LINK_ALIVE;
+	if (fUntested)
+		i->flags |= RTBM_INFO_UNTESTED_SYSTEM;
 	if (c->fOwns) {
 		i->flags |= RTBM_INFO_OWNER_SELF;
 		i->unlock = c->fUnlock;
@@ -2585,8 +2996,7 @@ IOReturn rtbm_lane::info(rtbm_client *c, struct rtbm_info *i)
 	return kIOReturnSuccess;
 }
 
-/* A new owner's page. A fresh lane's counters and receive log start again at 0 (as a fresh SETUP did under
- * interface 3); an adopted lane keeps them. */
+/* A new owner's page. A fresh lane's counters and receive log start again at 0; an adopted lane keeps them. */
 void rtbm_lane::statusFresh(uint32_t mode, uint32_t flags, bool fresh)
 {
 	if (!fStatus)
@@ -2863,7 +3273,13 @@ void rtbm_lane::janitorPass()
 		fInCore = enter;
 		IOLockUnlock(fJanLock);
 		if (enter) {
+			unsigned int b;
+
 			n = lcore_pos_janitor(&fPos);
+			/* inside the window stop() waits for (fInCore): the bound may tear the parked lane down */
+			b = ringParkBound();
+			if (b && (!n || b < n))
+				n = b;
 			IOLockLock(fJanLock);
 			fInCore = false;
 			toPass = fCoreToPass;
@@ -3081,9 +3497,27 @@ IOReturn rtbm_client::doClaim(IOExternalMethodArguments *a)
 		return kIOReturnNotPermitted;
 	memcpy(&rq, a->structureInput, sizeof(rq));
 	bzero(&o, sizeof(o));
-	res = rtbm_claim_check(&rq, fSvc->fTrustCeiling, fSvc->fMaxHop);
+	/* L15: RTBM_CLAIM_KEEP is an administrator's (NotPrivileged otherwise) */
+	res = rtbm_claim_check(&rq, fSvc->fTrustCeiling, fSvc->fMaxHop, fAdmin);
 	if (res != KMED_OK)
 		return rtbm_kmed_ret(res);
+	/* the personality's group, when set, says who may claim, as a device node's group says who may open the
+	 * device on Linux: an administrator, or a member of that group on the caller's credential now (this call runs
+	 * on the caller's thread). A failed lookup is not membership. Every call that needs a lane follows from it */
+	if (fSvc->fGroupSet) {
+		int member = 0;
+
+		/* the credential checked is the one that will use the lane: the claim comes from the task that opened
+		 * the connection, which every later call must be too (MAP, POST, SEND check it) */
+		if (current_task() != fTask)
+			return kIOReturnNotPermitted;
+		if (!fAdmin && fSvc->fGroupOk &&
+		    kauth_cred_ismember_gid(kauth_cred_get(), (gid_t)fSvc->fGroup, &member) != 0)
+			member = 0;
+		res = rtbm_group_check(1, fAdmin, member);
+		if (res != KMED_OK)
+			return rtbm_kmed_ret(res);
+	}
 	if (fSvc->fTerminating || fSvc->fDetached)
 		return kIOReturnNotAttached;
 	if (fSvc->asleep())
@@ -3155,7 +3589,10 @@ IOReturn rtbm_client::doMap(uint32_t type, uint64_t *addr, uint64_t *len)
 			if (md)
 				md->retain();
 		} else {
-			fSvc->runOp(OP_K_DESC_MD, &type, &md);
+			r = fSvc->runOp(OP_K_DESC_MD, &type, &md);
+			/* NotPermitted on a lane that changed hands (kmed_desc_map_check), not a dead link */
+			if (!md && r != kIOReturnSuccess)
+				return r;
 		}
 		break;
 	}
@@ -3263,7 +3700,7 @@ IOReturn rtbm_client::doUnlock(uint64_t key, IOExternalMethodArguments *a)
 			return kIOReturnOffline;
 		if (fSvc->fTerminating)
 			return kIOReturnNotAttached;
-		/* a level held is answered Success without asking again (the old behaviour holds both from the start) */
+		/* a level held is answered Success without asking again (the eager claim holds both from the start) */
 		if (!(fUnlock & bit)) {
 			ret = lcore_unlock(fLane, bit);
 			if (ret)
@@ -3473,15 +3910,19 @@ IOReturn rtbm_client::doRevoke()
 }
 
 /* KEEP: the owner keeps its lane at its release (1), or drops that policy (0): how an owner that claimed with
- * RTBM_CLAIM_KEEP lets the lane go, for a fresh end, before it closes (the close itself carries nothing). */
+ * RTBM_CLAIM_KEEP lets the lane go, for a fresh end, before it closes (the close itself carries nothing). L15:
+ * keeping is an administrator's, as the claim's flag is: a kept lane outlives its owner for whoever claims
+ * next, a position-wide policy that is root's on Linux; dropping it is any owner's. */
 IOReturn rtbm_client::doKeep(uint64_t keep)
 {
+	enum kmed_res res;
 	IOReturn r;
 
 	if (!fOwns)
 		return kIOReturnNotPermitted;
-	if (keep > 1)
-		return kIOReturnBadArgument;
+	res = rtbm_keep_check(keep, fAdmin);
+	if (res != KMED_OK)
+		return rtbm_kmed_ret(res);
 	if (fSvc->fTerminating || fSvc->asleep())
 		return kIOReturnOffline;        /* the lane is lost: it goes whatever the policy */
 	if (fMode == RTBM_MODE_KMED) {
@@ -3489,7 +3930,7 @@ IOReturn rtbm_client::doKeep(uint64_t keep)
 	} else {
 		if (!fLane)
 			return kIOReturnOffline;
-		if (keep && (fClaimFlags & RTBM_CLAIM_OLD))
+		if (keep && (fClaimFlags & RTBM_CLAIM_EAGER))
 			return kIOReturnNotPermitted;
 		mutex_lock(&fSvc->fPos.lock);
 		fSvc->fPos.keep_paths = keep != 0;
@@ -3581,7 +4022,7 @@ IOReturn rtbm_client::externalMethod(uint32_t selector, IOExternalMethodArgument
 	}
 	switch (selector) {
 	case RTBM_SEL_INFO:
-		if (!a->structureOutput || a->structureOutputSize < RTBM_INFO_V3_BYTES) {
+		if (!a->structureOutput || a->structureOutputSize < RTBM_INFO_MIN_BYTES) {
 			r = kIOReturnBadArgument;
 		} else {
 			struct rtbm_info inf;
@@ -3722,9 +4163,6 @@ IOReturn rtbm_client::externalMethod(uint32_t selector, IOExternalMethodArgument
 		break;
 	case RTBM_SEL_KEEP:
 		r = a->scalarInputCount < 1 ? kIOReturnBadArgument : doKeep(in[0]);
-		break;
-	case 1: case 2: case 3: case 4: case 7: case 8: case 9: case 10:
-		r = kIOReturnUnsupported;       /* interface 3's selectors, retired */
 		break;
 	default:
 		r = kIOReturnBadArgument;

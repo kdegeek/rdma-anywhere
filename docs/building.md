@@ -1,5 +1,61 @@
 # Building and testing
 
+rdma-anywhere is an RDMA toolkit across operating systems and processor
+architectures: every host speaks rdma-core's verbs API, with a driver beneath
+it for each transport. This page builds and tests what the tree holds
+today: Thunderbolt and USB4 cables between Linux hosts (x86-64) and Macs
+(arm64).
+
+## How the tree is organised
+
+A driver for each transport is what `phy/<layer>/<host>/` holds: each
+physical layer has its folder per host. The Linux module and the macOS
+kernel extension compile the same link core, `rdmany/linkcore/`. A link (a cable that moves frames)
+follows the contract of `docs/link-interface.md`, with `rdmany` the same
+above all of them; a card with its own RDMA engine brings its own provider
+(`docs/link-interface.md`, head).
+
+- **The verbs library is rdma-core's**, in name and role. On Linux it is the
+  distribution's own `libibverbs`, untouched. On macOS, where rdma-core does
+  not exist, `rdma-core/macos/` ports it: an import script takes the
+  library's files from an rdma-core release, a small patch adapts three of
+  them, and a Darwin layer stands in for what the Linux kernel gives.
+- **`rdmany` is our provider**: a software RDMA engine (queue pairs, credits,
+  lanes, relays) loaded by `libibverbs` like any other provider. Its engine
+  and its glue to the verbs API are the same on every host; a seam per host
+  (`rdmany/sys/<host>/`) holds what differs. On Linux that side includes the
+  kernel module that registers a real RDMA device with the kernel's RDMA
+  core, while the data path stays in the process.
+- **The physical layers** (`phy/`) only move frames: Thunderbolt/USB4 cables
+  (a kernel piece and a user-space link driver per host), a software cable
+  inside the Linux module, and simulated links for tests. The contract
+  between `rdmany` and a physical layer is `docs/link-interface.md`.
+
+```
+rdma-core/      the verbs library, per host
+  linux/          how our provider is built against the distribution's rdma-core
+  macos/          the port: import script, patch, Darwin layer, stand-in headers
+rdmany/         our provider, common to every host
+  engine/         the transport engine
+  verbs/          the glue to the verbs API
+  include/        the engine's entry points, the seam header, the link contract header
+  linkcore/       the link core shared by the hosts' kernel pieces: lanes, their states, the incident rules
+  sys/linux/      the Linux side of the seam, and the kernel's RDMA device
+  sys/macos/      the Mac side of the seam
+phy/            one directory per physical layer
+  thunderbolt/    linux/ (kernel back end, user-space link driver), macos/ (kernel extension, link driver)
+  soft/           linux/: the software cable inside the kernel module
+  sim/            simulated links (no host)
+integrations/   llama.cpp and JACCL patches and notes
+benchmarks/     measured tables of one bench, their conditions, and how to run them
+tests/          tests, by module and host
+tools/          diagnostics (tools/diag/) and the repository's commit hooks
+docs/           semantics, wire, link interface, building, the module split
+packaging/      what an install still needs
+```
+
+## Building
+
 Everything builds under `build/` at the top of the repository. Only the
 macOS port of the verbs library has an install target; `packaging/README.md`
 lists what an install still needs.
@@ -51,6 +107,45 @@ that put every process on one processor, and TCP on 127.0.0.1 for the
 benchmarks' rendezvous (ports 20000 to 39999, derived from the process
 number; `rdmany_perf` alone defaults to 18515).
 
+### What each check covers
+
+| Target | Builds and runs | Needs |
+|---|---|---|
+| `make check` | the five suites above, with the engine's and the Linux link's runs under the thread sanitizer and the connection manager under random frames (AddressSanitizer, UBSan) | a compiler |
+| `make check-rdma-core RDMA_CORE_BUILD=<dir> RDMA_CORE_SRC=<dir>` | the provider plug-in and the static set (below), its `policy` program run; librdmacm with the connection manager: its copy of the kernel interface checked against rdma-core's header, its seam's test, its scenarios over the simulation with glibc's `getaddrinfo` and with macOS's, and the check that they fail without patch 0002 | Linux; an rdma-core source tree of the distribution's version, built with `-DENABLE_STATIC=1` |
+| `make check-libfabric LIBFABRIC_SRC=<dir> LIBFABRIC_BUILD=<dir> LIBFABRIC_LIB=<dir> FABTESTS=<dir>` | the libfabric provider, then libfabric's fabtests over it on the simulated cable (`integrations/libfabric/tests/run-sim.sh`), and the same with a peer killed in mid-stream (`run-sim-kill.sh`); about half an hour | a libfabric release and its fabtests, built (`integrations/libfabric/fetch.sh` fetches and configures the one `upstream.conf` names) |
+| `make kmod` | the kernel module, built for the running kernel, never loaded | the running kernel's headers |
+| `make check-macos` | the macOS gate (section "macOS") | a Mac |
+
+What is covered, item by item:
+- **The races:** in `make check` (the engine's `make races`, the Linux link's,
+  and the provider glue's thread-sanitizer build).
+- **The link core's model:** in `make check` (`tests/rdmany/linkcore`).
+- **The kernel module:** built by `make kmod`; loaded by no check.
+- **The static provider set:** built and its `policy` run by
+  `make check-rdma-core`; its `scenarios` program is built there but runs
+  only through a loaded module ("The engine's scenarios through the
+  provider", below).
+- **The connection manager with librdmacm:** `make check-rdma-core`.
+- **The libfabric provider's tests:** `make check-libfabric`.
+
+Not covered by any check of the tree, and why:
+- the kernel module loaded, and the engine's scenarios through the provider
+  on the module's software cable: they need root;
+- the MPI series on the software cable (`integrations/mpi/`): root and a
+  loaded module;
+- real cables between hosts (`benchmarks/README.md`): hardware;
+- the macOS gate, which needs a Mac.
+
+This release was verified on 2026-12-07 on the exported public tree with
+`make check`, `make check-rdma-core` (rdma-core 61.0), `make check-libfabric`
+(libfabric 2.7.0, plus the public multi-cable auto-join `run-multi-join.sh` and
+multi-rank mux `run-mux.sh` suites), `make check-env-page` (140 names in 13
+plain binaries including `rdmany-muxd`, ALL OK), and `make kmod` (Linux
+7.0.0-34-generic) on Linux x86-64, and with `make check-macos` (18/18 steps,
+Apple clang 21.0.0, 0 warnings, plus public `librdmany-fi.so` and
+`rdmany-muxd`) on macOS 26.3 arm64.
+
 ### The kernel module
 
 ```sh
@@ -86,6 +181,16 @@ each position's RDMA device shows and, for root, changes its own):
 - `keep_one`: of the lanes one owner held, only the first is kept toward a
   peer that makes its rings anew; the others are torn down once drained (on
   by default on AMD routers).
+- `keep_alone` (1): where `keep_one` acts, toward a peer that does not keep
+  its receive ring across its processes, a lane kept after its owner never
+  stands beside an owned lane of its position. 0 lets `keep_one` act per
+  owner only.
+- `keep_one_grace_ms` (1000): a drained lane that `keep_one` ends at its
+  owner's release is torn down this long after it, parked meanwhile, so that
+  the peer's last frames on it are taken. 0 tears it down at once.
+- `lanes_max` (-1: each position's own policy, which is no cap by
+  controller, AMD routers included): the most lanes a position holds at
+  once, owned or parked; 0 for no cap, n for n at every position.
 - `stall_ms` (2000): a transmit side standing behind pending frames that
   long while the peer's frames arrive is reported (one kernel line, the
   device's `stall` attribute); nothing else is done to it.
@@ -194,6 +299,126 @@ library by name, such as JACCL with `JACCL_RDMA_LIBRARY`), `rdmany_perf`,
 `rdmany_info` and `rdmany_relay`, in `build/engine/`.
 `make -C rdmany/engine static` builds static tools.
 
+### Everything about the devices: `rdmany_devinfo`
+
+`rdmany_devinfo` shows the devices of the provider in one place, for users and for troubleshooting. It shows the
+device as verbs sees it, its cable and controller, the position's policy, its lanes, and the versions. It also
+checks the environment and gives a one-line fix for each problem it finds. It is part of the static set that
+`rdma-core/linux/build-provider.sh` makes in `build/provider-linux/`, so it works whether the plug-in is installed or not.
+
+```sh
+build/provider-linux/rdmany_devinfo            # every device
+build/provider-linux/rdmany_devinfo rdmany1    # one device (or -d rdmany1)
+build/provider-linux/rdmany_devinfo -v         # every limit, the policies explained, the peer's host name
+build/provider-linux/rdmany_devinfo --json     # the same facts for scripts
+build/provider-linux/rdmany_devinfo -q; echo $?   # the exit status alone
+```
+
+It changes nothing. It claims no lane, makes no protection domain, region or queue pair, and sends no frame. It
+opens each device's context only for the time of a few queries; with `-n` it opens none and reads only sysfs. It
+needs no privilege. A fact that the user may not read is shown as `needs root`, and the program does not fail.
+
+Sample output (all values here are invented):
+
+```
+rdmany_devinfo 0.2.0 on Linux
+
+rdmany1  USB4 cable at 0000:c4:00.6, route 2                            [ok]
+  verbs      GUID 1a2b:3c4d:5e6f:7082  port 1 ACTIVE (LinkUp)  MTU 4096  link layer Ethernet
+             GID 0  fe80::1a2b:3c4d:5e6f:7081
+             GID 1  ::ffff:192.0.2.10  designated address 192.0.2.10
+             queue pairs 65533  CQs 4096  regions 4096 (each up to 1 GiB)  SGE 8  WR 4096
+             SRQ 1024 x 4096  datagrams yes  one-sided Write and Read (16 reads in flight)  atomics yes
+  cable      peer present, Apple Inc., link 2 x 20.0 Gb/s out, 2 x 20.0 Gb/s in
+             local domain 11111111-1111-1111-1111-111111111111  peer domain 22222222-2222-2222-2222-222222222222
+             controller AMD USB4 host router (1022:abcd), ok, power active (runtime control auto)
+             automatic reset 2 (run by the module), state idle, mark 0, never reset
+  policy     keep paths 1  send first 0  lanes max 0  keep one 1  restart tx 1  trust max 0 (this process: 0)
+  lanes      lane 2  hops 10/10  rings 1/1 x256  owned by example-app[4242], heard, trust 0
+                     pending 0  orphans 0  transmit ok
+
+rdmanys0  software cable soft1000                                       [ok]
+  ...
+
+versions
+  provider   rdmany 0.2.0, header version 3, module interface 2 (linked into this program)
+  libibverbs rdma-core 61.0, provider generation 59 (linked into this program)
+  module     rdmany_tb 0.2.0, srcversion 0123456789ABCDEF0123456, interface 2: works with this provider
+  system     libibverbs 61.0 in /usr/lib/x86_64-linux-gnu, generation 59: does not load the provider
+environment
+  warning    locked-memory limit 8 MiB (hard 8 MiB): programs that register more fail with ENOMEM (Cannot allocate memory)
+             fix: echo '<user> - memlock unlimited' | sudo tee /etc/security/limits.d/rdma.conf, then log in again (...)
+  warning    the system's libibverbs 61.0 does not load the provider: stock programs (ibv_devinfo, perftest, UCX, MPI) will not see these devices
+             fix: RDMAV_DRIVERS=<build>/librdmany <program> for one shell (a path without -rdmav59.so); or install ...
+status       1 environment: memlock, provider-not-found
+```
+
+What the lines say:
+
+- The **device line** names the cable position: the PCI function of the host interface and the route of the
+  other host (or `software cable` and its name). It ends with one word: `ok` or the most severe problem found.
+- **verbs**: what `ibv_devinfo` would show. ACTIVE means that the system sees a host at the other end and that the
+  host interface is not known to have stopped. It does not mean that a lane has heard anything (see **lanes**). A
+  `designated address` is the IPv4 address that root wrote to the device's `designated` attribute, for programs
+  that choose their device by address. `-v` adds every other limit.
+- **cable**: whether a host is cabled, the two Thunderbolt domain identities, the link as the Thunderbolt bus
+  reports it, and the controller (vendor, kind, PCI identifiers, runtime power state). The controller is followed
+  by the module's judgment of it: `ok`; `suspect`, when it was deactivated over pending frames and is watched until
+  it is seen sending; or `stuck`, when it has stopped sending, the port is DOWN, and the kernel log holds the reset
+  recipe. The automatic reset line gives the policy (0 off, 1 asked for only, 2 run by the module), the state of the
+  host interface, and its mark. A mark means that an attempt failed or was rate-limited; no new attempt is made
+  until root clears it. The peer's host name is shown only with `-v`, because host names often carry a person's name.
+- **policy**: the position's settings, as in its sysfs attributes. `keep paths`: a drained lane outlives its owner, and
+  the next process adopts it. `send first 0`: the peer sends a lane's first frame (AMD routers). `lanes max`: the
+  most ring pairs held at once (0 by default: no cap; root may set a cap per position or via the `lanes_max` module
+  parameter). `keep one`: at a release, keep only the lowest-hop lane toward a peer
+  that does not keep its receive ring. `restart tx`: when a lane is adopted, enable its transmit ring anew toward a
+  peer with a new receive ring. `trust max`: the highest trust level an ordinary process may ask (0: the kernel
+  writes every descriptor). In parentheses: what this process may ask.
+- **lanes**: each ring pair that the position holds, with its wire hops, its ring numbers and its size. The lane is
+  either owned (by a process, shown with its command, pid, state and trust level), kept (parked with nothing
+  pending, waiting for the next process), or parked with frames pending (the kernel takes in what arrives). The
+  line also shows the transmit descriptors still pending, the frames left behind by an earlier owner (`orphans`),
+  and the state of the transmit side: `ok`, `waiting` (no receiver yet), or `stalled` (a wedged ring toward a live
+  peer). `peer lost` marks a lane whose peer went away.
+- **note**: a fact that changes no status, such as a host interface that works on DMA addresses above 4 GiB
+  (`dma64`). With `-v`, the **dma** line gives the counts.
+- **versions**: the provider linked into the program, with the version of the transport's header and the module
+  interface it needs; the module that is loaded, with its `srcversion` and its interface, and whether the two work
+  together; the system's own libibverbs, and whether it loads the provider for the stock programs.
+- **environment**: warnings, each followed by its fix. With `-v`, also notes that change no status.
+
+Warnings and problems, and their fixes:
+
+| Code | Means | Fix |
+|---|---|---|
+| `no-module` | the kernel module is not loaded | `sudo modprobe rdmany_tb`, or `insmod` from a build after `modprobe -a ib_core ib_uverbs thunderbolt` |
+| `no-uverbs` | the kernel's RDMA user interface is not loaded | `sudo modprobe ib_uverbs` |
+| `no-device` | the module is loaded but registers no device | plug a cable to another host (`ls /sys/bus/thunderbolt/devices` must show it), or load with `soft=1` |
+| `unknown-device` | no device of that name | run without a name to list them |
+| `memlock` | the locked-memory limit is below 1 GiB: registrations fail with ENOMEM | `<user> - memlock unlimited` in `/etc/security/limits.d/rdma.conf`, then log in again; a service: `LimitMEMLOCK=infinity` |
+| `provider-not-found` | the system's libibverbs does not load the provider: stock programs see no device | `RDMAV_DRIVERS=<build>/librdmany <program>`, or install `librdmany-rdmav<N>.so` and `rdmany.driver` (`packaging/README.md`) |
+| `provider-missing` | `RDMAV_DRIVERS` or a `driver` line names a plug-in that is not there | correct the path, or install the plug-in |
+| `provider-generation` | the plug-in was built for another rdma-core generation | build it against the installed rdma-core release |
+| `interface` | the module and the provider speak different interfaces | load the module of the provider's release |
+| `no-access` | this user cannot open the device node | a udev rule that gives the node to a group of the user (rdma-core's own rules make it 0666) |
+| `no-peer` | no host at the other end of the cable | plug the cable to a host running rdma-anywhere, and allow it if asked |
+| `suspect` | the controller was deactivated over pending frames | nothing while lanes move; if one stalls, the reset recipe or `auto_reset` 2 |
+| `stuck` | the controller has stopped sending | the reset recipe in the kernel log, or `auto_reset` 2 |
+| `stalled` | a lane's transmit side is stalled toward a live peer | end the lane's owner; if it stays wedged, reset the host interface |
+| `lost-lane` | a lane's peer went away with frames pending | bring the peer back (the lane revives), or wait for the teardown |
+| `reset-mark` | the automatic reset is marked | root: `echo clear > /sys/class/infiniband/<device>/auto_reset` once the cause is understood |
+| `resetting` | an automatic reset is under way | wait |
+| `dma64` (a note) | the host interface uses DMA addresses above 4 GiB | nothing; reported for troubleshooting |
+
+Exit status: the most severe class found, when several apply. `0` healthy; `1` environment (warnings only); `2` no
+peer; `3` controller (`suspect`, `stuck`, `stalled`, `lost-lane`, `reset-mark`, `resetting`); `4` incompatible (`interface`,
+`no-access`); `5` absent (`no-module`, `no-uverbs`, `no-device`, `unknown-device`); `64` a bad option.
+
+On macOS the same program is built against the port's libibverbs. It reads the kernel extension's lane services in
+the I/O registry without opening them, and shows the extension's version, interface and lane states in place of
+the module's attributes.
+
 ## macOS
 
 Needs: Xcode's command-line tools (clang), make, Python 3.
@@ -228,6 +453,7 @@ make -C build/libibverbs PREFIX=<prefix>               # the library and the sto
 make -C build/libibverbs check                         # the port's own tests
 sh rdma-core/macos/build-provider.sh build/libibverbs build/provider-macos
 make -C build/libibverbs lib PREFIX=<prefix> PROVIDER_OBJS_EXTRA=$PWD/build/provider-macos/rdmany.o \
+     PROVIDER_EXPORTS=$PWD/build/provider-macos/rdmany.exports \
      PROVIDER_LDLIBS='-framework IOKit -framework CoreFoundation'
 ```
 
@@ -250,7 +476,7 @@ and a pkg-config file (`libibverbs-rdma-anywhere.pc`).
 
 ### The kernel extension
 
-`phy/thunderbolt/macos/kernel/build.sh` builds the extension (0.4.2) on a
+`phy/thunderbolt/macos/kernel/build.sh` builds the extension on a
 Mac with Xcode, at user level, against `AppleTBFamily.h` in the same folder:
 the project's own statement of the interface of the system's Thunderbolt
 family that the extension uses, published for interoperability. It holds no
@@ -287,7 +513,11 @@ remove the directory afterwards.
 `rdmany_perf` measures latency and throughput in the manner of
 `ib_send_lat`/`ib_send_bw`. Without an address it is the server. With one,
 it connects to the server over TCP (port 18515; `-p` to change it) to
-exchange queue pair numbers, then sends over the verbs device:
+exchange queue pair numbers, then sends over the verbs device. The listener
+binds the device's designated address, else 127.0.0.1; `-a ADDR` binds one
+address, `-A` every interface.
+
+On one host, over the software cable:
 
 ```sh
 rm -rf /dev/shm/cable
@@ -360,7 +590,9 @@ the lanes torn down before it (`--kept`: then all in one program, each
 adopting the lanes the previous left); checks the kernel log; unloads the
 module; and ends with `SERIES PASS` or `SERIES FAIL`. Logs go to
 `build/scenarios-log/`. The program itself refuses to open anything unless
-`rdmany0` and `rdmany1` are the two ends of one software cable.
+`rdmany0` and `rdmany1` are the two ends of one software cable (with
+`tb=0` the software cable takes the names `rdmany0` and `rdmany1`; beside
+real host interfaces it is `rdmanys<N>`).
 
 **Expected: all nineteen scenarios pass, `peer-restart` included** (the
 fourteen two-host scenarios and five of a peer that ends or falls silent).
@@ -379,9 +611,10 @@ published.
 
 The same without `tb=0` and `soft`: one device per cable position, which the
 stock examples take with `-d`. On an AMD USB4 host router, read
-`README.md` ("What does not run, or not yet") first: the maker's stated
-fault, the module's rules that answer it, and what is still open there (a
-cable pulled with frames pending).
+`docs/semantics.md` ("AMD USB4 host routers") and `docs/install-linux.md`
+(section 10) first: the maker's stated fault, the module's rules that
+answer it, and what is still open there (a cable pulled with frames
+pending).
 
 ### macOS, a cable
 
@@ -392,8 +625,7 @@ gives the IPv4 addresses that GID entries answer.
 
 ## Windows
 
-Not started. Its places are reserved: `rdma-core/windows/`,
-`rdmany/sys/windows/`, `phy/<layer>/windows/`.
+Not started.
 
 ## Integrations
 

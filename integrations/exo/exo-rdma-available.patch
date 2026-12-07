@@ -1,0 +1,36 @@
+--- a/src/exo/utils/info_gatherer/info_gatherer.py
++++ b/src/exo/utils/info_gatherer/info_gatherer.py
+@@ -216,6 +216,9 @@
+ 
+     @classmethod
+     async def gather(cls) -> Self | None:
++        # EXO_RDMA_AVAILABLE=1 (or 0): an RDMA verbs provider other than rdma_ctl's
++        if (available := os.environ.get("EXO_RDMA_AVAILABLE")) in ("0", "1"):
++            return cls(enabled=available == "1")
+         if not IS_DARWIN or shutil.which("rdma_ctl") is None:
+             return None
+         try:
+--- /dev/null
++++ b/src/exo/utils/info_gatherer/tests/test_rdma_available.py
+@@ -0,0 +1,21 @@
++import anyio
++import pytest
++
++from exo.utils.info_gatherer.info_gatherer import RdmaCtlStatus
++
++
++@pytest.mark.parametrize(("value", "expected"), [("1", True), ("0", False)])
++def test_rdma_available_overrides_rdma_ctl(
++    monkeypatch: pytest.MonkeyPatch, value: str, expected: bool
++) -> None:
++    monkeypatch.setenv("EXO_RDMA_AVAILABLE", value)
++    status = anyio.run(RdmaCtlStatus.gather)
++    assert status is not None
++    assert status.enabled is expected
++
++
++@pytest.mark.parametrize("value", ["", "yes", "true"])
++def test_other_values_are_ignored(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
++    monkeypatch.setenv("EXO_RDMA_AVAILABLE", value)
++    monkeypatch.setattr("exo.utils.info_gatherer.info_gatherer.IS_DARWIN", False)
++    assert anyio.run(RdmaCtlStatus.gather) is None

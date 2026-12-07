@@ -1,0 +1,50 @@
+SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+
+libibverbs: read the asynchronous descriptor through the Darwin layer (macOS)
+
+Against rdma-core 61.0, applied after 0002. Every change is under
+#ifdef __APPLE__, so the file keeps its Linux meaning:
+
+- device.c, ibv_get_async_event(): the read() on the context's
+  asynchronous descriptor becomes verbs_darwin_async_read(), which behaves
+  as that read (the count read, or -1 and errno) and, with a provider that
+  counts the events of its queue pairs and shared receive queues, never
+  returns a record that names a destroyed one: it asks the provider before
+  the pointer the record carries is followed.
+- device.c includes "darwin/darwin_priv.h", which declares the function.
+
+What 0002 is for a completion channel, for the events that
+ibv_destroy_qp() and ibv_destroy_srq() wait to see acknowledged. Without
+it the library builds and runs as before: a provider's destroy still drops
+the object's unread records (verbs_darwin_async_close()), but a record a
+reader has taken and not yet followed when the object is destroyed by
+another thread is not covered, and the provider cannot count the events
+read, which those destroys wait on.
+
+--- a/libibverbs/device.c
++++ b/libibverbs/device.c
+@@ -48,6 +48,10 @@
+ #include <util/util.h>
+ #include "ibverbs.h"
+
++#ifdef __APPLE__
++#include "darwin/darwin_priv.h"
++#endif
++
+ static pthread_mutex_t dev_list_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct list_head device_list = LIST_HEAD_INIT(device_list);
+
+@@ -456,8 +460,13 @@
+ {
+ 	struct ib_uverbs_async_event_desc ev;
+
++#ifdef __APPLE__
++	if (verbs_darwin_async_read(context->async_fd, &ev, sizeof ev) != sizeof ev)
++		return -1;
++#else
+ 	if (read(context->async_fd, &ev, sizeof ev) != sizeof ev)
+ 		return -1;
++#endif
+
+ 	event->event_type = ev.event_type;
+

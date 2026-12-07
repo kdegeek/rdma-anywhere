@@ -47,7 +47,11 @@
 
 #include <linux/types.h>
 
-#define RDMANY_TB_UVERBS_ABI_VERSION 1
+/*
+ * This interface: completion events, HEARD with the peer's word, queue pairs numbered by the module, random
+ * region keys. A provider and a module of different interfaces refuse each other with a line.
+ */
+#define RDMANY_TB_UVERBS_ABI_VERSION 2
 
 #define RDMANY_TB_FRAME        4096u
 #define RDMANY_TB_MAX_CHUNKS   16u
@@ -58,13 +62,28 @@
 #define RDMANY_TB_DEFAULT_TX   (4u << 20)
 #define RDMANY_TB_DEFAULT_CHUNK (1u << 20)
 #define RDMANY_TB_GID_TBL_LEN  4
+#define RDMANY_TB_MAX_AH       16384u      /* address handles per device: each a record in the kernel, nothing more */
 #define RDMANY_TB_MAX_INLINE   256u
-#define RDMANY_TB_MAX_QP       1024u
+/*
+ * A queue pair's number, given by the device: generation << RDMANY_TB_QPN_INDEX_BITS | index, the lowest free
+ * index from 2 to 2^16 - 2, unique on the device among every process's queue pairs, and a random 8-bit
+ * generation other than the last at that index. The provider asks with qpn 0 in struct rdmany_tb_create_qp.
+ */
+#define RDMANY_TB_QPN_INDEX_BITS 16u
+#define RDMANY_TB_MAX_QP       ((1u << RDMANY_TB_QPN_INDEX_BITS) - 3)  /* indices 2 to 2^16 - 2 */
 #define RDMANY_TB_MAX_CQ       4096u
-#define RDMANY_TB_MAX_MR       4096u       /* regions per device; their keys are 1 to this */
+#define RDMANY_TB_MAX_MR       4096u       /* regions per device */
+/* A region's key (lkey = rkey): index << RDMANY_TB_KEY_SHIFT | tag, the index from 1 to RDMANY_TB_KEY_INDEX_MAX and
+ * unique across the module's devices, the tag random and never the one its index had before. The provider engine's
+ * format (its own key shift is this one). Every key is of it. */
+#define RDMANY_TB_KEY_SHIFT    18
+#define RDMANY_TB_KEY_TAG_MASK ((1u << RDMANY_TB_KEY_SHIFT) - 1)
+#define RDMANY_TB_KEY_INDEX_MAX 16383u
+#define RDMANY_TB_MAX_SRQ      1024u       /* shared receive queues per device */
 #define RDMANY_TB_MAX_WR       4096u
 #define RDMANY_TB_MAX_MSG      16773120u   /* the port's largest message: the provider's engine's largest */
-#define RDMANY_TB_MAX_SGE      4u
+#define RDMANY_TB_MAX_SGE      8u          /* send and receive entries per request: the provider engine's limit */
+#define RDMANY_TB_MAX_RD       16u         /* reads at once per queue pair, each way: the provider engine's */
 
 /* lane states (struct rdmany_tb_status.state) */
 #define RDMANY_TB_ST_NONE      0u
@@ -83,7 +102,7 @@
 /*
  * the module is about to reset the host interface itself (its policy auto_reset at 2): the
  * lane's rings and paths stay as they are until the stock driver's unbind, which waits for every
- * process that holds the device; release the lane and close the device. Older modules never set it
+ * process that holds the device; release the lane and close the device
  */
 #define RDMANY_TB_END_RESET    5u
 
@@ -147,13 +166,15 @@ struct rdmany_tb_alloc_ucontext_resp {
 	__u8 remote_uuid[16];
 };
 
-#define RDMANY_TB_FEAT_CQ_EVENT  1u        /* the method RDMANY_TB_METHOD_CQ_EVENT exists */
-#define RDMANY_TB_FEAT_HEARD_PEER 2u       /* HEARD reads struct rdmany_tb_heard: the peer's word */
+/* Feature bits (struct rdmany_tb_alloc_ucontext_resp.features). Bits 1, 2, 16 and 128 are not used. */
 /*
  * this position keeps only an owner's lowest-hop lane toward a peer that has not said it keeps its
  * receive ring (keep_one): a second ring pair is safe to ask for by default on it
  */
 #define RDMANY_TB_FEAT_KEEP_ONE  4u
+/* the method RDMANY_TB_METHOD_OBJ_EVENT (asynchronous events of queue pairs and shared receive queues) and shared
+ * receive queues exist: every module of this interface sets it */
+#define RDMANY_TB_FEAT_OBJ_EVENT 8u
 
 #define RDMANY_TB_POS_PRESENT    1u        /* a host is cabled at this position */
 #define RDMANY_TB_POS_KEEP_PATHS 2u        /* policy: a lane outlives its owner */
@@ -170,6 +191,10 @@ enum rdmany_tb_methods {
 	/* Put one event on the completion channel of a completion queue of the caller's (if it has one).
 	 * The queue lives in the process, which alone knows when there is a reason to poll it. */
 	RDMANY_TB_METHOD_CQ_EVENT,
+	/* Raise one asynchronous event of a queue pair or a shared receive queue of the caller's, on the context's
+	 * asynchronous descriptor: the queue pair or queue lives in the process, which alone sees the event happen.
+	 * The kernel checks what it may say (see the module, rtb_obj_event). */
+	RDMANY_TB_METHOD_OBJ_EVENT,
 };
 
 enum rdmany_tb_cmd_attrs {
@@ -179,6 +204,12 @@ enum rdmany_tb_cmd_attrs {
 
 enum rdmany_tb_cq_event_attrs {
 	RDMANY_TB_ATTR_CQ_EVENT_CQ = (1U << 12),    /* the completion queue's handle */
+};
+
+enum rdmany_tb_obj_event_attrs {
+	RDMANY_TB_ATTR_OBJ_EVENT_QP = (1U << 12),   /* the queue pair's handle, or */
+	RDMANY_TB_ATTR_OBJ_EVENT_SRQ,               /* the shared receive queue's handle: exactly one of the two */
+	RDMANY_TB_ATTR_OBJ_EVENT_TYPE,              /* __u32: the event (enum ib_event_type / ibv_event_type) */
 };
 
 enum rdmany_tb_cmd {
@@ -195,11 +226,36 @@ enum rdmany_tb_cmd {
 	RDMANY_TB_CMD_RELEASE,
 	RDMANY_TB_CMD_MR_SEGS,
 	RDMANY_TB_CMD_TEARDOWN,                /* root: tear a parked lane down, pending frames or not */
+	/* The verbs program's commands (2026-11-30) follow, each appended after the last, never between. */
+	RDMANY_TB_CMD_UD_COUNTS,               /* the context's datagram counts (struct rdmany_tb_ud_counts) */
 };
 
 struct rdmany_tb_cmd_hdr {
 	__u32 cmd;                  /* enum rdmany_tb_cmd */
 	__u32 lane;                 /* the lane's handle (0 for CLAIM and MR_SEGS) */
+};
+
+/*
+ * Datagrams live in the process (the engine's design notes, on datagrams), which alone sees them sent, received and
+ * dropped. RDMANY_TB_CMD_UD_COUNTS (lane 0): this context's counts as the provider has them now, absolute and never
+ * decreasing; the module adds what grew since the context's last report to the device's sums, which its port shows
+ * as hw_counters (ud_tx and the others below, in this order) and as qkey_viol_cntr. A module before it answers
+ * EOPNOTSUPP, and the provider stops reporting.
+ */
+enum {
+	RDMANY_TB_UD_TX,                       /* datagrams handed to the link (or delivered inside the process) */
+	RDMANY_TB_UD_TX_DROP,                  /* not sent: longer than the MTU, toward a peer gone or never there */
+	RDMANY_TB_UD_RX,                       /* delivered into a posted receive */
+	RDMANY_TB_UD_RX_DROP_NO_RECV,          /* no receive posted */
+	RDMANY_TB_UD_RX_DROP_QKEY,             /* another QKey */
+	RDMANY_TB_UD_RX_DROP_NO_QP,            /* a queue pair number the process does not have */
+	RDMANY_TB_UD_RX_DROP_OTHER,            /* a queue pair not ready to receive, a receive too short */
+	RDMANY_TB_UD_NCOUNTS
+};
+
+struct rdmany_tb_ud_counts {
+	struct rdmany_tb_cmd_hdr hdr;          /* lane 0 */
+	__aligned_u64 count[RDMANY_TB_UD_NCOUNTS];
 };
 
 /* mmap keys of one lane: offsets for mmap() on the command descriptor. */
@@ -314,14 +370,13 @@ struct rdmany_tb_unlock {
 	__aligned_u64 key;
 };
 
-struct rdmany_tb_lane_cmd {            /* START, PATHS, HEARD, INFO, RELEASE */
+struct rdmany_tb_lane_cmd {            /* START, PATHS, INFO, RELEASE */
 	struct rdmany_tb_cmd_hdr hdr;
 };
 
 /*
  * HEARD with what the peer's hello said, asked once the hello was answered (and again for the
- * peer's next process). A module with RDMANY_TB_FEAT_HEARD_PEER reads `peer`; an older one reads
- * the header alone. A HEARD of struct rdmany_tb_lane_cmd, as an older provider sends it, says 0.
+ * peer's next process). A shorter command is refused (EINVAL).
  */
 struct rdmany_tb_heard {
 	struct rdmany_tb_cmd_hdr hdr;
@@ -366,9 +421,8 @@ struct rdmany_tb_mr_segs_resp {
 
 /* driver-specific parts of the standard commands */
 struct rdmany_tb_create_qp {
-	__u32 qpn;                  /* 0: the kernel chooses. Else the number the provider's engine gave the queue
-				     * pair, which is the one that travels on the wire (1 to 0xFFFFFF). Numbers
-				     * of different processes on one device may then be equal. */
+	__u32 qpn;                  /* 0: the kernel chooses, generation and index (RDMANY_TB_QPN_INDEX_BITS); a
+				     * number the provider proposes is refused (EINVAL) */
 	__u32 reserved;
 };
 

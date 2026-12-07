@@ -19,6 +19,10 @@
 #   6. On request only: the same linked-in build with AddressSanitizer +
 #      UBSan ($BUILD/asan/*.asan) or ThreadSanitizer ($BUILD/tsan/*.tsan).
 #
+# On Linux these programs reach the simulated cables and the module's emulation
+# only: a cable is reached through the RDMA device, with JACCL built against the
+# stock libibverbs and the provider (integrations/jaccl/build-static-provider.sh).
+#
 # Usage: build.sh [all|cmake|pctl|static|asan|tsan]      (default all)
 #
 # Variables (environment):
@@ -97,9 +101,11 @@ linked_variant() {
         -c "$JACCL_SRC/jaccl/$f.cpp" -o "$obj/jaccl_$f.o" &
     pids="$pids $!"
   done
+  # the flags of the link over a device's queue pairs (RDMANY_UC, and rcm_hmac.h from the connection manager's
+  # folder) as rdmany/engine/Makefile gives them; its ucdev_verbs.c opens a verbs library by path: -ldl at the link
   for f in $ENGINE_SRCS; do
     b=$(basename "$f" .c)
-    gcc -O2 -g -std=gnu11 -Wall -Wextra $vflags $ENGINE_INC \
+    gcc -O2 -g -std=gnu11 -Wall -Wextra $vflags $ENGINE_INC -I"$ROOT/rdmany/cm" \
         -pthread -c "$f" -o "$obj/rdmany_$b.o" &
     pids="$pids $!"
   done
@@ -110,7 +116,7 @@ linked_variant() {
              "$HERE/allreduce_pctl.cpp"; do
     name="jaccl_$(basename "$src" .cpp)"
     g++ $CXXFLAGS_J $vflags -DJACCL_STATIC_VERBS $lflags "$src" "$obj"/jaccl_*.o \
-        "$obj"/rdmany_*.o -o "$BUILD/$v/$name.$v" -pthread
+        "$obj"/rdmany_*.o -o "$BUILD/$v/$name.$v" -pthread -ldl
   done
   file "$BUILD/$v"/*."$v"
 }

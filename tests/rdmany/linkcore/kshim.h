@@ -86,5 +86,18 @@ static inline void list_del(struct list_head *n)
 	for (pos = list_entry((head)->next, __typeof__(*pos), m), \
 	     n = list_entry(pos->m.next, __typeof__(*pos), m); &pos->m != (head); \
 	     pos = n, n = list_entry(n->m.next, __typeof__(*n), m))
+#define list_first_entry_or_null(head, t, m) (list_empty(head) ? NULL : list_entry((head)->next, t, m))
+
+/* what hands.c uses besides: a counter, the kernel's warning once per site (a line counted in kshim_warns, as the
+ * kernel's log would show it), and struct ib_mr's place in struct rdmanyk_mr (hands.h): nothing of it is read */
+typedef struct { int counter; } atomic_t;
+static inline void atomic_set(atomic_t *a, int v) { a->counter = v; }
+static inline int atomic_read(const atomic_t *a) { return a->counter; }
+static inline void atomic_inc(atomic_t *a) { a->counter++; }
+static inline void atomic_dec(atomic_t *a) { a->counter--; }
+#define WARN_ON_ONCE(c) ({ static bool said_; bool w_ = !!(c); \
+			   if (w_ && !said_) { said_ = true; pr_warn("WARNING: %s:%d: WARN_ON_ONCE(%s)\n", __FILE__, __LINE__, #c); } \
+			   w_; })
+struct ib_mr { u32 lkey, rkey; };
 
 #endif

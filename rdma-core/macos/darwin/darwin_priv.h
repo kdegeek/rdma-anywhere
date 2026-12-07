@@ -43,6 +43,15 @@ ssize_t verbs_darwin_cmd_write(struct ibv_context *context, const void *req,
 ssize_t verbs_darwin_comp_read(int fd, void *buf, size_t len);
 
 /*
+ * In place of read(context->async_fd, &ev, sizeof ev) in
+ * ibv_get_async_event() (device.c; patch 0003). The same for a context's
+ * asynchronous descriptor with a provider that gives async_event_alive()
+ * (<infiniband/darwin.h>): a record that names a destroyed queue pair or
+ * shared receive queue is skipped. Returns as read() does.
+ */
+ssize_t verbs_darwin_async_read(int fd, void *buf, size_t len);
+
+/*
  * The rest is shared by the files of this directory.
  */
 

@@ -1,0 +1,123 @@
+{
+  "SPThunderboltDataType" : [
+    {
+      "_items" : [
+        {
+          "_name" : "MacBook Pro",
+          "device_id_key" : "0xA",
+          "device_name_key" : "Mac17,7",
+          "domain_uuid_key" : "C1C1C1C1-0000-4000-8000-0000000000C1",
+          "services_title" : [
+            {
+              "_name" : "service_ip",
+              "protocol_id_key" : 1,
+              "protocol_revision_key" : 1,
+              "protocol_version_key" : 1,
+              "service_uuid_key" : "5E000005-0000-4000-8000-000000000005"
+            },
+            {
+              "_name" : "unknown_xd_service",
+              "protocol_id_key" : 64087,
+              "protocol_revision_key" : 0,
+              "protocol_version_key" : 1,
+              "service_key_key" : "ˇˇˇˇˇˇAD",
+              "service_uuid_key" : "5E000006-0000-4000-8000-000000000006"
+            }
+          ],
+          "vendor_id_key" : "0x0A27",
+          "vendor_name_key" : "Apple Inc."
+        }
+      ],
+      "_name" : "thunderboltusb4_bus_2",
+      "device_name_key" : "MacBook Pro",
+      "domain_uuid_key" : "C3C3C3C3-0000-4000-8000-0000000000C3",
+      "receptacle_1_tag" : {
+        "current_speed_key" : "80 Gb/s",
+        "link_status_key" : "0x2",
+        "micro_version_key" : "0.0.0",
+        "receptacle_id_key" : "3",
+        "receptacle_status_key" : "receptacle_connected"
+      },
+      "route_string_key" : "0",
+      "switch_uid_key" : "0x05AC0000000C0012",
+      "vendor_name_key" : "Apple Inc."
+    },
+    {
+      "_items" : [
+        {
+          "_name" : "linux-host",
+          "device_id_key" : "0x4",
+          "device_name_key" : "linux-host",
+          "domain_uuid_key" : "D1D1D1D1-0000-0000-FFFF-FFFFFFFFFFFF",
+          "services_title" : [
+            {
+              "_name" : "unknown_xd_service",
+              "protocol_id_key" : 1,
+              "protocol_revision_key" : 1,
+              "protocol_version_key" : 1,
+              "service_key_key" : "rdmany",
+              "service_uuid_key" : "5E000007-0000-4000-8000-000000000007"
+            }
+          ],
+          "vendor_id_key" : "0x1D6B",
+          "vendor_name_key" : "Linux"
+        }
+      ],
+      "_name" : "thunderboltusb4_bus_1",
+      "device_name_key" : "MacBook Pro",
+      "domain_uuid_key" : "C2C2C2C2-0000-4000-8000-0000000000C2",
+      "receptacle_1_tag" : {
+        "current_speed_key" : "40 Gb/s",
+        "link_status_key" : "0x2",
+        "micro_version_key" : "0.0.0",
+        "receptacle_id_key" : "2",
+        "receptacle_status_key" : "receptacle_connected"
+      },
+      "route_string_key" : "0",
+      "switch_uid_key" : "0x05AC0000000C0011",
+      "vendor_name_key" : "Apple Inc."
+    },
+    {
+      "_items" : [
+        {
+          "_name" : "MacBook Pro",
+          "device_id_key" : "0xA",
+          "device_name_key" : "Mac17,7",
+          "domain_uuid_key" : "C3C3C3C3-0000-4000-8000-0000000000C3",
+          "services_title" : [
+            {
+              "_name" : "service_ip",
+              "protocol_id_key" : 1,
+              "protocol_revision_key" : 1,
+              "protocol_version_key" : 1,
+              "service_uuid_key" : "5E000008-0000-4000-8000-000000000008"
+            },
+            {
+              "_name" : "unknown_xd_service",
+              "protocol_id_key" : 64087,
+              "protocol_revision_key" : 0,
+              "protocol_version_key" : 1,
+              "service_key_key" : "ˇˇˇˇˇˇAD",
+              "service_uuid_key" : "5E000009-0000-4000-8000-000000000009"
+            }
+          ],
+          "vendor_id_key" : "0x0A27",
+          "vendor_name_key" : "Apple Inc."
+        }
+      ],
+      "_name" : "thunderboltusb4_bus_0",
+      "device_name_key" : "MacBook Pro",
+      "domain_uuid_key" : "C1C1C1C1-0000-4000-8000-0000000000C1",
+      "receptacle_1_tag" : {
+        "current_speed_key" : "80 Gb/s",
+        "link_status_key" : "0x2",
+        "micro_version_key" : "0.0.0",
+        "receptacle_id_key" : "1",
+        "receptacle_status_key" : "receptacle_connected"
+      },
+      "route_string_key" : "0",
+      "switch_uid_key" : "0x05AC0000000C0010",
+      "vendor_name_key" : "Apple Inc."
+    }
+  ]
+}

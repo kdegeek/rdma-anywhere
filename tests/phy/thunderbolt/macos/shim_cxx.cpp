@@ -17,6 +17,8 @@ static int cxx_lane_alloc(struct lcore_lane *ln) { (void)ln; return 0; }
 static const struct lcore_hw_ops cxx_ops = {
 	"mac", cxx_lane_alloc, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
 	nullptr,                /* tx_restart */
+	nullptr,                /* buf_clear (H4) */
+	nullptr,                /* peer_listens */
 };
 
 unsigned int rtbm_shim_cxx(struct lcore_pos *pos, struct lcore_lane *ln)
@@ -32,5 +34,9 @@ unsigned int rtbm_shim_cxx(struct lcore_pos *pos, struct lcore_lane *ln)
 	mutex_unlock(&pos->lock);
 	kmed_init(&k);
 	kmed_status(&k, &st);
-	return lcore_tx_pending(ln) + st.state + min(1u, 2u);
+	/* the start's check as the shell calls it: bool properties, the table's latest entry */
+	const struct rtbm_tried *t = &rtbm_tried_on[rtbm_tried_n - 1];
+	bool refuse = false;
+	uint32_t v = rtbm_system_check(t->major, t->minor, t->revision, refuse);
+	return lcore_tx_pending(ln) + st.state + min(1u, 2u) + v;
 }

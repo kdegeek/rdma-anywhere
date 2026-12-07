@@ -9,7 +9,8 @@ Refuses (exit 1, each hit listed):
   - any staged path under exploration/ or named CLAUDE.local.md: they are private to a
     maintainer's checkout and ignored by git;
   - the Mac kernel extension's build products and saved previous install, wherever they sit;
-  - any line, path or message that matches a pattern of the private word list;
+  - any line, path or message that matches a pattern of the private word list, but for the narrow
+    allowances of word_allow.py beside this file;
   - in a message, a co-author trailer that names an AI assistant (the project's rule).
 The word list is private and never committed: one Python regular expression per line, matched
 case-insensitively unless the line starts with "(?-i)", "#" for comments. It is read from
@@ -20,6 +21,9 @@ import os
 import re
 import subprocess
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import word_allow  # noqa: E402
 
 PRIVATE = re.compile(r'^(exploration/|CLAUDE\.local\.md$)')
 # files that must never be committed by accident wherever they sit: the Mac kernel extension's build
@@ -50,10 +54,11 @@ def load_words(top):
     return pats
 
 
-def scan_text(name, text, pats, hits):
+def scan_text(name, text, pats, hits, path=None):
     for ln, line in enumerate(text.split('\n'), 1):
+        seen = word_allow.mask(path, line) if path else line
         for rx, n in pats:
-            if rx.search(line):
+            if rx.search(seen):
                 hits.append('%s:%d: matches word-list line %d' % (name, ln, n))
 
 
@@ -73,11 +78,11 @@ def main():
             if NEVER.search(name):
                 hits.append('%s: this file is never committed (see .gitignore)' % name)
                 continue
-            scan_text('(path) ' + name, name, pats, hits)
+            scan_text('(path) ' + name, name, pats, hits, name)
             data = git('show', ':' + name)
             if b'\0' in data[:8192]:
                 continue
-            scan_text(name, data.decode('utf-8', 'replace'), pats, hits)
+            scan_text(name, data.decode('utf-8', 'replace'), pats, hits, name)
     else:
         with open(sys.argv[2], encoding='utf-8', errors='replace') as f:
             text = ''.join(l for l in f if not l.startswith('#'))

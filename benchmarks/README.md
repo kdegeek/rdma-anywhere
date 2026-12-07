@@ -31,11 +31,37 @@ the link between the MacBook Pro and the second Mac mini came up at 40 Gb/s.
 Link speed was not read again for every run below; where a table says
 nothing, it was not recorded.
 
-The Macs ran the project's kernel extension at the version each table gives
-(0.2.0 and 0.3.0 were prototypes; 0.4.1 an earlier version and 0.4.2 the
-version of this tree, `phy/thunderbolt/macos/kernel/`, whose table of tried
-systems lists macOS 26.3 and 26.4). Loading it needs reduced
+The Macs ran the project's kernel extension at the version each table gives:
+development builds of the extension in this tree
+(`phy/thunderbolt/macos/kernel/`), whose table of tried systems lists macOS
+26.3 and 26.4. Loading it needs reduced
 security on the Mac (see its README).
+
+## 0.2.0 release verification runs (2026-12-07)
+
+All pairs below ran the 0.2.0 kernel extension (macOS, `version=0.2.0`) and/or
+0.2.0 Linux kernel module (`rdmany_tb`, `version=0.2.0`), with the Stage R2
+state recorded in every row:
+
+| Pair & transport | Mode | R2 state | 8 B one way | 4 KiB one way | Peak bandwidth |
+|---|---|---|---|---|---|
+| Two Mac mini M1, 1 cable (`rdmany_perf`) | ring | on (default) | 2.63 µs min / 3.71 µs p50 | 4.75 µs p50 | — |
+| Two Mac mini M1, 1 cable (MPICH `osu_*`) | kmed / ring | on (default) | 10.13 / 4.12 µs | — | 2,887 / 4,735 MB/s (4 MiB) |
+| Two Mac mini M1, 2 cables auto-joined (MPICH `osu_*`) | ring | off (default on join) | 3.95 µs | 5.50 µs | 7,435 MB/s (4 MiB) |
+| Two Mac mini M1, 2 cables explicit join (MPICH `osu_*`) | ring | off / on | 5.99 / 5.95 µs | 6.88 / 7.80 µs | 7,116 / 4,694 MB/s (4 MiB, −34 %) |
+| Two Mac mini M1, 2 cables joined (`rdmany_perf`) | ring | off / on | — | — | 7,767 / 6,048 MB/s (4 MiB) |
+| MacBook Pro M5 Max ↔ AMD USB4 Linux (`rdmany_perf`) | ring / trust 0 | on (default) | 3.23 µs min / 5.13 µs p50 | 6.81 µs p50 | 2,705 MB/s M5→AMD / 2,613 MB/s AMD→M5 |
+| MacBook Pro M5 Max ↔ AMD USB4 Linux (libfabric `fabtests` + 2×2 concurrent `rdmany-muxd`) | ring / trust 0 | on (default) | 8/8 fabtests PASS | — | 1,301 MB/s combined (2 concurrent 1 MiB streams on 1 cable) |
+| Two Mac mini M1, 2 cables auto-joined + multi-rank mux (MPICH `ppn=2` / `ppn=4`, 4–8 ranks) | ring (`rdmany-muxd`) | off (default on join) | 8 B allreduce 91.7 µs / barrier 79.0 µs (8 ranks) | — | 1 MiB bcast 217.8 µs (4 ranks) / allreduce 953.3 µs (8 ranks) |
+| AMD USB4 ↔ Intel TB4, both Linux (`rdmany_perf`, 2 lanes) | trust 0 | on (default) | 3.60 µs min / 4.48 µs p50 | 7.98 µs p50 | 3,056 MB/s Intel→AMD / 1,321 MB/s AMD→Intel |
+| AMD USB4 ↔ Intel TB4, both Linux (`rdmany_perf`, 1 lane) | trust 0 | on (default) | — | — | 2,987 MB/s Intel→AMD / 1,415 MB/s AMD→Intel |
+
+All single-rank (`ppn=1`) MPICH runs with `FI_RDMANY_MUX=auto` bypassed `rdmany-muxd`
+with 0 helper processes spawned (7,358 MB/s at 4 MiB over two auto-joined cables
+between two Mac mini M1), and all multi-rank runs (`ppn=2`, `ppn=4`, and cross-OS
+2×2 concurrent processes) exited with 0 orphan daemons and 0 leftover shared-memory
+objects. The detailed development-line tables below (2026-11-28 to 2026-12-01) remain for
+historical context and A/B methodology.
 
 ## How to read the tables
 
@@ -89,7 +115,8 @@ of 1 MiB for streaming.
 
 The same pair at other times:
 
-- The night before (extension 0.3.0 on both Macs, night state), ring mode:
+- The night before (the extension's prototype numbered 0.3.0 on both Macs,
+  night state), ring mode:
   5.06 to 5.08 µs at 8 B, 7.60 µs at 4 KiB, 20.8 µs at 51,200 B, 4.56 GB/s
   streaming one way and 4.75 GB/s the other. The previous evening's build gave the same on that
   bench state, so the rise came with the bench, not the code; the table above
@@ -97,8 +124,8 @@ The same pair at other times:
 - Later the same evening, with one Mac under post-boot load (load average 2
   to 5.4), ring mode at 8 B read 3.8 to 8.1 µs at the median, 51,200 B 18.0
   to 20.9 µs, 1 MiB one way 290 µs.
-- On 2026-11-28 the previous generation of this code (extension 0.2.0, the
-  library before the rdma-core port), ring mode, quiet: 2.90 µs at 8 B (p99
+- On 2026-11-28 the development line before the rdma-core port (with the
+  extension's prototype numbered 0.2.0), ring mode, quiet: 2.90 µs at 8 B (p99
   5.65), 4.17 µs at 4 KiB (p99 4.79), 228 µs for 1 MiB one way, 4.72 GB/s
   streaming. TCP over Apple's Thunderbolt Bridge on the same cable: 26 µs at
   8 B one way, 4.72 GB/s streaming.
@@ -108,7 +135,8 @@ cable's rate): one lane is the default between Macs.
 
 ### 1.2 A Mac mini M1 and the Linux laptop (Intel)
 
-Night of 2026-11-28 to 29 (night state); the Mac on extension 0.3.0, the
+Night of 2026-11-28 to 29 (night state); the Mac on the extension's
+prototype numbered 0.3.0, the
 laptop at trust level 2. One way p50, median of five rounds; two sessions
 (03:59 and 05:15 UTC), both given.
 
@@ -392,6 +420,105 @@ a kernel that spins keeps GPU threadgroups busy while it waits.
 - **The idle penalty** of the Linux controllers (section 1.3): the keeper
   removes most of it while the owner polls.
 
+## 7. MPI and WRF on two Mac mini M1, 30 November 2026 (development line)
+
+These were measured with the development line; the MPI document
+(`integrations/mpi/README.md`) carries figures measured with this release's
+library.
+
+**Conditions of 7.1 to 7.4.** Two Mac mini M1 (16 GiB and 8 GiB), macOS
+26.3, the kernel extension 0.4.2. One direct Thunderbolt cable at 40 Gb/s
+(two for 7.3), one lane on wire hop 10 at both ends. MPICH 5.0.2
+`ch4:ofi` over libfabric 2.7.0 with this project's plug-in, both from the
+development line of 30 November. OSU micro-benchmarks 7.5.3 with their
+defaults. The launcher and PMI ran over the wired Ethernet between the
+Macs. Medians of three runs, the two modes alternated within each round;
+latency in µs one way, bandwidth in MB/s.
+The 0.2.0 release head was re-verified on two Mac mini M1 (2026-12-06/07,
+extension 0.4.5/`0.2.0`, R2 on for one cable and off by default for two-cable
+joins): single-cable MPICH read 10.13 µs (8 B) / 2,887 MB/s (4 MiB) in
+kernel-mediated mode and 4.12 µs (8 B) / 4,735 MB/s (4 MiB) in ring mode; the
+two-cable figures in 7.3 below are from 0.2.0.
+
+### 7.1 fabtests across the cable
+
+libfabric's own tests of the plug-in (RDM and tagged messages, with and
+without data checks and delivery completions): 23 of 23 passed in
+kernel-mediated mode and 23 of 23 in ring mode.
+
+### 7.2 MPICH: its yield in kernel-mediated mode
+
+MPICH's progress loop yields the processor (`sched_yield`) while it waits.
+In kernel-mediated mode the extension's work for each arriving frame runs
+on that core, so the yield delays it; in ring mode there is no such work.
+The same MPICH build with `sched_yield` made to return at once (a library
+loaded into the OSU program for this test):
+
+| Size | kernel-mediated | kernel-mediated, no yield | ring | ring, no yield |
+|---|---|---|---|---|
+| 8 B | 13.66 | 6.93 | 4.04 | 3.73 |
+| 4 KiB | 16.21 | 8.83 | 5.24 | 5.02 |
+| 64 KiB | 42.93 | 31.27 | 23.43 | 23.39 |
+| 1 MiB | 327.74 | 327.35 | 235.03 | 234.94 |
+
+Open MPI does not yield there; its own figures are in the MPI document.
+
+### 7.3 Two cables joined into one link (automatic or `RDMANY_JOIN_DEVICES`)
+
+Measured on 0.2.0 between two Mac mini M1 in ring mode (2026-12-07, extension
+0.4.5/`0.2.0`, MPICH 5.0.2 `ch4:ofi`, OSU 7.5.3), showing both Stage R2 states
+(R2 off is the default on a multi-cable join; R2 on is the default on one cable):
+
+| Row | 2 cables auto-joined, ring (R2 off) | 2 cables explicit join, ring (R2 off) | 2 cables joined, ring (R2 on) | 1 cable, ring (R2 on) |
+|---|---|---|---|---|
+| `osu_latency` 8 B | 3.95 µs | 5.99 µs | 5.95 µs | 4.12 to 5.05 µs |
+| `osu_latency` 4 KiB | 5.50 µs | 6.88 µs | 7.80 µs | 6.57 µs |
+| `osu_bw` 64 KiB | 6,127 MB/s | 5,885 MB/s | 4,246 MB/s (−28 %) | 4,568 MB/s |
+| `osu_bw` 1 MiB | 7,386 MB/s | 6,953 MB/s | 4,707 MB/s (−32 %) | 4,722 MB/s |
+| `osu_bw` 4 MiB | 7,435 MB/s | 7,116 MB/s | 4,694 MB/s (−34 %) | 4,725 MB/s |
+
+Verbs `rdmany_perf` over the same two-cable join in ring mode read 7,767 MB/s
+(R2 off) and 6,048 MB/s (R2 on) at 4 MiB. Joined, the kernel-mediated mode is
+slower than one cable (2,048 against 3,670 MB/s on 2026-11-30), a known fault:
+use ring mode to join cables on a Mac. Two cables between two Macs also form a
+loop through macOS's Thunderbolt Bridge: take the ports out of it first
+(`docs/install-macos.md`, section 7).
+
+### 7.4 Against TCP over the wired Ethernet
+
+The same MPICH over libfabric's own `tcp` provider, on the Macs' direct
+1 Gb/s Ethernet:
+
+| Row | ring | kernel-mediated | libfabric `tcp`, 1 Gb/s Ethernet |
+|---|---|---|---|
+| osu_latency 8 B | 4.05 | 13.79 | 116.15 |
+| osu_latency 1 MiB | 235.14 | 327.94 | 9,365.62 |
+| osu_bw 4 MiB | 4,736 | 3,670 | 117.67 |
+| osu_allreduce 1 MiB (one run) | 303.53 | 681.96 | 9,756.72 |
+
+The Ethernet here is 1 Gb/s: these rows compare with that link, not with
+faster networks.
+
+### 7.5 WRF
+
+WRF 4.8.1, the idealised case `em_quarter_ss`: 60 simulated minutes, 300
+steps, history every 10 minutes. Open MPI 5.0.10 `mtl ofi` with Fortran
+(clang 21.1.8 and gfortran 15.3), libfabric 2.7.0 with this project's
+plug-in, the kernel extension 0.4.3, macOS 26.3. One run each; the mean
+time per step over steps 2 to 300. All five history files are byte for
+byte the same.
+
+| Run | Ranks | Mean time per step |
+|---|---|---|
+| two Macs, one cable, one lane, ring mode | 1 rank × 4 OpenMP threads per Mac | 18.0 ms |
+| two Macs, one cable, kernel-mediated | the same | 22.3 ms |
+| two Macs over libfabric's `tcp` on a direct 1 Gb/s Ethernet | the same | 64.0 ms |
+| one Mac alone (16 GiB), Open MPI's shared memory | 2 ranks × 4 threads | 29.4 ms |
+| one Mac alone (8 GiB), the same | 2 ranks × 4 threads | 27.2 ms |
+
+The two-Mac runs have twice the cores of the one-Mac runs: the one-Mac
+rows are the correctness reference, not a comparison of transports.
+
 ## How to reproduce
 
 The tools are in this tree: `rdmany_perf` and rdma-core's stock examples
@@ -402,20 +529,22 @@ TCP (port 18515, `-p` to change it) and then measures over the cable.
 `benchmarks/scripts/` holds small wrappers; `benchmarks/scripts/README.md`
 says what each does.
 
-- **Section 1 and 2, latency**: server `rdmany_perf lat -d <device>`; client
-  `rdmany_perf lat -d <device> -n 20000 -w 500 -v -s 8,4096,51200,1048576
-  <server address>` (3,000 instead of 20,000 for the kernel-mediated Mac
-  runs). `-R` on both ends swaps who measures. Repeat for rounds and take the
-  median of the `p50=` values of the `R lat` lines.
-- **Throughput**: server `rdmany_perf bw -d <device>`; client `rdmany_perf
-  bw -d <device> -n 2000 -s 52429,1048576 <server address>`; with `-R` at
-  both ends the server sends. The rate is `MBps=` in the `R bw` line, which
-  the sending end prints.
+- **Section 1 and 2, latency**: server `rdmany_perf lat -d <device> -a
+  <server address>` (without `-a` the listener binds the device's
+  designated address, else 127.0.0.1); client `rdmany_perf lat -d <device>
+  -n 20000 -w 500 -v -s 8,4096,51200,1048576 <server address>` (3,000
+  instead of 20,000 for the kernel-mediated Mac runs). `-R` on both ends
+  swaps who measures. Repeat for rounds and take the median of the `p50=`
+  values of the `R lat` lines.
+- **Throughput**: server `rdmany_perf bw -d <device> -a <server address>`;
+  client `rdmany_perf bw -d <device> -n 2000 -s 52429,1048576 <server
+  address>`; with `-R` at both ends the server sends. The rate is `MBps=` in
+  the `R bw` line, which the sending end prints.
 - **Mac mode and lanes**: `RDMANY_TB_MODE=ring` on the Mac for ring mode;
   `RDMANY_LANES=-` or `RDMANY_LANES=-,11` at both ends; on Linux
   `RDMANY_TB_DOORBELL=post|ioctl|map` for trust levels 0, 1, 2.
-- **Toward an AMD host**, read the root `README.md` ("What does not run, or
-  not yet") first. The runs of sections 1.3, 1.4 and 2 left at least 15 s
+- **Toward an AMD host**, read `docs/semantics.md` ("Known limits of 0.2")
+  and `docs/install-linux.md` first. The runs of sections 1.3, 1.4 and 2 left at least 15 s
   between the end of one process and the start of the next toward the AMD
   host, a rule of the bench that day, kept for comparable figures.
 - **The A/B columns**: the engine's own front is `build/engine/rdmany_perf`

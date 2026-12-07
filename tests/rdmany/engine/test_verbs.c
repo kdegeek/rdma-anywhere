@@ -18,21 +18,30 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <arpa/inet.h>
 #if defined(__GLIBC__)
 #include <malloc.h>
 #endif
 #if defined(__linux__)
 #include <sys/prctl.h>
+#endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
 #endif
 
 #include <infiniband/verbs.h>
@@ -40,11 +49,90 @@
 #include "rdmany/link_route.h"
 #include "rdmany/wire.h"
 
-#define CHECK(cond, ...) do { if (!(cond)) { fprintf(stderr, "  [port %u] FAIL %s:%d: %s: ", g_port, __FILE__, __LINE__, #cond); \
-	fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
+/* a check that fails writes its FAIL line, "  [port N] FAIL file:line: condition: message" (fline_check), and ends the
+ * process */
+#define CHECK(cond, ...) do { if (!(cond)) { fline_check(__FILE__, __LINE__, #cond, __VA_ARGS__); exit(1); } } while (0)
 
 static char g_dir[128];
 static uint32_t g_port;
+
+/*
+ * A FAIL line is formatted whole, its prefix, its message and its newline, into one buffer and written with one
+ * write(2) (fline_put). The processes of a scenario share their standard error, and the runners look for a text on a
+ * FAIL line (struct scenario's .fails_with; verdicts.sh's must_fail). Written in three pieces (a call for the prefix,
+ * one for the message, one for the newline), a line let another process's line land between its pieces: in one
+ * must-fail run of rv-peer-restart-place-post (2026-12-02) two processes failed at once, port 2's line went in after
+ * port 1's prefix, port 1's message was pushed onto the next line, and the run was refused, its text on no FAIL line.
+ * A line longer than the buffer is cut, and ends in " [line cut]".
+ * RDMANY_TEST_FAIL_LINE_PIECES=1 (the suite's build only, RDMANY_TESTING): the line in its three pieces again, as
+ * before, for the run of fail-lines-crossed that must fail. g_fline_hook, when set, is called right after the writer's
+ * first output of a line: the whole line, or its first piece (fail-lines-crossed).
+ */
+#define FLINE_MAX 16384
+
+static void (*g_fline_hook)(void);
+
+/* the line formatted in b (cap bytes; n, the length it would have had, may pass cap), ended by its newline and written
+ * with one write(2) to fd; errno kept */
+static void fline_put(int fd, char *b, size_t cap, size_t n)
+{
+	static const char cut[] = " [line cut]\n";
+	const char *p = b;
+	int e = errno;
+
+	if (n < cap) {
+		b[n++] = '\n';
+	} else {
+		memcpy(b + cap - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
+		n = cap;
+	}
+	while (n > 0) {
+		ssize_t w = write(fd, p, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			break;
+		p += w;
+		n -= (size_t)w;
+	}
+	errno = e;
+}
+
+static void __attribute__((format(printf, 4, 5))) fline_check(const char *file, int line, const char *cond,
+								 const char *fmt, ...)
+{
+	char b[FLINE_MAX];
+	va_list ap;
+	size_t n;
+	int k;
+
+#ifdef RDMANY_TESTING
+	const char *pieces = getenv("RDMANY_TEST_FAIL_LINE_PIECES");
+
+	if (pieces && *pieces && atoi(pieces)) {
+		fprintf(stderr, "  [port %u] FAIL %s:%d: %s: ", g_port, file, line, cond);
+		if (g_fline_hook)
+			g_fline_hook();
+		va_start(ap, fmt);
+		vfprintf(stderr, fmt, ap);
+		va_end(ap);
+		fputc('\n', stderr);
+		return;
+	}
+#endif
+	k = snprintf(b, sizeof(b), "  [port %u] FAIL %s:%d: %s: ", g_port, file, line, cond);
+	n = k > 0 ? (size_t)k : 0;
+	if (n < sizeof(b)) {
+		va_start(ap, fmt);
+		k = vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+		va_end(ap);
+		n += k > 0 ? (size_t)k : 0;
+	}
+	fline_put(fileno(stderr), b, sizeof(b), n);
+	if (g_fline_hook)
+		g_fline_hook();
+}
 
 static uint64_t now_ms(void)
 {
@@ -56,6 +144,12 @@ static uint64_t now_ms(void)
 static void nap_ms(long ms)
 {
 	struct timespec t = { ms / 1000, (ms % 1000) * 1000000L };
+	nanosleep(&t, NULL);
+}
+
+static void nap_us(long us)
+{
+	struct timespec t = { us / 1000000, (us % 1000000) * 1000L };
 	nanosleep(&t, NULL);
 }
 
@@ -140,8 +234,11 @@ static void host_close(struct host *h)
 }
 
 static enum ibv_qp_type g_qp_type = IBV_QPT_UC;        /* a scenario's side may ask for reliable queue pairs */
+static unsigned g_qp_access;                            /* what a peer may do through the queue pairs (one-sided) */
+static unsigned g_max_rd = 1, g_max_dest_rd = 1;        /* reads at once, each way */
+static unsigned g_retry_cnt = 7;                        /* the retry count a reliable queue pair is given at RTS */
 
-static void link_create(struct link *l, struct host *h, uint32_t peer, int sq, int rq, int cqe)
+static void link_create_sge(struct link *l, struct host *h, uint32_t peer, int sq, int rq, int cqe, int ssge, int rsge)
 {
 	struct ibv_qp_init_attr init;
 	l->h = h;
@@ -153,8 +250,8 @@ static void link_create(struct link *l, struct host *h, uint32_t peer, int sq, i
 	init.recv_cq = l->cq;
 	init.cap.max_send_wr = (uint32_t)sq;
 	init.cap.max_recv_wr = (uint32_t)rq;
-	init.cap.max_send_sge = 2;
-	init.cap.max_recv_sge = 2;
+	init.cap.max_send_sge = (uint32_t)ssge;
+	init.cap.max_recv_sge = (uint32_t)rsge;
 	init.qp_type = g_qp_type;
 	l->qp = ibv_create_qp(h->pd, &init);
 	CHECK(l->qp != NULL, "create_qp: %s", strerror(errno));
@@ -166,7 +263,13 @@ static void link_create(struct link *l, struct host *h, uint32_t peer, int sq, i
 	memset(&attr, 0, sizeof(attr));
 	attr.qp_state = IBV_QPS_INIT;
 	attr.port_num = 1;
+	attr.qp_access_flags = g_qp_access;
 	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+}
+
+static void link_create(struct link *l, struct host *h, uint32_t peer, int sq, int rq, int cqe)
+{
+	link_create_sge(l, h, peer, sq, rq, cqe, 2, 2);
 }
 
 /* What verbs requires of a reliable connected queue pair's transitions beyond an unreliable one's (the
@@ -181,6 +284,10 @@ static int rts_more(void)
 	return g_qp_type == IBV_QPT_RC ? IBV_QP_TIMEOUT | IBV_QP_RETRY_CNT | IBV_QP_RNR_RETRY | IBV_QP_MAX_QP_RD_ATOMIC : 0;
 }
 
+/* Milliseconds link_connect naps between the exchange of the numbers and the transitions: a scenario sets it for one
+ * binding, to stand for a host that schedules that process late (os-refusals, RF_LATE_MS) */
+static long g_bind_late_ms;
+
 /* INIT, RTR toward the peer's queue pair number idx, RTS. Returns modify's code at RTR. */
 static int link_connect(struct link *l, int idx)
 {
@@ -191,9 +298,12 @@ static int link_connect(struct link *l, int idx)
 	oob_put(key, l->qp->qp_num);
 	key2(key, sizeof(key), "qpn", l->peer, g_port, idx);
 	uint32_t remote = oob_get(key, 20000);
+	if (g_bind_late_ms)
+		nap_ms(g_bind_late_ms);
 	memset(&attr, 0, sizeof(attr));
 	attr.qp_state = IBV_QPS_INIT;
 	attr.port_num = 1;
+	attr.qp_access_flags = g_qp_access;
 	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
 	memset(&attr, 0, sizeof(attr));
 	attr.qp_state = IBV_QPS_RTR;
@@ -207,7 +317,7 @@ static int link_connect(struct link *l, int idx)
 	attr.ah_attr.grh.sgid_index = 1;
 	attr.ah_attr.grh.dgid = l->h->gid;
 	attr.ah_attr.grh.dgid.raw[15] = (uint8_t)l->peer;      /* the peer's GID, as it would publish it */
-	attr.max_dest_rd_atomic = 1;
+	attr.max_dest_rd_atomic = (uint8_t)g_max_dest_rd;
 	attr.min_rnr_timer = 1;
 	int rc = ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | rtr_more());
 	if (rc)
@@ -216,9 +326,9 @@ static int link_connect(struct link *l, int idx)
 	attr.qp_state = IBV_QPS_RTS;
 	attr.sq_psn = 7;
 	attr.timeout = 14;
-	attr.retry_cnt = 7;
+	attr.retry_cnt = (uint8_t)g_retry_cnt;
 	attr.rnr_retry = 7;
-	attr.max_rd_atomic = 1;
+	attr.max_rd_atomic = (uint8_t)g_max_rd;
 	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
 	return 0;
 }
@@ -553,8 +663,15 @@ static void sc_limits_a(void)
 	wr.opcode = IBV_WR_SEND;
 	CHECK(ibv_post_send(l.qp, &wr, &bad) == EINVAL && bad == &wr, "a buffer outside its region must be refused");
 	sge.length = 16;
-	wr.opcode = IBV_WR_RDMA_WRITE;
-	CHECK(ibv_post_send(l.qp, &wr, &bad) == EOPNOTSUPP, "RDMA write must be refused");
+	wr.opcode = (enum ibv_wr_opcode)0x7f;
+	CHECK(ibv_post_send(l.qp, &wr, &bad) == EOPNOTSUPP, "an opcode the engine does not know must be refused");
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	if (!da.max_qp_rd_atom) {
+		/* a back end without one-sided operations (the card's) refuses them at the post */
+		wr.opcode = IBV_WR_RDMA_WRITE;
+		CHECK(ibv_post_send(l.qp, &wr, &bad) == EOPNOTSUPP, "RDMA write must be refused where it is not done");
+	}
 	oob_get("limits-done", 60000);
 	ibv_dereg_mr(mr);
 	link_destroy(&l);
@@ -588,6 +705,1119 @@ static void sc_limits_b(void)
 	oob_put("limits-done", 1);
 	ibv_dereg_mr(mr);
 	link_destroy(&l);
+	host_close(&h);
+}
+
+/* ---- eight scatter entries, receives of no buffer (one-sided step A0) ---------------------- */
+
+#define SGE8_MSGS 6
+/* the lengths of the eight pieces of message m (some empty) */
+static uint32_t sge8_piece(uint32_t m, int i)
+{
+	static const uint32_t base[8] = { 1, 17, 0, 300, 4096, 5, 64, 1000 };
+	return (base[(i + (int)m) % 8] * (m + 1)) % 9000;
+}
+
+static void sc_sge8_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_device_attr da;
+	struct ibv_qp_init_attr init;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0 && da.max_sge == 8, "max_sge %d, expected 8", da.max_sge);
+	/* nine entries are more than the device has */
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 4, NULL, NULL, 0);
+	memset(&init, 0, sizeof(init));
+	init.send_cq = init.recv_cq = cq;
+	init.cap.max_send_wr = init.cap.max_recv_wr = 2;
+	init.cap.max_send_sge = 9;
+	init.cap.max_recv_sge = 1;
+	init.qp_type = g_qp_type;
+	errno = 0;
+	CHECK(ibv_create_qp(h.pd, &init) == NULL && errno == EINVAL, "a queue pair of 9 send entries must be refused");
+	ibv_destroy_cq(cq);
+	link_create_sge(&l, &h, 2, 4, 4, 16, 8, 8);
+	uint8_t *buf = page_alloc(65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 65536, 0);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t m = 0; m < SGE8_MSGS; m++) {
+		/* message m gathered from eight pieces scattered over the buffer, in reverse order of address; the
+		 * odd messages inline (their total under 256 bytes) */
+		int inl = m & 1;
+		struct ibv_sge sge[8];
+		uint32_t total = 0, at = 60000;
+		uint8_t whole[40000];
+		for (int i = 0; i < 8; i++) {
+			uint32_t n = inl ? (uint32_t)(i * 5 + (int)m) : sge8_piece(m, i);
+			at -= n + 32;
+			sge[i] = (struct ibv_sge){ .addr = (uintptr_t)(buf + at), .length = n, .lkey = mr->lkey };
+			total += n;
+		}
+		fill(whole, total, m);
+		for (int i = 0, off = 0; i < 8; off += (int)sge[i].length, i++)
+			memcpy((void *)(uintptr_t)sge[i].addr, whole + off, sge[i].length);
+		struct ibv_send_wr wr, *bad = NULL;
+		memset(&wr, 0, sizeof(wr));
+		wr.wr_id = m;
+		wr.sg_list = sge;
+		wr.num_sge = 8;
+		wr.opcode = IBV_WR_SEND;
+		wr.send_flags = IBV_SEND_SIGNALED | (inl ? IBV_SEND_INLINE : 0);
+		CHECK(ibv_post_send(l.qp, &wr, &bad) == 0, "post_send of 8 entries, message %u", m);
+		if (inl)                /* inline: the caller's buffers may change at once */
+			memset(buf + at, 0xEE, 60000 - at);
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == m, "send %u: status %d", m,
+		      wc.status);
+		char key[32];
+		snprintf(key, sizeof(key), "sge8-total-%u", m);
+		oob_put(key, total);
+		snprintf(key, sizeof(key), "sge8-got-%u", m);
+		oob_get(key, 20000);
+	}
+	oob_get("sge8-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_sge8_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	host_open(&h);
+	link_create_sge(&l, &h, 1, 4, 4, 16, 8, 8);
+	uint8_t *buf = page_alloc(65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t m = 0; m < SGE8_MSGS; m++) {
+		/* eight pieces of 5,000 bytes, every other one 7 bytes off a page */
+		struct ibv_sge sge[8];
+		for (int i = 0; i < 8; i++)
+			sge[i] = (struct ibv_sge){ .addr = (uintptr_t)(buf + (size_t)i * 8192 + (i & 1 ? 7 : 0)), .length = 5000,
+						   .lkey = mr->lkey };
+		struct ibv_recv_wr wr = { .wr_id = m, .sg_list = sge, .num_sge = 8 }, *bad = NULL;
+		CHECK(ibv_post_recv(l.qp, &wr, &bad) == 0, "post_recv of 8 entries");
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV, "receive %u: status %d",
+		      m, wc.status);
+		char key[32];
+		snprintf(key, sizeof(key), "sge8-total-%u", m);
+		uint32_t total = oob_get(key, 20000);
+		CHECK(wc.byte_len == total, "receive %u: %u bytes, expected %u", m, wc.byte_len, total);
+		uint8_t whole[40000];
+		for (uint32_t i = 0, off = 0; i < 8 && off < total; i++) {
+			uint32_t n = total - off < 5000 ? total - off : 5000;
+			memcpy(whole + off, (void *)(uintptr_t)sge[i].addr, n);
+			off += n;
+		}
+		CHECK(same(whole, total, m), "message %u gathered from 8 entries and scattered over 8 differs", m);
+		snprintf(key, sizeof(key), "sge8-got-%u", m);
+		oob_put(key, 1);
+	}
+	oob_put("sge8-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* A receive of no buffer takes a message of no payload; a longer message completes it with a length error at
+ * this end and a remote invalid request at the sender (an unreliable queue pair goes on). */
+static int post_recv_none(struct link *l, uint64_t id)
+{
+	struct ibv_recv_wr wr = { .wr_id = id, .sg_list = NULL, .num_sge = 0 }, *bad = NULL;
+	return ibv_post_recv(l->qp, &wr, &bad);
+}
+
+static void sc_recv_zero_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("rz-posted-1", 20000);
+	CHECK(post_send(&l, mr, buf, 0, 1) == 0, "post_send of 0 bytes");
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "empty send: status %d", wc.status);
+	oob_get("rz-posted-2", 20000);
+	CHECK(post_send(&l, mr, buf, 1, 2) == 0, "post_send of 1 byte");
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR && wc.wr_id == 2,
+	      "a byte into a receive of no buffer: status %d, expected a remote invalid request", wc.status);
+	oob_get("rz-posted-3", 20000);
+	fill(buf, 100, 3);
+	CHECK(post_send(&l, mr, buf, 100, 3) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 3, "send after the error: status %d",
+	      wc.status);
+	oob_get("rz-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_recv_zero_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	/* one posted before the queue pair has its peer, kept and posted at ready-to-receive */
+	CHECK(post_recv_none(&l, 1) == 0, "a receive of no buffer must be accepted");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("rz-posted-1", 1);
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && wc.byte_len == 0 &&
+	      wc.opcode == IBV_WC_RECV, "empty message into a receive of no buffer: status %d len %u", wc.status, wc.byte_len);
+	CHECK(post_recv_none(&l, 2) == 0, "post_recv of no buffer");
+	oob_put("rz-posted-2", 1);
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_LOC_LEN_ERR && wc.wr_id == 2 && wc.byte_len == 1,
+	      "a byte into a receive of no buffer: status %d len %u, expected a local length error of 1 byte", wc.status, wc.byte_len);
+	CHECK(post_recv(&l, mr, buf, 4096, 3) == 0, "post_recv");
+	oob_put("rz-posted-3", 1);
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 100 && same(buf, 100, 3),
+	      "message after the error: status %d", wc.status);
+	oob_put("rz-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* ---- keys (one-sided step A1) ---------------------------------------------------------------- */
+
+/* The engine's own keys: index << 18 | 18 random bits, the index unique among live regions, the tag never the
+ * one its index had before, nothing that looks like a counter. Then a stale key on the index its region left. */
+#define KEY_SHIFT 18
+static void sc_keys(void)
+{
+	struct host h;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	enum { N = 2000 };
+	static struct ibv_mr *mrs[N];
+	static uint32_t keys[N];
+	unsigned bits[KEY_SHIFT] = { 0 }, distinct = 0;
+	for (int i = 0; i < N; i++) {
+		mrs[i] = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(mrs[i], "reg_mr %d: %s", i, strerror(errno));
+		keys[i] = mrs[i]->lkey;
+		CHECK(mrs[i]->rkey == keys[i], "lkey and rkey differ");
+		CHECK(keys[i] >> KEY_SHIFT, "key 0x%x has no index above the tag: a counter?", keys[i]);
+		for (int b = 0; b < KEY_SHIFT; b++)
+			bits[b] += (keys[i] >> b) & 1;
+		for (int j = 0; j < i; j++)
+			CHECK(keys[j] >> KEY_SHIFT != keys[i] >> KEY_SHIFT, "two live regions share index %u", keys[i] >> KEY_SHIFT);
+	}
+	for (int i = 0; i < N; i++) {
+		int seen = 0;
+		for (int j = 0; j < i && !seen; j++)
+			seen = (keys[j] & ((1u << KEY_SHIFT) - 1)) == (keys[i] & ((1u << KEY_SHIFT) - 1));
+		distinct += !seen;
+	}
+	/* 2,000 draws of 18 bits: about 1,992 distinct values expected; each bit set in about half */
+	CHECK(distinct > 1900, "only %u distinct tags in %d keys", distinct, N);
+	/* the indexes too, from a random start each time: spread over the table, hardly ever one after the other */
+	unsigned lo = ~0u, hi = 0, next = 0;
+	for (int i = 0; i < N; i++) {
+		unsigned k = keys[i] >> KEY_SHIFT;
+		lo = k < lo ? k : lo;
+		hi = k > hi ? k : hi;
+		next += i && k == (keys[i - 1] >> KEY_SHIFT) + 1;
+	}
+	CHECK(hi - lo > 12000 && next < 40, "indexes from %u to %u, %u times one after the one before: a counter?", lo, hi, next);
+	for (int b = 0; b < KEY_SHIFT; b++)
+		CHECK(bits[b] > N * 2 / 5 && bits[b] < N * 3 / 5, "tag bit %d set in %u of %d keys", b, bits[b], N);
+	for (int i = 0; i < N; i++)
+		CHECK(ibv_dereg_mr(mrs[i]) == 0, "dereg_mr");
+
+	/* fill the table, free one entry in the middle, register again: the new region takes that index with
+	 * another tag, the old key is refused there, the new one works */
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(h.ctx, &da) == 0 && da.max_mr > 0, "query_device");
+	struct ibv_mr **all = calloc((size_t)da.max_mr + 1, sizeof(*all));
+	int n = 0;
+	while (n <= da.max_mr && (all[n] = ibv_reg_mr(h.pd, buf, 4096, 0)) != NULL)
+		n++;
+	CHECK(n == da.max_mr, "%d regions registered, the device says %d", n, da.max_mr);
+	int mid = n / 2;
+	uint32_t old = all[mid]->lkey;
+	CHECK(ibv_dereg_mr(all[mid]) == 0, "dereg_mr");
+	all[mid] = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(all[mid], "reg_mr into the one free index");
+	uint32_t now = all[mid]->lkey;
+	/* the engine's own table is full: the one free index is taken again, with another tag (through a kernel whose
+	 * index space is larger than a device's share, another index may come: the old key is refused all the same) */
+	CHECK(now != old, "the key 0x%x given again", old);
+	CHECK(now >> KEY_SHIFT == old >> KEY_SHIFT || da.max_mr < 16383, "keys 0x%x then 0x%x: the one free index not "
+	      "taken", old, now);
+	struct link l;
+	link_create(&l, &h, 2, 4, 4, 16);
+	struct ibv_sge sge = { .addr = (uintptr_t)buf, .length = 16, .lkey = old };
+	struct ibv_send_wr wr, *bad = NULL;
+	memset(&wr, 0, sizeof(wr));
+	wr.sg_list = &sge;
+	wr.num_sge = 1;
+	wr.opcode = IBV_WR_SEND;
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(ibv_post_send(l.qp, &wr, &bad) == EINVAL && bad == &wr, "a stale key must be refused");
+	sge.lkey = now + 1;
+	CHECK(ibv_post_send(l.qp, &wr, &bad) == EINVAL && bad == &wr, "a key one above a live one must be refused");
+	sge.lkey = now;
+	wr.wr_id = 5;
+	wr.send_flags = IBV_SEND_SIGNALED;
+	struct ibv_wc wc;
+	CHECK(ibv_post_send(l.qp, &wr, &bad) == 0, "the key that took the index must be taken");
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 5, "send: status %d", wc.status);
+	oob_get("keys-got", 20000);
+	link_destroy(&l);
+	for (int i = 0; i < n; i++)
+		CHECK(ibv_dereg_mr(all[i]) == 0, "dereg_mr");
+	free(all);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_keys_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 60000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 16, "receive: status %d", wc.status);
+	oob_put("keys-got", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* ---- one-sided operations (step A2): write, write with immediate, send with immediate, read ---------------- */
+
+static void oob_put64(const char *key, uint64_t v)
+{
+	char k[96];
+	snprintf(k, sizeof(k), "%s-hi", key);
+	oob_put(k, (uint32_t)(v >> 32));
+	snprintf(k, sizeof(k), "%s-lo", key);
+	oob_put(k, (uint32_t)v);
+}
+
+static uint64_t oob_get64(const char *key, int timeout_ms)
+{
+	char k[96];
+	snprintf(k, sizeof(k), "%s-hi", key);
+	uint64_t hi = oob_get(k, timeout_ms);
+	snprintf(k, sizeof(k), "%s-lo", key);
+	return hi << 32 | oob_get(k, timeout_ms);
+}
+
+/* A region of the target that a peer may name: its address and key told out of band under `name`. */
+struct rmem {
+	uint8_t *buf;
+	size_t len;
+	struct ibv_mr *mr;
+};
+
+static void rmem_expose(struct host *h, struct ibv_pd *pd, struct rmem *m, size_t len, int access, const char *name)
+{
+	char k[96];
+	m->buf = page_alloc(len);
+	m->len = len;
+	m->mr = ibv_reg_mr(pd ? pd : h->pd, m->buf, len, access);
+	CHECK(m->mr, "reg_mr of %zu bytes with access 0x%x: %s", len, access, strerror(errno));
+	snprintf(k, sizeof(k), "%s-addr", name);
+	oob_put64(k, (uintptr_t)m->buf);
+	snprintf(k, sizeof(k), "%s-key", name);
+	oob_put(k, m->mr->rkey);
+}
+
+struct rref {
+	uint64_t addr;
+	uint32_t rkey;
+};
+
+static struct rref rref_get(const char *name)
+{
+	char k[96];
+	struct rref r;
+	snprintf(k, sizeof(k), "%s-addr", name);
+	r.addr = oob_get64(k, 20000);
+	snprintf(k, sizeof(k), "%s-key", name);
+	r.rkey = oob_get(k, 20000);
+	return r;
+}
+
+/* One one-sided request of one buffer (none when buf is NULL). */
+static int post_rma(struct link *l, enum ibv_wr_opcode op, struct ibv_mr *mr, void *buf, uint32_t len, uint64_t raddr,
+		    uint32_t rkey, uint64_t id, unsigned flags, uint32_t imm)
+{
+	struct ibv_sge sge = { .addr = (uintptr_t)buf, .length = len, .lkey = mr ? mr->lkey : 0 };
+	struct ibv_send_wr wr, *bad = NULL;
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = id;
+	wr.sg_list = buf ? &sge : NULL;
+	wr.num_sge = buf ? 1 : 0;
+	wr.opcode = op;
+	wr.send_flags = flags;
+	wr.wr.rdma.remote_addr = raddr;
+	wr.wr.rdma.rkey = rkey;
+	wr.imm_data = imm;
+	return ibv_post_send(l->qp, &wr, &bad);
+}
+
+/* One atomic (IBV_WR_ATOMIC_FETCH_AND_ADD or IBV_WR_ATOMIC_CMP_AND_SWP) whose value found lands in `res`. */
+static int post_atomic(struct link *l, enum ibv_wr_opcode op, struct ibv_mr *mr, void *res, uint32_t len, uint64_t raddr,
+		       uint32_t rkey, uint64_t compare_add, uint64_t swap, uint64_t id, unsigned flags)
+{
+	struct ibv_sge sge = { .addr = (uintptr_t)res, .length = len, .lkey = mr ? mr->lkey : 0 };
+	struct ibv_send_wr wr, *bad = NULL;
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = id;
+	wr.sg_list = &sge;
+	wr.num_sge = 1;
+	wr.opcode = op;
+	wr.send_flags = flags;
+	wr.wr.atomic.remote_addr = raddr;
+	wr.wr.atomic.rkey = rkey;
+	wr.wr.atomic.compare_add = compare_add;
+	wr.wr.atomic.swap = swap;
+	return ibv_post_send(l->qp, &wr, &bad);
+}
+
+static uint64_t now_ns_t(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+
+/* Wait (calling no verb) until `n` bytes at `buf` hold pattern `number`; 0 after timeout_ms. */
+static int wait_same(const uint8_t *buf, uint32_t n, uint32_t number, int timeout_ms)
+{
+	uint64_t end = now_ms() + (uint64_t)timeout_ms;
+	for (unsigned spins = 0;; spins++) {
+		if (same(buf, n, number))
+			return 1;
+		if ((spins & 0xFF) == 0 && now_ms() >= end)
+			return 0;
+	}
+}
+
+#define OW_MAX (20u << 20)
+static const uint32_t ow_sizes[] = { 0, 1, 8, 15, 4095, 4096, 65536, 1u << 20, OW_MAX };
+#define OW_N (sizeof(ow_sizes) / sizeof(ow_sizes[0]))
+
+/* Writes of every size into the target, which calls no verb meanwhile: a reliable queue pair's completion means the
+ * data is in the target's memory; an unreliable one's that it left. The empty write goes as UCX's flush: address 0,
+ * key 0, no buffer. Then sixteen unsignaled writes and a signaled one: one completion. */
+static void write_a(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = type;
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 256);
+	uint8_t *src = page_alloc(OW_MAX + 64);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, OW_MAX + 64, 0);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ow");
+	for (uint32_t i = 0; i < OW_N; i++) {
+		uint32_t n = ow_sizes[i], off = i & 1 ? 7 : 0;
+		char key[32];
+		fill(src, n, i);
+		int rc = n ? post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, n, r.addr + off, r.rkey, i, IBV_SEND_SIGNALED, 0)
+			   : post_rma(&l, IBV_WR_RDMA_WRITE, NULL, NULL, 0, 0, 0, i, IBV_SEND_SIGNALED, 0);
+		CHECK(rc == 0, "post of a write of %u bytes: %s", n, strerror(rc));
+		CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of a write of %u bytes", n);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RDMA_WRITE && wc.wr_id == i,
+		      "write of %u bytes: status %d (%s) opcode %d", n, wc.status, ibv_wc_status_str(wc.status), wc.opcode);
+		snprintf(key, sizeof(key), "ow-done-%u", i);
+		oob_put(key, n);
+		snprintf(key, sizeof(key), "ow-seen-%u", i);
+		oob_get(key, 30000);
+	}
+	for (uint32_t k = 0; k < 17; k++) {
+		fill(src + k * 4096, 4096, 100 + k);
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src + k * 4096, 4096, r.addr + k * 4096, r.rkey, 200 + k,
+			       k == 16 ? IBV_SEND_SIGNALED : 0, 0) == 0, "post");
+	}
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 216, "the signaled one of 17: "
+	      "status %d wr_id %llu", wc.status, (unsigned long long)wc.wr_id);
+	CHECK(poll_one(&l, &wc, 100) == 0, "an unsignaled write completed");
+	oob_put("ow-batch", 1);
+	oob_get("ow-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+static void write_b(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	g_qp_type = type;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, OW_MAX + 64, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ow");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	/* from here on no verb, until the end */
+	for (uint32_t i = 0; i < OW_N; i++) {
+		char key[32];
+		uint32_t off = i & 1 ? 7 : 0;
+		snprintf(key, sizeof(key), "ow-done-%u", i);
+		uint32_t n = oob_get(key, 60000);
+		if (type == IBV_QPT_RC)
+			CHECK(same(m.buf + off, n, i), "a write of %u bytes completed and is not in memory", n);
+		else
+			CHECK(wait_same(m.buf + off, n, i, 10000), "a write of %u bytes never landed", n);
+		snprintf(key, sizeof(key), "ow-seen-%u", i);
+		oob_put(key, 1);
+	}
+	oob_get("ow-batch", 60000);
+	for (uint32_t k = 0; k < 17; k++)
+		CHECK(wait_same(m.buf + k * 4096, 4096, 100 + k, 10000), "write %u of the unsignaled batch is not in memory", k);
+	oob_put("ow-end", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_write_rc_a(void) { write_a(IBV_QPT_RC); }
+static void sc_write_rc_b(void) { write_b(IBV_QPT_RC); }
+static void sc_write_uc_a(void) { write_a(IBV_QPT_UC); }
+static void sc_write_uc_b(void) { write_b(IBV_QPT_UC); }
+
+/* FastReduce's exchange (another inference engine's reduction between two hosts), as that engine's source has it:
+ * a payload region and a flag region, each registered LOCAL_WRITE | REMOTE_WRITE; a reliable queue pair of 4,096 send
+ * entries, one receive, one scatter entry each way and 64 bytes inline, access REMOTE_WRITE | LOCAL_WRITE,
+ * max_dest_rd_atomic and max_rd_atomic 1; per round a write of the row (unsignaled) chained to a 4-byte write of the
+ * round's number into the peer's flag (inline, signaled, no key), then a drain of the completion queue that waits for
+ * nothing. Both ranks; each waits for its peer's flag by reading memory and calls no verb meanwhile. The row carries
+ * the time of its post: the receiving rank says how long until its flag was seen (one clock: one machine). Rounds back
+ * to back, then 5 ms, 50 ms and 1.5 s apart (the progress thread's spin, doze and idle). */
+#define FR_ROUNDS_FAST 2000u
+#define FR_ROUNDS (FR_ROUNDS_FAST + 40u + 20u + 3u)
+#define FR_SLOTS 4u
+#define FR_ELEMS 32768u
+static void fastreduce_side(uint32_t peer, int rank)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc[64];
+	struct ibv_qp_init_attr init;
+	host_open(&h);
+	l.h = &h;
+	l.peer = peer;
+	l.cq = ibv_create_cq(h.ctx, 4096, NULL, NULL, 0);
+	CHECK(l.cq, "create_cq");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = init.recv_cq = l.cq;
+	init.qp_type = IBV_QPT_RC;
+	init.cap.max_send_wr = 4096;
+	init.cap.max_recv_wr = 1;
+	init.cap.max_send_sge = 1;
+	init.cap.max_recv_sge = 1;
+	init.cap.max_inline_data = 64;
+	l.qp = ibv_create_qp(h.pd, &init);
+	CHECK(l.qp, "create_qp: %s", strerror(errno));
+	size_t data_len = (size_t)FR_SLOTS * 2 * FR_ELEMS * sizeof(float), flag_len = FR_SLOTS * 2 * sizeof(uint32_t);
+	uint8_t *data = page_alloc(data_len);
+	uint32_t *flags = page_alloc(4096);
+	struct ibv_mr *mr_data = ibv_reg_mr(h.pd, data, data_len, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+	struct ibv_mr *mr_flag = ibv_reg_mr(h.pd, flags, flag_len, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+	CHECK(mr_data && mr_flag, "reg_mr");
+	char key[64];
+	snprintf(key, sizeof(key), "fr-data-%d", rank);
+	oob_put64(key, (uintptr_t)data);
+	snprintf(key, sizeof(key), "fr-dkey-%d", rank);
+	oob_put(key, mr_data->rkey);
+	snprintf(key, sizeof(key), "fr-flag-%d", rank);
+	oob_put64(key, (uintptr_t)flags);
+	snprintf(key, sizeof(key), "fr-fkey-%d", rank);
+	oob_put(key, mr_flag->rkey);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_LOCAL_WRITE;
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	snprintf(key, sizeof(key), "fr-data-%d", !rank);
+	uint64_t pdata = oob_get64(key, 20000);
+	snprintf(key, sizeof(key), "fr-dkey-%d", !rank);
+	uint32_t pdkey = oob_get(key, 20000);
+	snprintf(key, sizeof(key), "fr-flag-%d", !rank);
+	uint64_t pflag = oob_get64(key, 20000);
+	snprintf(key, sizeof(key), "fr-fkey-%d", !rank);
+	uint32_t pfkey = oob_get(key, 20000);
+	static uint64_t lat[FR_ROUNDS];
+	for (uint32_t q = 1; q <= FR_ROUNDS; q++) {
+		uint32_t slot = q % FR_SLOTS, n = 4 + (q * 2654435761u) % (FR_ELEMS - 4);
+		uint8_t *own = data + ((size_t)slot * 2 + (size_t)rank) * FR_ELEMS * sizeof(float);
+		if (rank == 0 && q > FR_ROUNDS_FAST)
+			nap_ms(q <= FR_ROUNDS_FAST + 40 ? 5 : q <= FR_ROUNDS_FAST + 60 ? 50 : 1500);
+		fill(own + 8, n * 4 - 8, q * 2 + (uint32_t)rank);
+		uint64_t t0 = now_ns_t();
+		memcpy(own, &t0, 8);
+		struct ibv_sge sge = { .addr = (uintptr_t)own, .length = n * 4, .lkey = mr_data->lkey };
+		struct ibv_send_wr w, fw, *bad = NULL;
+		memset(&w, 0, sizeof(w));
+		w.wr_id = q;
+		w.sg_list = &sge;
+		w.num_sge = 1;
+		w.opcode = IBV_WR_RDMA_WRITE;
+		w.send_flags = 0;
+		w.wr.rdma.remote_addr = pdata + ((size_t)slot * 2 + (size_t)rank) * FR_ELEMS * sizeof(float);
+		w.wr.rdma.rkey = pdkey;
+		uint32_t flagv = q;
+		struct ibv_sge fsge = { .addr = (uintptr_t)&flagv, .length = sizeof(uint32_t), .lkey = 0 };
+		memset(&fw, 0, sizeof(fw));
+		fw.wr_id = q;
+		fw.sg_list = &fsge;
+		fw.num_sge = 1;
+		fw.opcode = IBV_WR_RDMA_WRITE;
+		fw.send_flags = IBV_SEND_INLINE | IBV_SEND_SIGNALED;
+		fw.wr.rdma.remote_addr = pflag + (slot * 2 + (uint32_t)rank) * sizeof(uint32_t);
+		fw.wr.rdma.rkey = pfkey;
+		w.next = &fw;
+		CHECK(ibv_post_send(l.qp, &w, &bad) == 0, "post of round %u", q);
+		int done;
+		do {
+			done = ibv_poll_cq(l.cq, 64, wc);
+			for (int i = 0; i < done; i++)
+				CHECK(wc[i].status == IBV_WC_SUCCESS, "round %llu: %s", (unsigned long long)wc[i].wr_id,
+				      ibv_wc_status_str(wc[i].status));
+		} while (done > 0);
+		/* the peer's row of this round: its flag, by memory alone */
+		volatile uint32_t *pf = &flags[slot * 2 + (uint32_t)!rank];
+		uint64_t end = now_ms() + 20000;
+		for (unsigned spins = 0; *pf != q; spins++)
+			CHECK((spins & 0xFFF) || now_ms() < end, "round %u: the peer's flag never came (it holds %u)", q, *pf);
+		uint64_t t1 = now_ns_t();
+		const uint8_t *row = data + ((size_t)slot * 2 + (size_t)!rank) * FR_ELEMS * sizeof(float);
+		uint64_t pt0;
+		memcpy(&pt0, row, 8);
+		CHECK(same(row + 8, n * 4 - 8, q * 2 + (uint32_t)!rank), "round %u: the flag came before its row", q);
+		lat[q - 1] = t1 - pt0;
+	}
+	/* one way, from the peer's post to the flag seen here */
+	struct { const char *what; uint32_t from, to; } cls[] = {
+		{ "back to back", 100, FR_ROUNDS_FAST }, { "5 ms apart", FR_ROUNDS_FAST, FR_ROUNDS_FAST + 40 },
+		{ "50 ms apart", FR_ROUNDS_FAST + 40, FR_ROUNDS_FAST + 60 }, { "1.5 s apart", FR_ROUNDS_FAST + 60, FR_ROUNDS } };
+	for (unsigned c = 0; c < 4 && rank == 1; c++) {
+		uint32_t k = cls[c].to - cls[c].from;
+		uint64_t *v = lat + cls[c].from;
+		for (uint32_t i = 1; i < k; i++)
+			for (uint32_t j = i; j && v[j - 1] > v[j]; j--) {
+				uint64_t x = v[j];
+				v[j] = v[j - 1];
+				v[j - 1] = x;
+			}
+		printf("  [port %u] fastreduce rounds %s: from the peer's post to its flag seen, p50 %.1f us, p99 %.1f us, max "
+		       "%.1f us (%u rounds)\n", g_port, cls[c].what, v[k / 2] / 1e3, v[k * 99 / 100] / 1e3, v[k - 1] / 1e3, k);
+	}
+	fflush(stdout);                         /* the scenario's process ends by _exit */
+	snprintf(key, sizeof(key), "fr-end-%d", rank);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "fr-end-%d", !rank);
+	oob_get(key, 60000);
+	ibv_dereg_mr(mr_data);
+	ibv_dereg_mr(mr_flag);
+	link_destroy(&l);
+	free(data);
+	free(flags);
+	host_close(&h);
+}
+
+static void sc_fastreduce_a(void) { fastreduce_side(2, 0); }
+static void sc_fastreduce_b(void) { fastreduce_side(1, 1); }
+
+/* Writes with immediate and sends with immediate, on both queue pair types: each takes a receive (of no buffer, or
+ * of a buffer that stays untouched by a write), which completes with the immediate and the length. */
+static void imm_a(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = type;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 64);
+	uint8_t *src = page_alloc(200000);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 200000, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("im");
+	static const uint32_t sizes[] = { 0, 1, 4096, 100000 };
+	for (uint32_t i = 0; i < 12; i++) {
+		uint32_t n = sizes[i % 4];
+		int send = i >= 8;
+		char key[32];
+		snprintf(key, sizeof(key), "im-posted-%u", i);
+		oob_get(key, 30000);
+		fill(src, send ? 32 : n, i);
+		int rc = send ? post_rma(&l, IBV_WR_SEND_WITH_IMM, mr, src, 32, 0, 0, i, IBV_SEND_SIGNALED, htonl(0xA000 + i))
+			      : post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, n ? mr : NULL, n ? src : NULL, n, r.addr, r.rkey, i,
+					 IBV_SEND_SIGNALED, htonl(0xA000 + i));
+		CHECK(rc == 0, "post %u: %s", i, strerror(rc));
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i &&
+		      wc.opcode == (send ? IBV_WC_SEND : IBV_WC_RDMA_WRITE), "request %u: status %d (%s) opcode %d", i, wc.status,
+		      ibv_wc_status_str(wc.status), wc.opcode);
+	}
+	oob_get("im-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+static void imm_b(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = type;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 200000, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "im");
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	static const uint32_t sizes[] = { 0, 1, 4096, 100000 };
+	for (uint32_t i = 0; i < 12; i++) {
+		uint32_t n = sizes[i % 4];
+		int send = i >= 8, none = !send && (i & 1);
+		char key[32];
+		memset(rbuf, 0xAB, 4096);
+		if (none) {
+			struct ibv_recv_wr wr = { .wr_id = 500 + i, .sg_list = NULL, .num_sge = 0 }, *bad = NULL;
+			CHECK(ibv_post_recv(l.qp, &wr, &bad) == 0, "post of a receive of no buffer");
+		} else {
+			CHECK(post_recv(&l, rmr, rbuf, 64, 500 + i) == 0, "post_recv");
+		}
+		snprintf(key, sizeof(key), "im-posted-%u", i);
+		oob_put(key, 1);
+		CHECK(poll_one(&l, &wc, 30000) == 1, "no completion for request %u", i);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 500 + i, "request %u: status %d (%s)", i, wc.status,
+		      ibv_wc_status_str(wc.status));
+		CHECK(wc.opcode == (send ? IBV_WC_RECV : IBV_WC_RECV_RDMA_WITH_IMM), "request %u: opcode %d", i, wc.opcode);
+		CHECK((wc.wc_flags & IBV_WC_WITH_IMM) && wc.imm_data == htonl(0xA000 + i), "request %u: flags 0x%x immediate "
+		      "0x%x", i, wc.wc_flags, ntohl(wc.imm_data));
+		CHECK(wc.byte_len == (send ? 32 : n), "request %u: %u bytes, expected %u", i, wc.byte_len, send ? 32 : n);
+		if (send) {
+			CHECK(same(rbuf, 32, i), "send %u with immediate: payload differs", i);
+		} else {
+			CHECK(same(m.buf, n, i), "write %u with immediate: data not in memory at its completion", i);
+			for (uint32_t k = 0; k < 4096; k++)
+				CHECK(rbuf[k] == 0xAB, "write %u with immediate touched its receive's buffer", i);
+		}
+	}
+	oob_put("im-end", 1);
+	ibv_dereg_mr(m.mr);
+	ibv_dereg_mr(rmr);
+	link_destroy(&l);
+	free(m.buf);
+	free(rbuf);
+	host_close(&h);
+}
+
+static void sc_imm_rc_a(void) { imm_a(IBV_QPT_RC); }
+static void sc_imm_rc_b(void) { imm_b(IBV_QPT_RC); }
+static void sc_imm_uc_a(void) { imm_a(IBV_QPT_UC); }
+static void sc_imm_uc_b(void) { imm_b(IBV_QPT_UC); }
+
+/* os-imm-ring-wrap (design 16, item 8): 3 x 82 messages with an immediate, sends and writes alternated, so that the
+ * records' tails and the target's ring of writes with immediate applied both go round their end several times; every
+ * immediate, length, opcode, payload and written byte checked. Writes of 0 to 8192 bytes, each into its own place. */
+#define RW_N      (3u * 82u)
+#define RW_SLOT   8192u
+#define RW_RQ     64u
+
+static uint32_t rw_slen(uint32_t i) { return 1u + (i * 37u) % 1000u; }
+static uint32_t rw_wlen(uint32_t i) { return (i * 523u) % (RW_SLOT + 1u); }
+
+static void ring_wrap_t(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, RW_RQ, 2 * RW_RQ);
+	rmem_expose(&h, NULL, &m, (RW_N / 2 + 1) * RW_SLOT, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "rw");
+	uint8_t *rbuf = page_alloc(RW_RQ * 1024);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, RW_RQ * 1024, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr, "reg_mr");
+	for (uint32_t k = 0; k < RW_RQ; k++)
+		CHECK(post_recv(&l, rmr, rbuf + (k % RW_RQ) * 1024, 1024, k) == 0, "post_recv %u", k);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < RW_N; i++) {
+		int send = !(i & 1);
+		CHECK(poll_one(&l, &wc, 30000) == 1, "no completion for message %u", i);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "message %u: status %d (%s), wr_id %llu", i, wc.status,
+		      ibv_wc_status_str(wc.status), (unsigned long long)wc.wr_id);
+		CHECK(wc.opcode == (send ? IBV_WC_RECV : IBV_WC_RECV_RDMA_WITH_IMM), "message %u: opcode %d", i, wc.opcode);
+		CHECK((wc.wc_flags & IBV_WC_WITH_IMM) && wc.imm_data == htonl(0xB000u + i), "message %u: flags 0x%x, immediate "
+		      "0x%x", i, wc.wc_flags, ntohl(wc.imm_data));
+		uint32_t n = send ? rw_slen(i) : rw_wlen(i);
+		CHECK(wc.byte_len == n, "message %u: %u bytes, expected %u", i, wc.byte_len, n);
+		if (send)
+			CHECK(same(rbuf + (i % RW_RQ) * 1024, n, i), "send %u with immediate: payload differs", i);
+		else
+			CHECK(same(m.buf + (i / 2) * RW_SLOT, n, i), "write %u with immediate: data not in memory at its completion", i);
+		CHECK(post_recv(&l, rmr, rbuf + (i % RW_RQ) * 1024, 1024, i + RW_RQ) == 0, "post_recv %u", i + RW_RQ);
+	}
+	oob_put("rw-checked", 1);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(rbuf);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void ring_wrap_r(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	unsigned out = 0;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 16, 4, 32);
+	uint8_t *src = page_alloc(RW_N * RW_SLOT);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, RW_N * RW_SLOT, 0);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("rw");
+	for (uint32_t i = 0; i < RW_N; i++) {
+		int send = !(i & 1);
+		uint32_t n = send ? rw_slen(i) : rw_wlen(i);
+		uint8_t *b = src + i * RW_SLOT;
+		fill(b, n, i);
+		if (out == 16) {
+			CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "a completion: status %d (%s)", wc.status,
+			      ibv_wc_status_str(wc.status));
+			out--;
+		}
+		int rc = send ? post_rma(&l, IBV_WR_SEND_WITH_IMM, mr, b, n, 0, 0, i, IBV_SEND_SIGNALED, htonl(0xB000u + i)) :
+			 post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, n ? mr : NULL, n ? b : NULL, n, r.addr + (i / 2) * RW_SLOT, r.rkey,
+				  i, IBV_SEND_SIGNALED, htonl(0xB000u + i));
+		CHECK(rc == 0, "post %u: %s", i, strerror(rc));
+		out++;
+	}
+	for (; out; out--)
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "a completion: status %d (%s)", wc.status,
+		      ibv_wc_status_str(wc.status));
+	oob_get("rw-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+/* os-imm-forged-noflag (design 16, item 6): a write with immediate toward a queue pair that does not allow remote
+ * writes. The write is refused (its requester's request completes as a remote access error), so nothing is kept for its
+ * record, which ends the target's channel: the target's receive never completes with success, nothing lands. */
+static void imm_noflag_t(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "inf");
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr, "reg_mr");
+	CHECK(post_recv(&l, rmr, rbuf, 1024, 7) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "the receive completed with success (opcode %d, byte_len %u): a write with "
+	      "immediate toward a queue pair without remote write was taken", wc.opcode, wc.byte_len);
+	for (uint32_t i = 0; i < 4096; i++)
+		CHECK(m.buf[i] == 0, "byte %u of the region was written: a write toward a queue pair without remote write landed", i);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error state (%d)", l.qp->state);
+	oob_put("inf-checked", 1);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(rbuf);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void imm_noflag_r(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(mr, "reg_mr");
+	fill(buf, 64, 9);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("inf");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0x77) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_REM_ACCESS_ERR && wc.wr_id == 1, "the write with immediate "
+	      "toward a queue pair without remote write: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	oob_get("inf-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* os-imm-forged-zero (the third reviewer's addendum 10, item 3): a write with immediate of no length names no key and
+ * touches no memory, but its queue pair must allow remote writes: toward one that does not it is refused (a remote
+ * access error, the target's receive never a success); toward one that does it completes, byte_len 0. */
+static void imm_zero_t(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	g_qp_access = 0;
+	link_create(&l1, &h, 2, 4, 4, 16);
+	CHECK(post_recv_none(&l1, 11) == 0, "post_recv");
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	link_create(&l2, &h, 2, 4, 4, 16);
+	CHECK(post_recv_none(&l2, 12) == 0, "post_recv");
+	CHECK(link_connect(&l2, 1) == 0, "connect");
+	CHECK(poll_one(&l1, &wc, 30000) == 1, "no completion of the first receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "the receive completed with success (opcode %d, byte_len %u): a write with "
+	      "immediate of no length toward a queue pair without remote write was taken", wc.opcode, wc.byte_len);
+	CHECK(l1.qp->state == IBV_QPS_ERR, "the queue pair without remote write must be in the error state (%d)",
+	      l1.qp->state);
+	oob_put("iz-first", 1);
+	CHECK(poll_one(&l2, &wc, 30000) == 1, "no completion of the second receive");
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 12 && wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM && wc.byte_len == 0 &&
+	      (wc.wc_flags & IBV_WC_WITH_IMM) && wc.imm_data == htonl(0x2E2), "the write with immediate of no length "
+	      "toward a queue pair with remote write: status %d (%s), opcode %d, byte_len %u, immediate 0x%x", wc.status,
+	      ibv_wc_status_str(wc.status), wc.opcode, wc.byte_len, ntohl(wc.imm_data));
+	oob_put("iz-checked", 1);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	host_close(&h);
+}
+
+static void imm_zero_r(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l1, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	link_create(&l2, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l2, 1) == 0, "connect");
+	CHECK(post_rma(&l1, IBV_WR_RDMA_WRITE_WITH_IMM, NULL, NULL, 0, 0, 0, 1, IBV_SEND_SIGNALED, htonl(0x2E1)) == 0, "post");
+	CHECK(poll_one(&l1, &wc, 30000) == 1 && wc.status == IBV_WC_REM_ACCESS_ERR && wc.wr_id == 1, "a write with immediate "
+	      "of no length toward a queue pair without remote write: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	oob_get("iz-first", 30000);
+	CHECK(post_rma(&l2, IBV_WR_RDMA_WRITE_WITH_IMM, NULL, NULL, 0, 0, 0, 2, IBV_SEND_SIGNALED, htonl(0x2E2)) == 0, "post");
+	CHECK(poll_one(&l2, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 && wc.opcode == IBV_WC_RDMA_WRITE,
+	      "a write with immediate of no length toward a queue pair with remote write: status %d (%s)", wc.status,
+	      ibv_wc_status_str(wc.status));
+	oob_get("iz-checked", 30000);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	host_close(&h);
+}
+
+static void settle_watch(struct ibv_qp *qp);
+static void settle_unwatch(void);
+
+/* os-reset-held: a reliable queue pair reset while it holds an unsignaled write's completion (kept silently until the
+ * peer's acknowledgement, with no room reserved in the completion queue), then bound again: its next signaled send
+ * leaves and completes. The reset used to give back one reserved place per held completion, silent ones included: the
+ * queue's count of reserved places wrapped below zero, the queue never had room again, and the send never left. */
+static void reset_held_t(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "rh");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(wait_same(m.buf, 4096, 3, 10000), "the unsignaled write never landed");
+	oob_put("rh-landed", 1);
+	oob_get("rh-a-reset", 30000);
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+	struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = g_qp_access };
+	CHECK(ibv_modify_qp(l.qp, &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(post_recv(&l, m.mr, m.buf + 32768, 1024, 5) == 0, "post_recv");
+	CHECK(link_connect(&l, 1) == 0, "connect again");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 5 && wc.byte_len == 64,
+	      "the send after the requester's reset: status %d (%s), byte_len %u", wc.status, ibv_wc_status_str(wc.status),
+	      wc.byte_len);
+	CHECK(same(m.buf + 32768, 64, 4), "the send after the requester's reset: payload differs");
+	oob_put("rh-checked", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void reset_held_r(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	settle_watch(l.qp);                     /* the write leaves once the channel is up, while this end calls nothing */
+	struct rref r = rref_get("rh");
+	fill(buf, 4096, 3);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 4096, r.addr, r.rkey, 1, 0, 0) == 0, "post");
+	oob_get("rh-landed", 30000);            /* no poll: its completion is still held, silently */
+	settle_unwatch();
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+	oob_put("rh-a-reset", 1);
+	CHECK(link_connect(&l, 1) == 0, "connect again");
+	fill(buf + 4096, 64, 4);
+	CHECK(post_send(&l, mr, buf + 4096, 64, 2) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1, "the send after a reset that held an unsignaled request's completion never "
+	      "completed (its completion queue had no room left)");
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 2, "the send after the reset: status %d (%s)", wc.status,
+	      ibv_wc_status_str(wc.status));
+	oob_get("rh-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* Reads of every size, into one buffer or scattered over eight, one at a time and sixteen at once; the target calls
+ * no verb. RDMANY_TEST_MAX_RD sets max_rd_atomic and max_dest_rd_atomic (0 is taken as 1). */
+#define OR_MAX (20u << 20)
+static void read_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	const char *v = getenv("RDMANY_TEST_MAX_RD");
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = v ? (unsigned)atoi(v) : 16;
+	host_open(&h);
+	link_create_sge(&l, &h, 2, 64, 4, 256, 8, 1);
+	uint8_t *dst = page_alloc(OR_MAX + 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, dst, OR_MAX + 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("or");
+	static const uint32_t sizes[] = { 0, 1, 8, 4101, 65536, 1u << 20, OR_MAX };
+	for (uint32_t i = 0; i < 7; i++) {
+		uint32_t n = sizes[i];
+		memset(dst, 0x5A, n + 64);
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst, n, r.addr, r.rkey, i, IBV_SEND_SIGNALED, 0) == 0, "post read");
+		CHECK(poll_one(&l, &wc, 60000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RDMA_READ &&
+		      wc.wr_id == i && wc.byte_len == n, "read of %u bytes: status %d (%s) opcode %d len %u", n, wc.status,
+		      ibv_wc_status_str(wc.status), wc.opcode, wc.byte_len);
+		CHECK(same(dst, n, 7), "read of %u bytes: data differs", n);
+		CHECK(dst[n] == 0x5A, "a read of %u bytes wrote past its buffer", n);
+	}
+	/* scattered over eight entries */
+	struct ibv_sge sge[8];
+	for (int k = 0; k < 8; k++)
+		sge[k] = (struct ibv_sge){ .addr = (uintptr_t)(dst + (size_t)k * 8192 + 3), .length = 1000 + (uint32_t)k * 333,
+					   .lkey = mr->lkey };
+	uint32_t total = 0;
+	for (int k = 0; k < 8; k++)
+		total += sge[k].length;
+	struct ibv_send_wr wr, *bad = NULL;
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = 77;
+	wr.sg_list = sge;
+	wr.num_sge = 8;
+	wr.opcode = IBV_WR_RDMA_READ;
+	wr.send_flags = IBV_SEND_SIGNALED;
+	wr.wr.rdma.remote_addr = r.addr;
+	wr.wr.rdma.rkey = r.rkey;
+	CHECK(ibv_post_send(l.qp, &wr, &bad) == 0, "post of a read of 8 entries");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == total, "read of 8 entries: %d",
+	      wc.status);
+	uint8_t *whole = page_alloc(total);
+	for (int k = 0, off = 0; k < 8; off += (int)sge[k].length, k++)
+		memcpy(whole + off, (void *)(uintptr_t)sge[k].addr, sge[k].length);
+	CHECK(same(whole, total, 7), "a read scattered over 8 entries differs");
+	free(whole);
+	/* sixteen at once, more than max_rd_atomic when it is smaller: they wait their turn */
+	for (uint32_t k = 0; k < 16; k++)
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst + (size_t)k * 65536, 65536, r.addr + (size_t)k * 65536, r.rkey,
+			       1000 + k, IBV_SEND_SIGNALED, 0) == 0, "post read %u", k);
+	for (uint32_t k = 0; k < 16; k++) {
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1000 + k,
+		      "read %u of 16: status %d wr_id %llu", k, wc.status, (unsigned long long)wc.wr_id);
+	}
+	uint8_t *ref = page_alloc(OR_MAX);
+	fill(ref, 16 * 65536, 7);
+	CHECK(!memcmp(dst, ref, 16 * 65536), "the sixteen reads differ");
+	free(ref);
+	oob_put("or-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(dst);
+	host_close(&h);
+}
+
+static void read_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	const char *v = getenv("RDMANY_TEST_MAX_RD");
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = v ? (unsigned)atoi(v) : 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, OR_MAX, IBV_ACCESS_REMOTE_READ, "or");
+	fill(m.buf, OR_MAX, 7);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("or-end", 120000);              /* no verb meanwhile */
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
 	host_close(&h);
 }
 
@@ -799,44 +2029,6 @@ static void sc_reliable_b(void)
 	_exit(0);                               /* the two messages are here and were never taken */
 }
 
-/* A reliable queue pair toward a library that does not acknowledge (an older one) fails with a message
- * instead of completing sends on trust. */
-static void sc_reliable_old_a(void)
-{
-	struct host h;
-	struct link l;
-	struct ibv_wc wc;
-	g_qp_type = IBV_QPT_RC;
-	host_open(&h);
-	link_create(&l, &h, 2, 8, 8, 64);
-	uint8_t *buf = page_alloc(4096);
-	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
-	CHECK(link_connect(&l, 0) == 0, "connect");
-	fill(buf, 500, 1);
-	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");
-	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status != IBV_WC_SUCCESS, "a reliable send toward a library that does not acknowledge: status %d", wc.status);
-	oob_put("rc-old-done", 1);
-	ibv_dereg_mr(mr);
-	link_destroy(&l);
-	host_close(&h);
-}
-
-static void sc_reliable_old_b(void)
-{
-	struct host h;
-	struct link l;
-	host_open(&h);
-	link_create(&l, &h, 1, 8, 8, 64);      /* unreliable, and (by the scenario's environment) silent about what it took */
-	uint8_t *buf = page_alloc(4096);
-	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
-	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
-	CHECK(link_connect(&l, 0) == 0, "connect");
-	oob_get("rc-old-done", 20000);
-	ibv_dereg_mr(mr);
-	link_destroy(&l);
-	host_close(&h);
-}
-
 /* The policies (RDMANY_TEST_ON_LINK_LOSS): see "a peer lost in silence" below. */
 static int policy_abort(void);
 static void policy_install(void);
@@ -868,6 +2060,11 @@ static int quiet_rule(void)
  * its sends fail with a message instead of waiting for ever (reliable: "retry exceeded"; else a flush error).
  * Under the policy abort the process stops at that moment instead (verbs_front.c, rdmany_qp_failed_hook; the provider's
  * rdmany_qp_failed); under error the hook is told once, with the bound, and the sends fail as without it. */
+static void ev_install(struct host *h);
+static int ev_wait_fatal(struct host *h, unsigned n, int timeout_ms);
+static unsigned ev_lastwqe_all(void);
+static unsigned g_ev_fatal;
+
 static void never_a(enum ibv_qp_type type)
 {
 	struct host h;
@@ -878,6 +2075,7 @@ static void never_a(enum ibv_qp_type type)
 	setenv("RDMANY_PEER_WAIT_MS", "400", 1);
 	policy_install();
 	host_open(&h);
+	ev_install(&h);
 	link_create(&l, &h, 2, 8, 8, 64);
 	uint8_t *buf = page_alloc(4096);
 	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
@@ -905,6 +2103,11 @@ static void never_a(enum ibv_qp_type type)
 	CHECK(!policy_abort(), "the policy abort did not stop the process when its peer never came (its sends came back "
 	      "after %llu ms)", (unsigned long long)(now_ms() - t0));
 	policy_told_check(1, 400);
+	/* the engine failed it by itself: its affiliated error, once; no LAST_WQE_REACHED (no shared receive queue) */
+	CHECK(ev_wait_fatal(&h, 1, 2000), "no QP_FATAL for a queue pair whose peer never came");
+	nap_ms(20);
+	CHECK(__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 1 && ev_lastwqe_all() == 0, "QP_FATAL %u times, "
+	      "LAST_WQE_REACHED %u times", __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED), ev_lastwqe_all());
 	oob_put("never-done", 1);
 	ibv_dereg_mr(mr);
 	link_destroy(&l);
@@ -913,6 +2116,184 @@ static void never_a(enum ibv_qp_type type)
 
 static void sc_never_rc_a(void) { never_a(IBV_QPT_RC); }
 static void sc_never_uc_a(void) { never_a(IBV_QPT_UC); }
+
+#if defined(RDMANY_TESTING) && !defined(main)
+/* The tests' detector (verbs_front.c, test_walk_dead; RDMANY_TEST_KEEP_FREED=1): the walks that reached a queue pair destroyed,
+ * or one whose link's node was closed, where they would have read freed memory. The engine suite's own build only. */
+extern long rdmany_verbs_debug_walk_destroyed(void);
+extern long rdmany_verbs_debug_walk_closed(void);
+#endif
+
+/* Why a queue pair is in the error state, as a glue reads it: through the provider (scenarios.c) its own answer,
+ * rdmanydv_qp_failure (rdmany/include/rdmanydv.h); in the engine's own builds the engine's record that answer comes
+ * from (rdmany_verbs_qp_fail_cause, rdmany/glue.h). 0 not failed, 1 its peer closed in order, 2 failed otherwise; -1 (the
+ * provider only) not a queue pair of the provider. */
+#ifdef main
+int rdmanydv_qp_failure(struct ibv_qp *qp) __attribute__((weak));
+
+static int qp_cause(struct ibv_qp *qp)
+{
+	CHECK(rdmanydv_qp_failure != NULL, "rdmanydv_qp_failure is not linked in");
+	return rdmanydv_qp_failure(qp);
+}
+#else
+int rdmany_verbs_qp_fail_cause(struct ibv_qp *qp);
+
+static int qp_cause(struct ibv_qp *qp)
+{
+	return rdmany_verbs_qp_fail_cause(qp);
+}
+#endif
+
+/*
+ * A device closed with a connected queue pair left alive and a send of it waiting (its peer, a number nobody has at
+ * port 2, never comes, and the wait has no bound), as verbs allows (what is left leaks); then the device used again.
+ * The close destroys the queue pair, as a kernel does at a device file's close (verbs_front.c, close_destroy_qps): its
+ * channel closes while its node is there, and it leaves the list of sends queued for want of room. Without that
+ * (RDMANY_TEST_CLOSE_KEEPS_QPS=1, the must-fail run, under AddressSanitizer: test_verbs_asan), the close is the
+ * device's last put and frees the node under the queue pair's channel, and the next walk of that list (the new link's
+ * helper's pass, or any poll: queued_progress) reads the freed node.
+ */
+static void close_queued_a(enum ibv_qp_type type)
+{
+	struct host h, h2;
+	struct link l;
+	struct ibv_wc wc;
+
+	g_qp_type = type;
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);    /* bind without waiting, as the glue for rdma-core does */
+	setenv("RDMANY_PEER_WAIT_MS", "0", 1);          /* no bound: only the close ends the wait */
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect_to(&l, 4242) == 0, "ready-to-receive toward a queue pair nobody has");
+	struct ibv_qp_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	attr.timeout = 14;
+	attr.retry_cnt = 7;
+	attr.rnr_retry = 7;
+	attr.max_rd_atomic = 1;
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 200) == 0, "a send toward nobody completed (status %d): it must wait", wc.status);
+	/* the queue pair, its completion queue, the region and the protection domain are left, as by a program that ends
+	 * without destroying them */
+	CHECK(ibv_close_device(h.ctx) == 0, "close_device");
+	host_open(&h2);
+	struct ibv_cq *cq = ibv_create_cq(h2.ctx, 16, NULL, NULL, 0);
+	CHECK(cq != NULL, "create_cq on the device opened again");
+	for (uint64_t end = now_ms() + 500; now_ms() < end;)
+		CHECK(ibv_poll_cq(cq, 1, &wc) == 0, "a completion on a new queue of the device opened again");
+#if defined(RDMANY_TESTING) && !defined(main)
+	/* the new link's helper and the polls above walked the lists meanwhile: with RDMANY_TEST_CLOSE_KEEPS_QPS=1 and
+	 * RDMANY_TEST_KEEP_FREED=1 (the run that must fail) they reached the pair left, whose node the close freed */
+	CHECK(rdmany_verbs_debug_walk_closed() == 0, "a walk of the engine reached a queue pair whose link's node was closed (%ld "
+	      "times)", rdmany_verbs_debug_walk_closed());
+#endif
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h2);
+}
+
+
+/*
+ * rv-close-qp-busy (independent review, 2026-12-01; named only): the close's destroy of a queue pair left alive while
+ * another thread keeps walking the lists it is on. Two contexts on the one device (so the close is not the device's
+ * last put and the link stays); a thread of the second context polls its own queue without a pause, and every poll
+ * walks g_queued (queued_progress) while the link's helper passes walk it too. The first context makes a UC pair
+ * with a send waiting toward a number nobody has (on g_queued), and an RC pair attached to a shared receive queue
+ * with receives posted; it is closed with both left, RVB_ROUNDS times. Under AddressSanitizer (and ThreadSanitizer,
+ * built by hand) a destroy that freed a pair under a walk would stop it.
+ */
+#define RVB_ROUNDS 40
+static _Atomic int g_rvb_stop;
+static struct ibv_cq *g_rvb_cq;
+
+static void *rvb_poller(void *arg)
+{
+	struct ibv_wc wc;
+	(void)arg;
+	while (!atomic_load(&g_rvb_stop))
+		(void)ibv_poll_cq(g_rvb_cq, 1, &wc);
+	return NULL;
+}
+
+static void sc_rv_close_busy(void)
+{
+	struct host h2;
+	pthread_t th;
+
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);
+	setenv("RDMANY_PEER_WAIT_MS", "0", 1);
+	host_open(&h2);
+	g_rvb_cq = ibv_create_cq(h2.ctx, 16, NULL, NULL, 0);
+	CHECK(g_rvb_cq != NULL, "create_cq");
+	atomic_store(&g_rvb_stop, 0);
+	CHECK(pthread_create(&th, NULL, rvb_poller, NULL) == 0, "thread");
+	for (int round = 0; round < RVB_ROUNDS; round++) {
+		struct host h;
+		struct link l;
+		struct ibv_wc wc;
+
+		g_qp_type = IBV_QPT_UC;
+		host_open(&h);
+		link_create(&l, &h, 2, 8, 8, 64);
+		uint8_t *buf = page_alloc(8192);
+		struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(mr != NULL, "reg_mr");
+		CHECK(link_connect_to(&l, 4242 + (uint32_t)round) == 0, "ready-to-receive toward nobody");
+		struct ibv_qp_attr attr;
+		memset(&attr, 0, sizeof(attr));
+		attr.qp_state = IBV_QPS_RTS;
+		attr.sq_psn = 7;
+		CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN) == 0, "RTS");
+		for (int k = 0; k < 4; k++)
+			CHECK(post_send(&l, mr, buf, 500, (uint64_t)k) == 0, "post_send");
+		(void)poll_one(&l, &wc, 5);
+		/* an RC pair on a shared receive queue, receives posted, bound toward nobody */
+		struct ibv_srq_init_attr sa = { .attr = { .max_wr = 16, .max_sge = 1 } };
+		struct ibv_srq *srq = ibv_create_srq(h.pd, &sa);
+		CHECK(srq != NULL, "create_srq");
+		for (int k = 0; k < 4; k++) {
+			struct ibv_sge sge = { (uintptr_t)(buf + 4096), 512, mr->lkey };
+			struct ibv_recv_wr wr = { .wr_id = (uint64_t)k, .sg_list = &sge, .num_sge = 1 }, *bad = NULL;
+			CHECK(ibv_post_srq_recv(srq, &wr, &bad) == 0, "post_srq_recv");
+		}
+		struct ibv_qp_init_attr qa = { .send_cq = l.cq, .recv_cq = l.cq, .srq = srq, .qp_type = IBV_QPT_RC,
+					       .cap = { .max_send_wr = 4, .max_send_sge = 1 } };
+		struct ibv_qp *rq = ibv_create_qp(h.pd, &qa);
+		CHECK(rq != NULL, "create_qp on the shared receive queue");
+		{
+			struct ibv_qp_attr ia = { .qp_state = IBV_QPS_INIT, .port_num = 1 };
+			CHECK(ibv_modify_qp(rq, &ia, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
+			      "INIT of the pair on the shared receive queue");
+			struct link l2 = l;
+			l2.qp = rq;
+			g_qp_type = IBV_QPT_RC;
+			CHECK(link_connect_to(&l2, 9000 + (uint32_t)round) == 0, "ready-to-receive of the pair on the shared queue");
+			g_qp_type = IBV_QPT_UC;
+		}
+		/* everything left: the close destroys both pairs while the other context's thread walks g_queued */
+		CHECK(ibv_close_device(h.ctx) == 0, "close_device");
+		free(buf);
+	}
+#if defined(RDMANY_TESTING) && !defined(main)
+	/* the link's helper walks the pairs not yet up every millisecond: with RDMANY_TEST_SETTLE_NO_FORGET=1 and
+	 * RDMANY_TEST_KEEP_FREED=1 (the run that must fail) the destroyed ones were left on that list */
+	nap_ms(50);
+	CHECK(rdmany_verbs_debug_walk_destroyed() == 0, "a helper's pass reached a queue pair that was destroyed (%ld times)",
+	      rdmany_verbs_debug_walk_destroyed());
+#endif
+	atomic_store(&g_rvb_stop, 1);
+	pthread_join(th, NULL);
+	CHECK(ibv_destroy_cq(g_rvb_cq) == 0, "destroy_cq");
+	host_close(&h2);
+}
+static void sc_close_queued_uc(void) { close_queued_a(IBV_QPT_UC); }
+static void sc_close_queued_rc(void) { close_queued_a(IBV_QPT_RC); }
 
 static void sc_never_b(void)
 {
@@ -927,6 +2308,312 @@ static void sc_never_b(void)
 		oob_get("never-done", 20000);
 	}
 	host_close(&h);
+}
+
+/*
+ * Receives waited on toward a peer that is never heard, as the stock ping-pong's server waits once its client has its
+ * address. A client killed between its claim of the cable and its first word (two lanes toward the M5 and between the
+ * Mac minis, 2026-12-01: 4 servers of 5 and 1 of 10 polled for ever) leaves the server's link with nothing ever heard:
+ * no keep-alive to lose (it counts only once a peer was heard), and at a position that may not send first nothing sent
+ * either. The receives fail at the bound of a peer that never came (RDMANY_PEER_WAIT_MS, UH_WAIT_MS here; verbs_front.c,
+ * recv_never_came), as a send toward it does (peer-never-comes): under the policy error they come back flushed between
+ * the bound and 2.5 s past it, the line is said once and the hook told once with the bound; under abort the process
+ * stops there (port 2 checks the wait it was told). The scenario gives up 4 s past the bound: a hang is a failure for
+ * its reason, never a wait. The peer:
+ *   peer-unheard-recv (reliable), -unreliable, -srq: port 2 never attaches its device;
+ *   peer-mute-recv, -armed, -srq: port 2 attaches and binds its queue pair toward this end's (on the Linux link's
+ *     device path, its lanes claimed) and never says a word (RDMANY_TEST_TB_MUTE=1, the suite's builds only:
+ *     backend_link.c, tb_test_mute), alive until this end is done: whatever moment a kill would fall on, the moment
+ *     that never speaks, made certain;
+ *   peer-unheard-recv-killed (a cable only): port 2 attaches (its link heard), makes its queue pair, gives its
+ *     number and is killed before it binds it. That was never a wait for ever: the link's loss (at the keep-alive's
+ *     silence, or at once where the link says the process is gone) ends the channel that never came up too, before
+ *     the bound; under abort the process stops by the link's loss or by the bound, whichever comes first. Through
+ *     the provider a context claims its lanes only when a queue pair is given its peer: the killed peer never spoke,
+ *     and this is the never-heard case (the bound stops port 1).
+ * How this end waits: -recv polls (the stock ping-pong without -e); -armed calls nothing but the provider's pass over
+ * a queue someone sleeps on (rdmany_verbs_cq_pending, the engine suite) and polls only once it says a completion waits;
+ * through the provider (tests/rdmany/verbs/scenarios.c) a completion channel, the queue armed and the program
+ * asleep on the channel's descriptor, as ibv_rc_pingpong -e; -srq: the queue pair on a shared receive queue holding two
+ * receives (the stock shared-queue ping-pong's server): at the bound it fails, its affiliated errors said once each
+ * (QP_FATAL, LAST_WQE_REACHED), and the queue's receives stay (no completion: they are its other queue pairs').
+ * Their runs that must fail, RDMANY_TEST_RECV_UNHEARD_WAITS=1 (no bound for a receive, as before): "nothing came back"
+ * (polled, armed) and "no LAST_WQE_REACHED" (shared queue), at the scenario's own limit.
+ */
+#define UH_WAIT_MS      1500
+
+enum uh_peer { UH_ABSENT, UH_MUTE, UH_KILLED };
+enum uh_wait { UH_POLL, UH_ARMED, UH_SRQ };
+
+static int oob_exists(const char *key);
+static void stderr_into(void (*fn)(void *), void *arg, char *text, size_t len);
+static struct ibv_srq *srq_make(struct host *h, uint32_t max_wr);
+static int srq_post(struct ibv_srq *s, struct ibv_mr *mr, void *buf, uint32_t len, uint64_t id);
+static void link_create_on(struct link *l, struct host *h, uint32_t peer, struct ibv_cq *cq, struct ibv_srq *srq, int sq,
+			   int rq);
+static int ev_wait_lastwqe(struct host *h, struct ibv_cq *cq, uint32_t qpn, unsigned n, int timeout_ms);
+static void ev_collect(struct host *h);
+#ifndef main
+int rdmany_verbs_cq_pending(struct ibv_cq *ibcq);
+#endif
+
+struct uh_run {
+	struct host *h;
+	struct link *l;
+	enum uh_wait wait;
+	struct ibv_comp_channel *ch;    /* through the provider, -armed */
+	struct ibv_wc wc[2];
+	int got, lastwqe, fatal;
+	uint64_t t0, at;
+};
+
+/* This end's wait, until both receives are back (or LAST_WQE_REACHED, -srq), or 4 s past the bound. */
+static void uh_wait(void *arg)
+{
+	struct uh_run *u = arg;
+	uint64_t end = u->t0 + UH_WAIT_MS + 4000;
+
+	if (u->wait == UH_SRQ) {
+		u->lastwqe = ev_wait_lastwqe(u->h, u->l->cq, u->l->qp->qp_num, 1, (int)(end - now_ms()));
+		u->at = now_ms();
+		u->fatal = ev_wait_fatal(u->h, 1, 1000);
+		return;
+	}
+	while (u->got < 2 && now_ms() < end) {
+		if (u->wait == UH_ARMED && !u->got) {
+#ifdef main
+			/* asleep on the channel until the provider's pass raises the queue's event */
+			struct pollfd pf = { .fd = u->ch->fd, .events = POLLIN };
+			struct ibv_cq *ecq;
+			void *ectx;
+			int left = (int)(end - now_ms());
+			if (poll(&pf, 1, left > 0 ? left : 0) != 1)
+				break;
+			CHECK(ibv_get_cq_event(u->ch, &ecq, &ectx) == 0 && ecq == u->l->cq, "the queue's event");
+			ibv_ack_cq_events(ecq, 1);
+#else
+			/* nothing but the pass a glue runs for a queue someone sleeps on, once a millisecond */
+			if (rdmany_verbs_cq_pending(u->l->cq) < 1) {
+				nap_ms(1);
+				continue;
+			}
+#endif
+		}
+		int n = ibv_poll_cq(u->l->cq, 1, &u->wc[u->got]);
+		CHECK(n >= 0, "poll_cq");
+		if (n && !u->got++)
+			u->at = now_ms();
+	}
+}
+
+static void unheard_a(enum ibv_qp_type type, enum uh_peer peer_kind, enum uh_wait wait)
+{
+	struct host h;
+	struct link l;
+	struct uh_run u = { .h = &h, .l = &l, .wait = wait };
+	struct ibv_srq *srq = NULL;
+	struct ibv_cq *cq = NULL;
+	char text[8192], want[200];
+#ifdef main
+	int heard = 0;                  /* through the provider the killed peer never bound: its link never said a word */
+#else
+	int heard = peer_kind == UH_KILLED;     /* the engine's device attach let the killed peer's link speak */
+#endif
+
+	g_qp_type = type;
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);    /* bind without waiting, as the glue for rdma-core does */
+	setenv("RDMANY_PEER_WAIT_MS", "1500", 1);
+	policy_install();
+	host_open(&h);
+	ev_install(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	if (wait == UH_POLL) {
+		link_create(&l, &h, 2, 8, 8, 64);
+	} else {
+#ifdef main
+		if (wait == UH_ARMED) {
+			u.ch = ibv_create_comp_channel(h.ctx);
+			CHECK(u.ch != NULL, "create_comp_channel");
+		}
+#endif
+		cq = ibv_create_cq(h.ctx, 16, NULL, u.ch, 0);
+		CHECK(cq != NULL, "create_cq");
+		if (wait == UH_SRQ)
+			srq = srq_make(&h, 8);
+		link_create_on(&l, &h, 2, cq, srq, 8, 8);
+	}
+	if (srq)
+		CHECK(srq_post(srq, mr, buf, 4096, 1) == 0 && srq_post(srq, mr, buf + 4096, 4096, 2) == 0, "post_srq_recv");
+	else
+		CHECK(post_recv(&l, mr, buf, 4096, 1) == 0 && post_recv(&l, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+#ifdef main
+	if (u.ch)
+		CHECK(ibv_req_notify_cq(l.cq, 0) == 0, "req_notify_cq");
+#endif
+	uint32_t peer = 4242;
+	if (peer_kind == UH_ABSENT) {
+		oob_get("uh-b-there", 10000);
+	} else {
+		oob_put("uh-a-qpn", l.qp->qp_num);
+		peer = oob_get("uh-b-qpn", 10000);
+		oob_get(peer_kind == UH_KILLED ? "uh-b-dead" : "uh-b-bound", 10000);
+	}
+	u.t0 = now_ms();
+	if (policy_abort()) {
+		oob_put("uh-a-t0", (uint32_t)u.t0);
+		if (!heard)
+			policy_stop_expected();         /* the bound's end (or immediate peer_gone at connect) must stop this process */
+	}
+	CHECK(link_connect_to(&l, peer) == 0, "ready-to-receive toward a peer that is never heard must be taken");
+	if (policy_abort()) {
+		uh_wait(&u);
+		CHECK(0, "the policy abort did not stop the process: %d completion(s), LAST_WQE_REACHED %s, %llu ms after "
+		      "ready-to-receive", u.got, u.lastwqe ? "said" : "not said", (unsigned long long)(now_ms() - u.t0));
+	}
+	stderr_into(uh_wait, &u, text, sizeof(text));
+	if (wait == UH_SRQ) {
+		CHECK(u.lastwqe, "no LAST_WQE_REACHED for a queue pair on a shared receive queue whose peer was never heard, "
+		      "%llu ms after ready-to-receive, for a bound of %u ms (RDMANY_PEER_WAIT_MS): a wait for ever",
+		      (unsigned long long)(u.at - u.t0), UH_WAIT_MS);
+		CHECK(u.fatal, "no QP_FATAL for a queue pair whose peer was never heard");
+		nap_ms(20);
+		ev_collect(&h);
+		CHECK(__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 1 && ev_lastwqe_all() == 1, "QP_FATAL %u times, "
+		      "LAST_WQE_REACHED %u times", __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED), ev_lastwqe_all());
+		struct ibv_wc wc;
+		CHECK(ibv_poll_cq(l.cq, 1, &wc) == 0, "a completion of the shared queue's receives (wr_id %llu, status %d): "
+		      "they are its other queue pairs'", (unsigned long long)wc.wr_id, wc.status);
+	} else {
+		CHECK(u.got == 2, "nothing came back of %s receive(s) waited on toward a peer that was never heard, %llu ms "
+		      "after ready-to-receive, for a bound of %u ms (RDMANY_PEER_WAIT_MS): a wait for ever",
+		      u.got ? "one of the two" : "the two", (unsigned long long)(now_ms() - u.t0), UH_WAIT_MS);
+		for (int i = 0; i < 2; i++)
+			CHECK(u.wc[i].wr_id == (uint64_t)i + 1 && u.wc[i].status == IBV_WC_WR_FLUSH_ERR, "receive %d toward a "
+			      "peer never heard: wr_id %llu, status %d (%s), not flushed", i + 1,
+			      (unsigned long long)u.wc[i].wr_id, u.wc[i].status, ibv_wc_status_str(u.wc[i].status));
+		CHECK(ev_wait_fatal(&h, 1, 2000), "no QP_FATAL for a queue pair whose peer was never heard");
+	}
+	CHECK(u.at - u.t0 >= (heard ? 0 : UH_WAIT_MS - 100) && u.at - u.t0 < UH_WAIT_MS + 2500,
+	      "the queue pair failed %llu ms after ready-to-receive, for a bound of %u ms", (unsigned long long)(u.at - u.t0),
+	      UH_WAIT_MS);
+	snprintf(want, sizeof(want), "nothing was heard from its peer (queue pair %u) in %u ms: the queue pair fails, and its "
+		 "requests with it", peer, UH_WAIT_MS);
+	const char *at = strstr(text, want);
+	if (!heard || at) {
+		CHECK(at && !strstr(at + 1, want), "the line \"%s\" said %s", want, at ? "more than once" : "never");
+		policy_told_check(1, UH_WAIT_MS);
+	}
+	oob_put("uh-a-done", 1);
+	ibv_dereg_mr(mr);
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+	if (srq)
+		CHECK(ibv_destroy_srq(srq) == 0, "destroy_srq");
+	if (cq)
+		CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	else
+		CHECK(ibv_destroy_cq(l.cq) == 0, "destroy_cq");
+#ifdef main
+	if (u.ch)
+		CHECK(ibv_destroy_comp_channel(u.ch) == 0, "destroy_comp_channel");
+#endif
+	host_close(&h);
+}
+
+static void sc_uh_rc_a(void) { unheard_a(IBV_QPT_RC, UH_ABSENT, UH_POLL); }
+static void sc_uh_uc_a(void) { unheard_a(IBV_QPT_UC, UH_ABSENT, UH_POLL); }
+static void sc_uh_srq_a(void) { unheard_a(IBV_QPT_RC, UH_ABSENT, UH_SRQ); }
+static void sc_uh_killed_a(void) { unheard_a(IBV_QPT_RC, UH_KILLED, UH_POLL); }
+static void sc_uh_armed_a(void) { unheard_a(IBV_QPT_RC, UH_ABSENT, UH_ARMED); }
+#if defined(RDMANY_TESTING) && !defined(main)
+static void sc_uh_mute_a(void) { unheard_a(IBV_QPT_RC, UH_MUTE, UH_POLL); }
+static void sc_uh_mute_armed_a(void) { unheard_a(IBV_QPT_RC, UH_MUTE, UH_ARMED); }
+static void sc_uh_mute_srq_a(void) { unheard_a(IBV_QPT_RC, UH_MUTE, UH_SRQ); }
+#endif
+
+/* port 2 of a policy's run: under abort, port 1 must be stopped by the bound (the wait it was told); else it says
+ * when it is done */
+static void uh_b_end(void)
+{
+	if (policy_abort()) {
+		policy_wait_stopped(1, 20000);
+		policy_failed_check(1, UH_WAIT_MS);
+	} else {
+		oob_get("uh-a-done", 20000);
+	}
+}
+
+static void sc_uh_b(void)
+{
+	oob_put("uh-b-there", 1);                       /* attached to nothing: its link never says a word */
+	uh_b_end();
+}
+
+#if defined(RDMANY_TESTING) && !defined(main)
+static void sc_uh_mute_b(void)
+{
+	struct host h;
+	struct link l;
+
+	setenv("RDMANY_TEST_TB_MUTE", "1", 1);         /* this end's links send nothing, ever */
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	oob_put("uh-b-qpn", l.qp->qp_num);
+	CHECK(link_connect_to(&l, oob_get("uh-a-qpn", 10000)) == 0, "the mute peer's ready-to-receive");
+	oob_put("uh-b-bound", 1);                       /* its lanes claimed, and never a word */
+	uh_b_end();
+	link_destroy(&l);
+	host_close(&h);
+}
+#endif
+
+static void sc_uh_killed_b(void)
+{
+	int status = 0;
+	pid_t pid = fork();
+
+	CHECK(pid >= 0, "fork");
+	if (pid == 0) {
+		struct host h;
+		struct link l;
+
+		g_qp_type = IBV_QPT_RC;
+		host_open(&h);
+		link_create(&l, &h, 1, 8, 8, 64);
+		oob_put("uh-b-qpn", l.qp->qp_num);      /* its address given, and killed before it binds */
+		nap_ms(50);
+		kill(getpid(), SIGKILL);
+		_exit(1);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the peer ended otherwise than killed (status 0x%x)",
+	      status);
+	oob_put("uh-b-dead", 1);
+#ifdef main
+	uh_b_end();             /* through the provider its link never spoke: the bound stops port 1 (unheard_a) */
+	return;
+#endif
+	if (policy_abort()) {
+		/* stopped by the link's loss (link-lost-1) or by the bound (qp-failed-1), within the bound and 2.5 s */
+		uint32_t t0 = oob_get("uh-a-t0", 20000);
+		uint64_t end = now_ms() + UH_WAIT_MS + 6000;
+		int lost = 0, failed = 0;
+		while (!lost && !failed && now_ms() < end) {
+			lost = oob_exists("link-lost-1");
+			failed = oob_exists("qp-failed-1");
+			if (!lost && !failed)
+				nap_ms(5);
+		}
+		CHECK(lost || failed, "port 1's process was not stopped within %u ms of its ready-to-receive",
+		      UH_WAIT_MS + 6000);
+		uint32_t at = lost ? oob_get("link-lost-1", 1000) : 0;
+		CHECK(!lost || at - t0 < UH_WAIT_MS + 2500, "port 1's process stopped by the link's loss %u ms after its "
+		      "ready-to-receive", at - t0);
+	} else {
+		oob_get("uh-a-done", 20000);
+	}
 }
 
 /* The quiet rule (RDMANY_QUIET_CLOSE=1, what the stock library's provider asks for): the peer closes in order
@@ -1070,6 +2757,10 @@ static void closes_policy_a(int how, enum ibv_qp_type type)
 	CHECK(fr == 0 || fr == 3, "%u of the 3 receives were flushed", fr);
 	CHECK((how != CL_SEND_WAITING && how != CL_SENT_NOT_TAKEN) || fr == 3, "the receives were not flushed with the "
 	      "sends under way (%u of 3)", fr);
+	/* why it failed, as a glue reads it (rdmanydv_qp_failure): its peer's orderly close, once anything of it failed;
+	 * not failed while the quiet rule keeps it */
+	CHECK(qp_cause(l.qp) == (fs || fr ? 1 : 0), "a queue pair whose peer closed in order, %u of its requests "
+	      "failed: its cause reads %d", fs + fr, qp_cause(l.qp));
 	policy_told_check(how == CL_NO_SEND ? 0 : 1, 0);
 	link_destroy(&l);                       /* the server's way, at its client's departure */
 	ibv_dereg_mr(mr);
@@ -1314,8 +3005,24 @@ static void sc_eager_left_b(void)
  * (RDMANY_PEER_WAIT_MS=400). pingpong-end-reliable-no-repost: the same with no receive posted after the close (the
  * ping-pong's usual end, -n 1000). pingpong-end-unreliable: the repost order with unreliable queue pairs, as
  * ibv_uc_pingpong (its last send completes at the post). Under the policy abort none may stop: the ping-pong stops
- * polling at its last completion, long before the quiet rule's bound. */
-static void pingpong_end_a(int repost, enum ibv_qp_type type)
+ * polling at its last completion, long before the quiet rule's bound. r2-pingpong-end-reliable: the repost order with
+ * the last message damaged twice at the peer's link and sent again by stage R2 before the peer takes it (cable
+ * backends): the peer's word comes after the resends, and the send then counts as done as in the others.
+ * pingpong-end-reliable-event: the order of the ping-pong with completion events (-e), which is what failed on the
+ * stock program, its server ending 1 at "Work Request Flushed Error ... for wr_id 1" (a few runs in a hundred on the
+ * module's software cable, more on a Mac): the queue's progress that finds the peer's close and completes the last
+ * send runs in a pass of the link's helper (the glue's rdmany_verbs_cq_pending, for a queue someone sleeps on), and only then
+ * does the program poll two completions. That send was taken: it completes with success, and its queue pair must not
+ * fail for the peer's orderly leave, or the next progress flushes the receives and the program polls one of them with
+ * its last send's completion (verbs_front.c, held_progress; RDMANY_TEST_HELD_TAKEN_FAILS=1, its must-fail run). The engine
+ * suite's own build only (rdmany_verbs_cq_pending); through the provider it runs as pingpong-end-reliable. */
+static void r2_mark(uint8_t *buf, unsigned digit);
+static void r2_faults(const char *what, const char *list);
+#ifndef main
+int rdmany_verbs_cq_pending(struct ibv_cq *ibcq);
+#endif
+
+static void pingpong_end_a(int repost, enum ibv_qp_type type, int r2, int pass)
 {
 	struct host h;
 	struct link l;
@@ -1333,6 +3040,8 @@ static void pingpong_end_a(int repost, enum ibv_qp_type type)
 	for (uint64_t t0 = now_ms(); now_ms() - t0 < 200;)
 		ibv_poll_cq(l.cq, 0, wc);       /* progress, no completion taken: the channel up, the peer's credit here */
 	fill(buf, 500, 0);
+	if (r2)
+		r2_mark(buf, 3);                /* its frames damaged twice at the peer's link (pingpong_end_b) */
 	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");                 /* the last send: the peer takes it */
 	/* no poll from here: the peer's word that it took the message and its close arrive together, as they do while
 	 * the ping-pong sleeps on its completion channel for the event of that completion */
@@ -1340,6 +3049,12 @@ static void pingpong_end_a(int repost, enum ibv_qp_type type)
 	nap_ms(300);
 	for (uint32_t i = 0; repost && i < 3; i++)      /* the repost, after the close */
 		CHECK(post_recv(&l, mr, buf + 4096 * (i + 2), 4096, 11 + i) == 0, "post_recv %u after the peer's close", i);
+#ifndef main
+	if (pass)
+		CHECK(rdmany_verbs_cq_pending(l.cq) >= 0, "the helper's pass over the queue");  /* finds the close, completes the send */
+#else
+	(void)pass;
+#endif
 	for (uint64_t t0 = now_ms();;) {
 		CHECK(now_ms() - t0 < 5000, "the last send's completion never came");
 		int n = ibv_poll_cq(l.cq, 2, wc);
@@ -1357,17 +3072,22 @@ static void pingpong_end_a(int repost, enum ibv_qp_type type)
 	host_close(&h);
 }
 
-static void sc_pingpong_end_a(void) { pingpong_end_a(1, IBV_QPT_RC); }
-static void sc_pingpong_end_norepost_a(void) { pingpong_end_a(0, IBV_QPT_RC); }
-static void sc_pingpong_end_uc_a(void) { pingpong_end_a(1, IBV_QPT_UC); }
+static void sc_pingpong_end_a(void) { pingpong_end_a(1, IBV_QPT_RC, 0, 0); }
+static void sc_pingpong_end_norepost_a(void) { pingpong_end_a(0, IBV_QPT_RC, 0, 0); }
+static void sc_pingpong_end_uc_a(void) { pingpong_end_a(1, IBV_QPT_UC, 0, 0); }
+static void sc_r2_pingpong_end_a(void) { pingpong_end_a(1, IBV_QPT_RC, 1, 0); }
+static void sc_pingpong_end_event_a(void) { pingpong_end_a(0, IBV_QPT_RC, 0, 1); }
+static void sc_r2_pingpong_end_event_a(void) { pingpong_end_a(0, IBV_QPT_RC, 1, 1); }
 
-static void pingpong_end_b(enum ibv_qp_type type)
+static void pingpong_end_b(enum ibv_qp_type type, int r2)
 {
 	struct host h;
 	struct link l;
 	struct ibv_wc wc;
 
 	g_qp_type = type;
+	if (r2)
+		r2_faults("DAMAGE", "mark3:2");
 	host_open(&h);
 	link_create(&l, &h, 1, 8, 8, 64);
 	uint8_t *buf = page_alloc(4096);
@@ -1381,8 +3101,9 @@ static void pingpong_end_b(enum ibv_qp_type type)
 	oob_put("b-closed", 1);                 /* and the process ends */
 }
 
-static void sc_pingpong_end_b(void) { pingpong_end_b(IBV_QPT_RC); }
-static void sc_pingpong_end_uc_b(void) { pingpong_end_b(IBV_QPT_UC); }
+static void sc_pingpong_end_b(void) { pingpong_end_b(IBV_QPT_RC, 0); }
+static void sc_pingpong_end_uc_b(void) { pingpong_end_b(IBV_QPT_UC, 0); }
+static void sc_r2_pingpong_end_b(void) { pingpong_end_b(IBV_QPT_RC, 1); }
 
 /*
  * The macOS track's case b3: this end already waits on a receive (posted, and polled) when its peer closes in order,
@@ -1477,6 +3198,507 @@ static void sc_closes_untaken_b(void) { closes_policy_b(CL_SENT_NOT_TAKEN, IBV_Q
 static void sc_closes_no_send_a(void) { closes_policy_a(CL_NO_SEND, IBV_QPT_UC); }
 static void sc_closes_no_send_b(void) { closes_policy_b(CL_NO_SEND, IBV_QPT_UC); }
 
+/*
+ * peer-killed-stream: a peer killed (SIGKILL, from a thread of its own, at a random moment) while reliable sends of
+ * 64 KiB stream toward it, sixteen outstanding, its process inside the library: the survivor, which polls its send
+ * and receive queues (two completion queues, as a libfabric provider keeps them), must see an error completion within
+ * a few seconds and never wait for ever. The killed process is a child of the scenario's port-2 process, which
+ * reports how it ended (a scenario process killed by a signal would fail the scenario).
+ */
+#define KS_OUT 16
+#define KS_LEN 65536
+/* peer-killed-stream-destroy: the same, and as soon as the peer's death is known elsewhere (here the port-2
+ * process, as a side channel's socket closing tells a libfabric provider), a second thread stops the sends and
+ * destroys the queue pair while this one goes on polling both completion queues: the destroy must return, and no
+ * poll may wait on it. */
+static struct {
+	struct ibv_qp *qp;
+	_Atomic int stop, stopped, destroyed;
+	int rc;
+	uint64_t took_ms;
+} g_ks;
+
+static void *ks_destroyer(void *arg)
+{
+	uint64_t t;
+
+	(void)arg;
+	oob_get("ks-dead", 30000);
+	atomic_store(&g_ks.stop, 1);
+	while (!atomic_load(&g_ks.stopped))
+		nap_ms(1);
+	t = now_ms();
+	g_ks.rc = ibv_destroy_qp(g_ks.qp);
+	g_ks.took_ms = now_ms() - t;
+	atomic_store(&g_ks.destroyed, 1);
+	return NULL;
+}
+
+static void killstream_a(int destroy)
+{
+	struct host h;
+	struct link l;
+	struct ibv_qp_init_attr init;
+	struct ibv_cq *scq, *rcq;
+	struct ibv_wc wc[8];
+	uint32_t out = 0, sent = 0, done = 0;
+	int err = 0, n;
+	uint64_t t0, end;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	scq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	rcq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	CHECK(scq && rcq, "create_cq");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = scq;
+	init.recv_cq = rcq;
+	init.cap.max_send_wr = KS_OUT;
+	init.cap.max_recv_wr = KS_OUT;
+	init.cap.max_send_sge = 1;
+	init.cap.max_recv_sge = 1;
+	init.qp_type = IBV_QPT_RC;
+	l.h = &h;
+	l.peer = 2;
+	l.cq = rcq;
+	l.qp = ibv_create_qp(h.pd, &init);
+	CHECK(l.qp != NULL, "create_qp: %s", strerror(errno));
+	uint8_t *buf = page_alloc(2 * KS_OUT * KS_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * KS_OUT * KS_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < KS_OUT; i++)
+		CHECK(post_recv(&l, mr, buf + (KS_OUT + i) * (size_t)KS_LEN, KS_LEN, 1000 + i) == 0, "post_recv");
+	oob_get("ks-ready", 20000);
+	t0 = now_ms();
+	end = t0 + 20000;
+	if (destroy) {
+		pthread_t dt;
+		uint64_t longest = 0, after = 0;
+
+		g_ks.qp = l.qp;
+		CHECK(!pthread_create(&dt, NULL, ks_destroyer, NULL), "thread");
+		while (now_ms() < end && (!atomic_load(&g_ks.destroyed) || now_ms() < after)) {
+			uint64_t p0;
+
+			if (atomic_load(&g_ks.stop))
+				atomic_store(&g_ks.stopped, 1);
+			else
+				while (out < KS_OUT && !post_send(&l, mr, buf + (sent % KS_OUT) * (size_t)KS_LEN, KS_LEN, sent)) {
+					out++;
+					sent++;
+				}
+			p0 = now_ms();
+			while ((n = ibv_poll_cq(rcq, 8, wc)) > 0)
+				;
+			while ((n = ibv_poll_cq(scq, 8, wc)) > 0)
+				for (int i = 0; i < n; i++)
+					out--;
+			if (now_ms() - p0 > longest)
+				longest = now_ms() - p0;
+			if (atomic_load(&g_ks.destroyed) && !after)
+				after = now_ms() + 200;		/* polls go on a little after the destroy */
+		}
+		CHECK(atomic_load(&g_ks.destroyed), "the queue pair's destroy did not return %llu ms after the stream "
+		      "began, its peer killed at most 600 ms in (%u sent, %u outstanding)",
+		      (unsigned long long)(now_ms() - t0), sent, out);
+		pthread_join(dt, NULL);
+		CHECK(g_ks.rc == 0, "destroy_qp: %d", g_ks.rc);
+		CHECK(g_ks.took_ms < 3000, "the destroy took %llu ms", (unsigned long long)g_ks.took_ms);
+		CHECK(longest < 2000, "a poll of the completion queues took %llu ms while the queue pair was destroyed",
+		      (unsigned long long)longest);
+		ibv_destroy_cq(scq);
+		ibv_destroy_cq(rcq);
+		ibv_dereg_mr(mr);
+		host_close(&h);
+		return;
+	}
+	while (!err && now_ms() < end) {
+		while (out < KS_OUT) {
+			if (post_send(&l, mr, buf + (sent % KS_OUT) * (size_t)KS_LEN, KS_LEN, sent)) {
+				err = 1;		/* the queue pair is in the error state */
+				break;
+			}
+			out++;
+			sent++;
+		}
+		while ((n = ibv_poll_cq(rcq, 8, wc)) > 0)
+			for (int i = 0; i < n; i++)
+				if (wc[i].status != IBV_WC_SUCCESS)
+					err = 1;
+		CHECK(n >= 0, "poll_cq (receives)");
+		while ((n = ibv_poll_cq(scq, 8, wc)) > 0)
+			for (int i = 0; i < n; i++) {
+				if (wc[i].status != IBV_WC_SUCCESS)
+					err = 1;
+				else
+					done++;
+				out--;
+			}
+		CHECK(n >= 0, "poll_cq (sends)");
+	}
+	CHECK(err, "no error completion %llu ms after the stream began, its peer killed at most 600 ms in (%u sent, %u "
+	      "completed, %u outstanding)", (unsigned long long)(now_ms() - t0), sent, done, out);
+	CHECK(now_ms() - t0 < 8000, "the error came %llu ms after the stream began (the peer was killed at most 600 ms "
+	      "in)", (unsigned long long)(now_ms() - t0));
+	ibv_destroy_qp(l.qp);
+	ibv_destroy_cq(scq);
+	ibv_destroy_cq(rcq);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+
+/*
+ * cross-cq-progress: two reliable queue pairs between the two ends, each with completion queues of its own, more
+ * sends posted on each than the peer can take at once (100 against a channel's ring of 82). Port 1 posts them all
+ * before port 2 has posted a receive, so that sends of both pairs wait for room, then polls its first pair's send
+ * queue until all 100 complete, then the second's. Port 2 then posts its receives and polls its SECOND pair's receive
+ * queue first, then the first's (librdmacm's cmatose: each end goes through its connections in its own order). On a
+ * host channel adapter a posted send goes out whatever queue the program polls; so must it here: port 2's second
+ * pair is fed by port 1's second, whose sends wait while port 1 polls only its first (verbs_front.c, g_queued).
+ */
+#define XC_N 100
+static void xc_qp(struct host *h, struct link *l, struct ibv_cq **scq, struct ibv_cq **rcq, uint32_t peer)
+{
+	struct ibv_qp_init_attr init;
+
+	*scq = ibv_create_cq(h->ctx, XC_N, NULL, NULL, 0);
+	*rcq = ibv_create_cq(h->ctx, XC_N, NULL, NULL, 0);
+	CHECK(*scq && *rcq, "create_cq");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = *scq;
+	init.recv_cq = *rcq;
+	init.cap.max_send_wr = XC_N;
+	init.cap.max_recv_wr = XC_N;
+	init.cap.max_send_sge = 1;
+	init.cap.max_recv_sge = 1;
+	init.qp_type = IBV_QPT_RC;
+	l->h = h;
+	l->peer = peer;
+	l->cq = *rcq;
+	l->qp = ibv_create_qp(h->pd, &init);
+	CHECK(l->qp != NULL, "create_qp: %s", strerror(errno));
+}
+
+static void xc_wait(struct ibv_cq *cq, int n, int want_opcode, const char *what)
+{
+	struct ibv_wc wc[8];
+	uint64_t end = now_ms() + 10000;
+	int got = 0;
+
+	while (got < n) {
+		int k = ibv_poll_cq(cq, 8, wc);
+
+		CHECK(k >= 0, "poll_cq");
+		for (int i = 0; i < k; i++)
+			CHECK(wc[i].status == IBV_WC_SUCCESS && (int)wc[i].opcode == want_opcode, "%s: status %d opcode %d",
+			      what, wc[i].status, wc[i].opcode);
+		got += k;
+		CHECK(now_ms() < end, "%s: %d of %d completions in 10 s (the other queue pair's requests did not go on "
+		      "while this one was polled)", what, got, n);
+	}
+}
+
+static void sc_xc_a(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_cq *scq[2], *rcq[2];
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (int q = 0; q < 2; q++) {
+		xc_qp(&h, &l[q], &scq[q], &rcq[q], 2);
+		CHECK(link_connect(&l[q], q) == 0, "connect %d", q);
+	}
+	oob_get("xc-connected", 20000);
+	for (int q = 0; q < 2; q++)
+		for (uint32_t i = 0; i < XC_N; i++)
+			CHECK(post_send(&l[q], mr, buf, 100, i) == 0, "post_send %d/%u", q, i);
+	oob_put("xc-posted", 1);
+	xc_wait(scq[0], XC_N, IBV_WC_SEND, "port 1, first queue pair's sends");
+	xc_wait(scq[1], XC_N, IBV_WC_SEND, "port 1, second queue pair's sends");
+	oob_get("xc-done", 20000);
+	for (int q = 0; q < 2; q++) {
+		ibv_destroy_qp(l[q].qp);
+		ibv_destroy_cq(scq[q]);
+		ibv_destroy_cq(rcq[q]);
+	}
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_xc_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_cq *scq[2], *rcq[2];
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(2 * XC_N * 128);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * XC_N * 128, IBV_ACCESS_LOCAL_WRITE);
+	for (int q = 0; q < 2; q++) {
+		xc_qp(&h, &l[q], &scq[q], &rcq[q], 1);
+		CHECK(link_connect(&l[q], q) == 0, "connect %d", q);
+	}
+	oob_put("xc-connected", 1);
+	oob_get("xc-posted", 20000);
+	for (int q = 0; q < 2; q++)
+		for (uint32_t i = 0; i < XC_N; i++)
+			CHECK(post_recv(&l[q], mr, buf + ((size_t)q * XC_N + i) * 128, 128, i) == 0, "post_recv");
+	xc_wait(rcq[1], XC_N, IBV_WC_RECV, "port 2, second queue pair's receives (polled first)");
+	xc_wait(rcq[0], XC_N, IBV_WC_RECV, "port 2, first queue pair's receives");
+	oob_put("xc-done", 1);
+	for (int q = 0; q < 2; q++) {
+		ibv_destroy_qp(l[q].qp);
+		ibv_destroy_cq(scq[q]);
+		ibv_destroy_cq(rcq[q]);
+	}
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+
+/* cmatose-pattern: librdmacm's cmatose with four connections of 100 messages, without librdmacm. Both ends post 100
+ * receives on each of four reliable pairs. Port 1 sends 100 on each, waits for its sends pair by pair (0 to 3), then
+ * for its receives; port 2 waits for its receives in the other order (3 to 0), sends 100 replies on each, and waits
+ * for those sends. Every completion must be a success. */
+#define CP_Q 4
+static void cp_side(int server)
+{
+	struct host h;
+	struct link l[CP_Q];
+	struct ibv_cq *scq[CP_Q], *rcq[CP_Q];
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(CP_Q * XC_N * 128 + 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, CP_Q * XC_N * 128 + 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (int q = 0; q < CP_Q; q++) {
+		xc_qp(&h, &l[q], &scq[q], &rcq[q], server ? 2 : 1);
+		CHECK(link_connect(&l[q], q) == 0, "connect %d", q);
+		for (uint32_t i = 0; i < XC_N; i++)
+			CHECK(post_recv(&l[q], mr, buf + 4096 + ((size_t)q * XC_N + i) * 128, 128, i) == 0, "post_recv");
+	}
+	if (server) {
+		oob_get("cp-ready", 20000);
+		for (int q = 0; q < CP_Q; q++)
+			for (uint32_t i = 0; i < XC_N; i++)
+				CHECK(post_send(&l[q], mr, buf, 100, i) == 0, "post_send");
+		for (int q = 0; q < CP_Q; q++)
+			xc_wait(scq[q], XC_N, IBV_WC_SEND, "port 1's sends");
+		for (int q = 0; q < CP_Q; q++)
+			xc_wait(rcq[q], XC_N, IBV_WC_RECV, "port 1's receives of the replies");
+		oob_get("cp-done", 20000);
+	} else {
+		oob_put("cp-ready", 1);
+		for (int q = CP_Q - 1; q >= 0; q--)
+			xc_wait(rcq[q], XC_N, IBV_WC_RECV, "port 2's receives (its own order)");
+		for (int q = 0; q < CP_Q; q++)
+			for (uint32_t i = 0; i < XC_N; i++)
+				CHECK(post_send(&l[q], mr, buf, 100, i) == 0, "post_send");
+		for (int q = CP_Q - 1; q >= 0; q--)
+			xc_wait(scq[q], XC_N, IBV_WC_SEND, "port 2's replies");
+		oob_put("cp-done", 1);
+	}
+	for (int q = 0; q < CP_Q; q++) {
+		ibv_destroy_qp(l[q].qp);
+		ibv_destroy_cq(scq[q]);
+		ibv_destroy_cq(rcq[q]);
+	}
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_cp_a(void) { cp_side(1); }
+static void sc_cp_b(void) { cp_side(0); }
+
+
+/* queued-sends-idle: port 2 posts 100 sends on a reliable pair before port 1 has posted its receives (more than a
+ * channel's ring takes), then calls nothing until port 1 says it has them all (cmatose's client, which posts its
+ * replies and waits in rdma_get_cm_event). The queued ones must still leave: the link's helper pass pushes them
+ * (rdmany_verbs_pass_hook). Cable back ends only: the write window's simulation has no helper. */
+static void sc_qi_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_cq *scq, *rcq;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(XC_N * 128);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, XC_N * 128, IBV_ACCESS_LOCAL_WRITE);
+	xc_qp(&h, &l, &scq, &rcq, 2);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("qi-posted", 20000);
+	for (uint32_t i = 0; i < XC_N; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * 128, 128, i) == 0, "post_recv");
+	xc_wait(rcq, XC_N, IBV_WC_RECV, "port 1's receives, its peer calling nothing after its posts");
+	oob_put("qi-done", 1);
+	ibv_destroy_qp(l.qp);
+	ibv_destroy_cq(scq);
+	ibv_destroy_cq(rcq);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_qi_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_cq *scq, *rcq;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	xc_qp(&h, &l, &scq, &rcq, 1);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < XC_N; i++)
+		CHECK(post_send(&l, mr, buf, 100, i) == 0, "post_send %u", i);
+	oob_put("qi-posted", 1);
+	oob_get("qi-done", 30000);		/* no call into the library meanwhile */
+	xc_wait(scq, XC_N, IBV_WC_SEND, "port 2's sends");
+	ibv_destroy_qp(l.qp);
+	ibv_destroy_cq(scq);
+	ibv_destroy_cq(rcq);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_killstream_a(void) { killstream_a(0); }
+static void sc_killstream_destroy_a(void) { killstream_a(1); }
+
+static void *ks_killer(void *arg)
+{
+	nap_ms((unsigned)(uintptr_t)arg);
+	kill(getpid(), SIGKILL);
+	return NULL;
+}
+
+static void sc_killstream_b(void)
+{
+	pid_t pid = fork();
+	int status = 0;
+
+	CHECK(pid >= 0, "fork");
+	if (pid == 0) {
+		struct host h;
+		struct link l;
+		struct ibv_wc wc;
+		pthread_t t;
+
+		g_qp_type = IBV_QPT_RC;
+		host_open(&h);
+		link_create(&l, &h, 1, KS_OUT, KS_OUT, 64);
+		uint8_t *buf = page_alloc(KS_OUT * (size_t)KS_LEN);
+		struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, KS_OUT * (size_t)KS_LEN, IBV_ACCESS_LOCAL_WRITE);
+		for (uint32_t i = 0; i < KS_OUT; i++)
+			CHECK(post_recv(&l, mr, buf + i * (size_t)KS_LEN, KS_LEN, i) == 0, "post_recv");
+		CHECK(link_connect(&l, 0) == 0, "connect");
+		srand((unsigned)getpid() ^ (unsigned)now_ms());
+		oob_put("ks-ready", 1);
+		CHECK(!pthread_create(&t, NULL, ks_killer, (void *)(uintptr_t)(100 + rand() % 500)), "thread");
+		for (;;) {
+			if (poll_one(&l, &wc, 30000) != 1)
+				_exit(3);
+			if (wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV)
+				(void)post_recv(&l, mr, buf + (wc.wr_id % KS_OUT) * (size_t)KS_LEN, KS_LEN, wc.wr_id);
+		}
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+	oob_put("ks-dead", 1);		/* as a side channel's socket closing tells it */
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the peer ended otherwise than killed (status 0x%x)",
+	      status);
+}
+
+
+/*
+ * rv-ahead-orderly-leave (independent review, 2026-12-01; named only): a peer's orderly leave on a plain stripe whose
+ * receiver copies units ahead of their turn (RDMANY_LANES_AHEAD, the Mac link's advice of 256) while one lane lags
+ * (RDMANY_SIM_LAG). A (port 2) sends AHO_N messages of mixed sizes back to back on an unreliable queue pair, takes
+ * their completions (each has left), and closes at once, in order (its queue pair destroyed, its device closed: the
+ * goodbye right after its last unit). B (port 1) has every receive posted and its channel up before, and calls
+ * nothing until A has gone (its helper takes what comes): what the lagged lane holds comes late, the units after it on
+ * the other lane wait in the copy store, and the goodbye with them. Every message must complete with success, in
+ * order, its payload whole: none lost in the store at the goodbye, none delivered after a flush.
+ * Run: RDMANY_TEST_BACKEND=sim-lanes RDMANY_SIM_LAG=11:50000 RDMANY_LANES_AHEAD=256 RDMANY_LANES_POLL=8 RDMANY_LINK_R2=0
+ * (stage R1: the goodbye follows the last unit at once; with a temporary count in lstripe_ahead it was copied into the
+ * store behind the lagged unit in 6 runs of 6, and the store was empty when the departure was taken). Under stage R2
+ * the sender's close waits for every unit's acknowledgement before its goodbye (tb_r2_drain), so the store is empty
+ * by then; the scenario passes there too.
+ */
+#define AHO_N 48
+static uint32_t aho_len(uint32_t i) { return (i % 3) == 0 ? 60000 : (i % 3) == 1 ? 200 : 9000; }
+
+static void aho_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, AHO_N, 4, 2 * AHO_N);
+	uint8_t *buf = page_alloc((size_t)AHO_N * 65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)AHO_N * 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("aho-b-posted", 30000);
+	for (uint32_t i = 0; i < AHO_N; i++) {
+		fill(buf + (size_t)i * 65536, aho_len(i), 100 + i);
+		CHECK(post_send(&l, mr, buf + (size_t)i * 65536, aho_len(i), i) == 0, "post_send %u", i);
+	}
+	for (uint32_t i = 0; i < AHO_N; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u left: status %d",
+		      i, wc.status);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	oob_put("aho-a-gone", 1);
+	free(buf);
+}
+
+static void aho_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, AHO_N + 1, 2 * AHO_N);
+	uint8_t *buf = page_alloc((size_t)(AHO_N + 1) * 65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)(AHO_N + 1) * 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (uint32_t i = 0; i <= AHO_N; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * 65536, 65536, i) == 0, "post_recv %u", i);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 200;)
+		(void)ibv_poll_cq(l.cq, 0, &wc);        /* progress, no completion taken: the channel up, the credits out */
+	oob_put("aho-b-posted", 1);
+	oob_get("aho-a-gone", 30000);           /* nothing called from here until the polls below */
+	uint32_t got = 0;
+	for (uint64_t end = now_ms() + 10000; now_ms() < end && got < AHO_N;) {
+		int n = poll_one(&l, &wc, 200);
+		if (n != 1)
+			continue;
+		CHECK(wc.wr_id == got, "message %u completed where %u was due (status %d)", (unsigned)wc.wr_id, got, wc.status);
+		CHECK(wc.status == IBV_WC_SUCCESS, "message %u before the goodbye: status %d (%s): lost or flushed", got,
+		      wc.status, ibv_wc_status_str(wc.status));
+		CHECK(wc.byte_len == aho_len(got) && same(buf + (size_t)got * 65536, aho_len(got), 100 + got),
+		      "message %u: %u bytes, payload %s", got, wc.byte_len, same(buf + (size_t)got * 65536, aho_len(got),
+		      100 + got) ? "whole" : "differs");
+		got++;
+	}
+	CHECK(got == AHO_N, "%u of %u messages sent before the goodbye completed", got, AHO_N);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	free(buf);
+}
 static void sc_closes_a(void) { stops_a(RS_NONE); }
 static void sc_closes_b(void) { stops_b(0); }
 static void sc_killed_a(void) { stops_a(RS_NONE); }
@@ -1534,6 +3756,355 @@ static void restart_c(int how)
 static void sc_restart_c(void) { restart_c(RS_RESTART); }
 static void sc_restart_late_c(void) { restart_c(RS_LATE); }
 static void sc_reconnect_first_c(void) { restart_c(RS_RECONNECT_FIRST); }
+
+/* ---- a lane whose previous owner left frames pending (the Linux link's device path) ---------- */
+
+/*
+ * The Linux link through its device path over the emulated module (tb_link_linux.c, tbx_emu_rc_open: RDMANY_TB_EMU=1
+ * with RDMANY_TEST_TB_EMU_RC=1, the suite's build only), which refuses a claim while the lane's previous owner has
+ * transmit frames pending (the module's rule, lcore_claim()). Named only, from tests/phy/thunderbolt/linux/run.sh.
+ *
+ * The first life: port 1 and port 2 exchange one message each way on a reliable pair. Port 2's process is then
+ * killed, and port 1's sends one more message (it cannot leave: nothing takes frames at port 2 now) and closes: its
+ * lane is released with that frame pending, as a server's is when its client is killed under it.
+ *
+ * adopt-late-peer, in the order of the stock reliable ping-pong (its client brings its queue pair up only once the
+ * server has answered): port 1's next process opens its device (the engine claims the lane there; through the
+ * provider, at the first ready-to-receive), and port 2's next process opens its own only once port 1's has said it
+ * is open. Port 2's open takes the frame left on port 1's lane ("oob-tbe-stale-2": its link received it) and drops
+ * it by the session check; port 1's claim, refused until then ("oob-tbe-refused-1"), then adopts the lane, and 100
+ * messages each way pass with their payload checked: port 2 is handed nothing of the earlier process's. A link that
+ * waited for the previous owner's frames inside its open would fail it after RDMANY_TB_ADOPT_WAIT_MS, with the line
+ * that the lane "still holds frames of its previous owner", while the far end waits for its answer: an order
+ * deadlock.
+ *
+ * adopt-lane-stuck (the striped link): the first life runs on the second lane alone (wire hop 11), so the frame is
+ * left there; port 1's next process holds both lanes (RDMANY_LANES=-,11) and port 2's opens its plain lane
+ * alone: the frame never leaves. Port 1's home lane is had at once and the link runs on it; its second lane is given
+ * up at RDMANY_TB_ADOPT_WAIT_MS (1500 ms here) and the stripe goes on without it ("never had its ring pair"): a
+ * ping-pong that spans the bound passes. A lane given up so is a lane that never carried a frame (link.h, -ENOLINK);
+ * a stripe that took its error for the link's would lose a working link at the bound.
+ *
+ * adopt-never-comes: port 2 never comes back. Port 1's open returns at once and its queue pair is brought up toward a
+ * peer queue pair; the link is given up once RDMANY_TB_ADOPT_WAIT_MS (1500 ms here) has passed with the frame still
+ * there. Under the policy abort (RDMANY_TEST_ON_LINK_LOSS=abort, the provider's default) the process stops there;
+ * under the policy error the loss is told once, at the bound, and the send posted fails (its peer was never heard,
+ * RDMANY_PEER_WAIT_MS): never a hang. Port 2's watcher checks the time of the stop.
+ *
+ * adopt-asleep: adopt-late-peer where port 1's next process, once open, calls nothing of the library until its lane
+ * is had ("oob-tbe-claimed-1"), as a program asleep on a completion channel (the stock ping-pong's -e) calls nothing:
+ * the link's helper thread alone makes the claim again and takes the lane. (The engine alone raises no completion
+ * events: through the provider the same helper's pass raises them.)
+ *
+ * They bind without waiting for the peer (RDMANY_CONNECT_TIMEOUT_MS=0), as the provider's glue does: a ready-to-receive
+ * returns at once, and the queue pair comes up once its peer is heard.
+ */
+#ifndef main            /* the engine's own suite (the provider's wrapper has no emulated module to run them on) */
+#define AD_N            100
+#define AD_WAIT_MS      1500            /* RDMANY_TB_ADOPT_WAIT_MS of adopt-never-comes */
+
+static int policy_error(void);
+static int oob_exists(const char *key);
+extern void (*rdmany_link_lost_hook)(const char *spec, const char *why);
+
+static void ad_needs_emu(void)
+{
+	const char *v = getenv("RDMANY_TEST_TB_EMU_RC"), *e = getenv("RDMANY_TB_EMU");
+
+	CHECK(v && atoi(v) && e && atoi(e), "this scenario runs on the Linux link's device path over its emulated module "
+	      "(RDMANY_TB_EMU=1 RDMANY_TEST_TB_EMU_RC=1, tests/phy/thunderbolt/linux/run.sh)");
+}
+
+/* port 1, first life: up, then a message toward a peer whose process is gone, and an orderly close. `lanes`, when
+ * not NULL, is its RDMANY_LANES (adopt-lane-stuck). */
+static void ad_first_side_a(const char *lanes)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	ad_needs_emu();
+	if (lanes)
+		setenv("RDMANY_LANES", lanes, 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV &&
+	      wc.byte_len == 500 && same(buf, 500, 3), "the first life's message (status %d)", wc.status);
+	fill(buf + 4096, 500, 4);
+	CHECK(post_send(&l, mr, buf + 4096, 500, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND,
+	      "the first life's reply (status %d)", wc.status);
+	oob_get("ad-b1-dead", 20000);
+	/* a message nobody takes: its frames wait in the lane (the peer's credit for it is here) */
+	fill(buf + 4096, 900, 0xDEAD);
+	CHECK(post_send(&l, mr, buf + 4096, 900, 2) == 0, "post_send toward the dead peer");
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 100;)
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* its burst leaves for the link at the next commit */
+	ibv_dereg_mr(mr);
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(l.cq) == 0, "destroy_cq");
+	host_close(&h);                                 /* the lane is released with its frames pending */
+	oob_put("ad-a1-done", 1);
+}
+
+static void ad_first_a(void) { ad_first_side_a(NULL); }
+
+/* port 2, first life: up, then killed (its child process); the parent says so */
+static void ad_first_side_b(const char *lanes)
+{
+	pid_t pid;
+	int status = 0;
+
+	ad_needs_emu();
+	if (lanes)
+		setenv("RDMANY_LANES", lanes, 1);
+	pid = fork();
+	CHECK(pid >= 0, "fork");
+	if (pid == 0) {
+		struct host h;
+		struct link l;
+		struct ibv_wc wc;
+
+		g_qp_type = IBV_QPT_RC;
+		host_open(&h);
+		link_create(&l, &h, 1, 8, 8, 64);
+		uint8_t *buf = page_alloc(16384);
+		struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16384, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(post_recv(&l, mr, buf, 4096, 1) == 0 && post_recv(&l, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+		CHECK(link_connect(&l, 0) == 0, "connect");
+		fill(buf + 8192, 500, 3);
+		CHECK(post_send(&l, mr, buf + 8192, 500, 1) == 0, "post_send");
+		for (int got = 0; got < 2;) {
+			CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "the first life (status %d)", wc.status);
+			if (wc.opcode == IBV_WC_RECV)
+				CHECK(wc.byte_len == 500 && same(buf, 500, 4), "the first life's reply");
+			got++;
+		}
+		nap_ms(20);                             /* its last credit has gone */
+		kill(getpid(), SIGKILL);
+		_exit(1);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "the first life of port 2 ended otherwise than killed "
+	      "(status 0x%x)", status);
+	oob_put("ad-b1-dead", 1);
+}
+
+static void ad_first_b(void) { ad_first_side_b(NULL); }
+
+/* adopt-late-peer, port 1's next process: the server. adopt-asleep: once open, it calls nothing of the library until
+ * its lane is had (the emulated module's "oob-tbe-claimed-1"), as a program asleep on a completion channel calls
+ * nothing: its link's helper alone makes the claim again and takes the lane. */
+static void ad_late_side_a2(int asleep, int stuck)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	ad_needs_emu();
+	g_qp_type = IBV_QPT_RC;
+	if (stuck)
+		setenv("RDMANY_LANES", "-,11", 1);  /* both lanes, whatever the peer holds */
+	oob_get("ad-a1-done", 30000);
+	uint64_t t0 = now_ms();
+	host_open(&h);
+	CHECK(now_ms() - t0 < 1000, "the open took %llu ms: it waited for the previous owner's frames",
+	      (unsigned long long)(now_ms() - t0));
+	CHECK(oob_exists(stuck ? "tbe-refused-1-11" : "tbe-refused-1"), "the claim was never refused: nothing of the "
+	      "previous owner's was pending, and the scenario did not set up what it tests");
+	CHECK(!stuck || !oob_exists("tbe-refused-1"), "the home lane was refused too");
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	oob_put("ad-a2-open", 1);                       /* the server's answer: only now does the client come */
+	if (asleep) {
+		/* no call into the library from here until the lane is had */
+		for (uint64_t end = now_ms() + 10000; !oob_exists("tbe-claimed-1"); nap_ms(1))
+			CHECK(now_ms() < end, "the lane was not had in 10 s while the application called nothing: the "
+			      "link's helper did not make the claim again");
+	}
+	CHECK(link_connect(&l, 1) == 0, "connect");
+	uint32_t sent = 0;
+
+	for (uint32_t i = 0; i < AD_N; i++) {
+		for (;;) {                              /* a pong's completion may come after the next ping */
+			CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "ping %u (status %d)", i, wc.status);
+			if (wc.opcode != IBV_WC_SEND)
+				break;
+			sent++;
+		}
+		CHECK(wc.opcode == IBV_WC_RECV, "ping %u: opcode %d", i, wc.opcode);
+		CHECK(wc.byte_len == 777 && same(buf, 777, i), "ping %u: %u bytes, not the client's", i, wc.byte_len);
+		/* adopt-lane-stuck: halfway, the link outlives its second lane's bound, which passes meanwhile */
+		while (stuck && i == AD_N / 2 && now_ms() - t0 < AD_WAIT_MS + 1000) {
+			struct ibv_wc w2;
+
+			if (ibv_poll_cq(l.cq, 1, &w2) == 1) {
+				CHECK(w2.status == IBV_WC_SUCCESS && w2.opcode == IBV_WC_SEND, "during the pause: status %d, opcode %d",
+				      w2.status, w2.opcode);
+				sent++;
+			}
+		}
+		CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+		fill(buf + 4096, 777, i + 1000);       /* (the client had the last pong before it sent this ping) */
+		CHECK(post_send(&l, mr, buf + 4096, 777, i) == 0, "post_send");
+	}
+	while (sent < AD_N) {
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND,
+		      "pong %u (status %d)", sent, wc.status);
+		sent++;
+	}
+	oob_get("ad-b2-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void ad_late_a2(void) { ad_late_side_a2(0, 0); }
+static void ad_asleep_a2(void) { ad_late_side_a2(1, 0); }
+static void ad_stuck_a2(void) { ad_late_side_a2(0, 1); }
+
+/* adopt-late-peer, adopt-asleep and adopt-lane-stuck, port 2's next process: the client, which opens once the server
+ * has answered (adopt-lane-stuck: on its plain lane alone, RDMANY_LANES=-) */
+static void ad_late_side_b2(int stuck)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	ad_needs_emu();
+	g_qp_type = IBV_QPT_RC;
+	if (stuck)
+		setenv("RDMANY_LANES", "-", 1);
+	oob_get("ad-a2-open", 30000);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 1) == 0, "connect");
+	for (uint32_t i = 0; i < AD_N; i++) {
+		int sent = 0, got = 0;
+
+		fill(buf + 4096, 777, i);
+		CHECK(post_send(&l, mr, buf + 4096, 777, i) == 0, "post_send");
+		while (!sent || !got) {                 /* the reply may come before the send's completion */
+			CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "ping %u (status %d)", i, wc.status);
+			if (wc.opcode == IBV_WC_SEND) {
+				sent++;
+				continue;
+			}
+			CHECK(wc.opcode == IBV_WC_RECV && !got, "pong %u: opcode %d", i, wc.opcode);
+			CHECK(wc.byte_len == 777 && same(buf, 777, i + 1000), "pong %u: %u bytes, not the server's reply (a "
+			      "message of its earlier process?)", i, wc.byte_len);
+			got++;
+		}
+		CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	}
+	/* (adopt-lane-stuck: the earlier frames wait on the lane this end never opens) */
+	CHECK(stuck || oob_exists("tbe-stale-2"), "no frame of port 1's earlier process reached this end's link: the "
+	      "scenario did not test that it is dropped");
+	oob_put("ad-b2-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void ad_late_b2(void) { ad_late_side_b2(0); }
+static void ad_stuck_b2(void) { ad_late_side_b2(1); }
+
+/* adopt-lane-stuck: the first life on the second lane alone (wire hop 11), its frame left there */
+static void ad_stuck_first_a(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+
+	CHECK(be && !strcmp(be, "sim-lanes"), "adopt-lane-stuck runs on the striped link (RDMANY_TEST_BACKEND=sim-lanes)");
+	ad_first_side_a("11");
+}
+
+static void ad_stuck_first_b(void) { ad_first_side_b("11"); }
+
+/* adopt-never-comes, port 1's next process: nobody comes at port 2 */
+static _Atomic unsigned g_ad_lost;
+static _Atomic uint64_t g_ad_lost_ms;
+
+static void ad_lost_note(const char *spec, const char *why)
+{
+	fprintf(stderr, "  [port %u] the link %s is lost: %s (policy error: the process goes on)\n", g_port, spec, why);
+	atomic_store(&g_ad_lost_ms, now_ms());
+	atomic_fetch_add(&g_ad_lost, 1);
+}
+
+static void ad_never_a2(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	ad_needs_emu();
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	if (!policy_abort())
+		rdmany_link_lost_hook = ad_lost_note;
+	oob_get("ad-a1-done", 30000);
+	uint64_t t0 = now_ms();
+	host_open(&h);
+	CHECK(now_ms() - t0 < 1000, "the open took %llu ms: it waited for the previous owner's frames",
+	      (unsigned long long)(now_ms() - t0));
+	oob_put("ad-a2-t0", (uint32_t)t0);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect_to(&l, 4242) == 0, "ready-to-receive while the previous owner's frames are pending");
+	struct ibv_qp_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	attr.timeout = 14;
+	attr.retry_cnt = 7;
+	attr.rnr_retry = 7;
+	attr.max_rd_atomic = 1;
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	fill(buf + 4096, 500, 9);
+	CHECK(post_send(&l, mr, buf + 4096, 500, 2) == 0, "post_send");
+	/* under the policy abort the process stops at the bound (policy_stop); under error the send comes back failed */
+	int got = poll_one(&l, &wc, 15000);
+	CHECK(!policy_abort(), "the policy abort did not stop the process once the link was given up (%llu ms)",
+	      (unsigned long long)(now_ms() - t0));
+	CHECK(got == 1 && wc.wr_id == 2 && wc.status != IBV_WC_SUCCESS, "the send toward a lane that never cleared: %s, "
+	      "status %d", got ? "completed" : "nothing after 15 s", got ? wc.status : 0);
+	if (policy_error()) {
+		uint64_t at = atomic_load(&g_ad_lost_ms);
+		CHECK(atomic_load(&g_ad_lost) == 1 && at - t0 >= AD_WAIT_MS && at - t0 < AD_WAIT_MS + 2500,
+		      "the link's loss told %u times, %llu ms after the open, for a bound of %u ms", atomic_load(&g_ad_lost),
+		      (unsigned long long)(at - t0), AD_WAIT_MS);
+	}
+	oob_put("ad-a2-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/* adopt-never-comes, port 2: the first life, killed; then it watches port 1's next process */
+static void ad_never_b(void)
+{
+	ad_first_b();
+	if (policy_abort()) {
+		uint32_t t0 = oob_get("ad-a2-t0", 30000), at = oob_get("link-lost-1", 20000);
+		CHECK(at - t0 >= AD_WAIT_MS && at - t0 < AD_WAIT_MS + 2500, "port 1's process stopped %u ms after its open, "
+		      "for a bound of %u ms", at - t0, AD_WAIT_MS);
+	} else {
+		oob_get("ad-a2-done", 30000);
+	}
+}
+#endif /* !main */
 
 /* ---- a peer lost in silence ------------------------------------------------------------------ */
 
@@ -1704,6 +4275,65 @@ static long pending_max_since(void)
 	rdmany_debug_helper_stats(&st, 1);
 	return (long)st.tx_pending_max;
 }
+
+/* How long this process's progress threads were armed for one-sided operations, in us, over the endpoints closed since
+ * the last call; -1 where it cannot be read. */
+static long prog_armed_us(void)
+{
+	struct rdmany_helper_stats st;
+	rdmany_debug_helper_stats(&st, 1);
+	return (long)st.rma_armed_us;
+}
+
+/* The peers this process took for lost after the keep-alive's silence, since the last call; -1 where it cannot be
+ * read. */
+static long peers_lost_since(void)
+{
+	struct rdmany_helper_stats st;
+	rdmany_debug_helper_stats(&st, 1);
+	return (long)st.peers_lost;
+}
+
+/* The same, with how long of it the threads spun; -1 where it cannot be read. */
+static int prog_spin_stats(long *armed_us, long *spin_us)
+{
+	struct rdmany_helper_stats st;
+	rdmany_debug_helper_stats(&st, 1);
+	*armed_us = (long)st.rma_armed_us;
+	*spin_us = (long)st.rma_spin_us;
+	return 0;
+}
+
+/* The provider's pass (provider.c, rdmany_link_pass) for one queue pair given its peer: each link's helper thread
+ * settles it, about once a period, until rdmany_verbs_qp_settle says it is settled. Through the provider its own pass does
+ * it; the engine's own build has none, so the scenarios that need it install this one after the queue pair's
+ * transition to ready-to-receive, as the provider does. */
+static pthread_mutex_t g_settle_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ibv_qp *g_settle_qp;
+
+static void settle_pass(const char *spec)
+{
+	(void)spec;
+	pthread_mutex_lock(&g_settle_lock);
+	if (g_settle_qp && rdmany_verbs_qp_settle(g_settle_qp))
+		g_settle_qp = NULL;
+	pthread_mutex_unlock(&g_settle_lock);
+}
+
+static void settle_watch(struct ibv_qp *qp)
+{
+	pthread_mutex_lock(&g_settle_lock);
+	g_settle_qp = qp;
+	rdmany_link_pass_hook = settle_pass;
+	pthread_mutex_unlock(&g_settle_lock);
+}
+
+static void settle_unwatch(void)
+{
+	pthread_mutex_lock(&g_settle_lock);
+	g_settle_qp = NULL;
+	pthread_mutex_unlock(&g_settle_lock);
+}
 #else
 /* Through the provider: its own policy (RDMANY_ON_LINK_LOSS), which says what it does on stderr and ends the
  * process the system's way; the runner sees that end. */
@@ -1739,7 +4369,308 @@ static long pending_max_since(void)
 {
 	return -1;
 }
+
+static long prog_armed_us(void)
+{
+	return -1;
+}
+
+static long peers_lost_since(void)
+{
+	return -1;
+}
+
+static int prog_spin_stats(long *armed_us, long *spin_us)
+{
+	*armed_us = *spin_us = -1;
+	return -1;
+}
+
+static void settle_watch(struct ibv_qp *qp)
+{
+	(void)qp;                               /* the provider's own pass settles it */
+}
+
+static void settle_unwatch(void)
+{
+}
 #endif
+
+/* The progress thread arms at the peer's first one-sided request, not at the remote access flags alone: a peer that
+ * never sends one (JACCL registers its memory and its queue pairs with the remote access flags and uses send and
+ * receive only, on unreliable connected queue pairs) costs this end no polling thread. Phase 0: sends only, toward
+ * memory and a queue pair that allow remote writes; phase 1: one write, after which the target, calling no verb, has
+ * its thread armed until it closes. */
+#define AL_N 64
+static void sc_arm_lazy_a(void)
+{
+	g_qp_type = IBV_QPT_UC;
+	for (int phase = 0; phase < 2; phase++) {
+		struct host h;
+		struct link l;
+		struct ibv_wc wc;
+		char key[32];
+		host_open(&h);
+		link_create(&l, &h, 2, 64, 4, 128);
+		uint8_t *src = page_alloc(4096);
+		struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 4096, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(mr, "reg_mr");
+		CHECK(link_connect(&l, phase) == 0, "connect (phase %d)", phase);
+		if (phase == 0) {
+			for (uint32_t i = 0; i < AL_N; i++) {
+				fill(src, 64, i);
+				CHECK(post_send(&l, mr, src, 64, i) == 0, "post_send");
+				CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", i,
+				      wc.status);
+				nap_ms(1);
+			}
+		} else {
+			struct rref r = rref_get("al-1");
+			fill(src, 64, 7);
+			CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0,
+			      "post of the write");
+			CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the write: status %d", wc.status);
+		}
+		snprintf(key, sizeof(key), "al-done-%d", phase);
+		oob_put(key, 1);
+		snprintf(key, sizeof(key), "al-closed-%d", phase);
+		oob_get(key, 30000);
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		free(src);
+		host_close(&h);
+		/* the target opens its next endpoint only now: one that came up while this one was still open would send
+		 * its first words to this one, and the target calls no verb that would repeat them */
+		snprintf(key, sizeof(key), "al-a-closed-%d", phase);
+		oob_put(key, 1);
+	}
+}
+
+static void sc_arm_lazy_b(void)
+{
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+	prog_armed_us();                        /* from here on */
+	for (int phase = 0; phase < 2; phase++) {
+		struct host h;
+		struct link l;
+		struct rmem m;
+		struct ibv_wc wc;
+		char key[32];
+		host_open(&h);
+		link_create(&l, &h, 1, 4, AL_N, 128);
+		snprintf(key, sizeof(key), "al-%d", phase);
+		rmem_expose(&h, NULL, &m, AL_N * 64, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ,
+			    key);
+		if (phase == 0)
+			for (uint32_t i = 0; i < AL_N; i++)
+				CHECK(post_recv(&l, m.mr, m.buf + 64 * i, 64, 100 + i) == 0, "post_recv");
+		CHECK(link_connect(&l, phase) == 0, "connect (phase %d)", phase);
+		/* no verb until the peer is done */
+		snprintf(key, sizeof(key), "al-done-%d", phase);
+		oob_get(key, 30000);
+		if (phase == 0) {
+			for (uint32_t i = 0; i < AL_N; i++)
+				CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 100 + i,
+				      "receive %u", i);
+		} else {
+			CHECK(wait_same(m.buf, 64, 7, 10000), "the write never landed");
+			nap_ms(100);
+		}
+		ibv_dereg_mr(m.mr);
+		link_destroy(&l);
+		free(m.buf);
+		host_close(&h);
+		long armed = prog_armed_us();
+		if (armed >= 0 && phase == 0)
+			CHECK(armed == 0, "the progress thread was armed %ld us toward a peer that sent no one-sided request", armed);
+		if (armed >= 0 && phase == 1)
+			CHECK(armed >= 20000, "the progress thread was armed only %ld us after the peer's write (about 100 ms "
+			      "wanted)", armed);
+		snprintf(key, sizeof(key), "al-closed-%d", phase);
+		oob_put(key, 1);
+		snprintf(key, sizeof(key), "al-a-closed-%d", phase);
+		oob_get(key, 30000);
+	}
+}
+
+/* RDMANY_RMA_SPIN_US=inf (run.sh gives it, or -1, or RDMANY_RMA_PROGRESS=spin): the target's progress thread never
+ * backs off while armed. The requester's first write arms it; then neither end sends anything for 2 s; then a write
+ * lands within a spinning thread's latency, the target calling no verb, and the statistics of the target's closed
+ * endpoint show the thread spinning all the time it was armed. The target lengthens its helper's period to 100 ms, so
+ * that a thread that went back to that period stands apart (the requester keeps its own period: a routed link's
+ * keep-alive is looked at every 64th pass, and at 100 ms its frames would come too late for the target, which would
+ * take the requester for lost). With the defaults (a spin window of 20 ms after each activity, then naps) the thread
+ * spun about 1 % of the time: it must fail, saying it backed off. */
+#define HF_QUIET_MS   2050                  /* the quiet: twice the naps' end at RDMANY_RMA_NAP_MS=1000, and more */
+/* The bound is what a thread that spins or naps meets (it lands the write within microseconds: RDMANY_RMA_NAP_US is
+ * 200), with a wide margin for a loaded host. It does not tell such a thread from one that went back to the helper's
+ * period (100 ms here): that one wakes at its period's next turn, whose phase nothing ties to the quiet, so its write
+ * lands anywhere from 0 to 100 ms after the post, under the bound now and then. The count of the thread's naps of
+ * that period over the quiet tells them apart (hold_b). */
+#define HF_LAT_MAX_US 20000
+static void sc_hold_forever_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 128);
+	uint32_t *src = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("hf");
+	src[0] = 1;
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 4, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0,
+	      "post of the first write");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the first write: status %d", wc.status);
+	oob_get("hf-seen", 10000);
+	nap_ms(HF_QUIET_MS);                    /* nothing sent, no verb called */
+	src[0] = 2;                             /* from 1 to 2: a store torn by bytes still reads 1 or 2 */
+	uint64_t t0 = now_ns_t();
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 4, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0,
+	      "post of the write after the quiet");
+	oob_put64("hf-t0", t0);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the write after the quiet: status %d",
+	      wc.status);
+	oob_put("hf-done", 1);
+	oob_get("hf-closed", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+/* os-hold-naps: the same with no spin window and naps that never give way to the helper's period
+ * (RDMANY_RMA_SPIN_US=0 RDMANY_RMA_NAP_MS=inf, naps of RDMANY_RMA_NAP_US=200): the write lands within the bound, and
+ * the thread spun under half the time. In every form the progress thread never goes back to the helper's period during
+ * the quiet: the suite's own build counts its naps of that period (backend_link.c, rdmany_debug_prog_period_naps), and the
+ * check reads that count, not where the write lands. The landing time cannot tell the two apart reliably: a thread back
+ * at its period wakes wherever the period's phase falls, which nothing ties to the quiet's length, so the write may
+ * land within the bound all the same (os-hold-naps-default's run that must fail, RDMANY_RMA_NAP_MS=1000, passed so,
+ * the write landing 3 to 18 ms after its post, in 3 runs of 7 on a Mac). */
+static int hf_naps;
+#if defined(RDMANY_TESTING) && !defined(main)
+extern uint64_t rdmany_debug_prog_period_naps(void);
+#endif
+
+static void hold_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	long armed, spin;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	setenv("RDMANY_TB_HELPER_US", "100000", 1);
+	prog_spin_stats(&armed, &spin);         /* from here on */
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 128);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "hf");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	volatile uint32_t *flag = (volatile uint32_t *)m.buf;
+	uint64_t end = now_ms() + 10000;
+	for (unsigned spins = 0; *flag != 1; spins++)
+		CHECK((spins & 0xFFF) || now_ms() < end, "the first write never landed (the word holds %u)", *flag);
+#if defined(RDMANY_TESTING) && !defined(main)
+	uint64_t period_naps = rdmany_debug_prog_period_naps();     /* from here: the quiet */
+#endif
+	oob_put("hf-seen", 1);
+	end = now_ms() + HF_QUIET_MS + 10000;
+	for (unsigned spins = 0; *flag != 2; spins++)
+		CHECK((spins & 0xFFF) || now_ms() < end, "the write after the quiet never landed (the word holds %u)", *flag);
+	uint64_t t1 = now_ns_t(), t0 = oob_get64("hf-t0", 10000);
+#if defined(RDMANY_TESTING) && !defined(main)
+	period_naps = rdmany_debug_prog_period_naps() - period_naps;
+#endif
+	long lat_us = t1 > t0 ? (long)((t1 - t0) / 1000) : 0;
+	printf("  [port %u] %s: the write after %d ms of quiet landed %ld us after its post\n", g_port,
+	       hf_naps ? "hold-naps" : "hold-forever", HF_QUIET_MS, lat_us);
+	fflush(stdout);                         /* the scenario's process ends by _exit */
+	oob_get("hf-done", 30000);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+	if (prog_spin_stats(&armed, &spin) == 0) {
+		CHECK(armed >= HF_QUIET_MS * 1000L / 2, "the progress thread was armed only %ld us over %d ms of quiet",
+		      armed, HF_QUIET_MS);
+		if (hf_naps)
+			CHECK(spin <= armed / 2, "the progress thread spun %ld us of the %ld us it was armed, with no spin "
+			      "window (RDMANY_RMA_SPIN_US=0)", spin, armed);
+		else
+			CHECK(spin >= armed / 10 * 9, "the progress thread spun %ld us of the %ld us it was armed: it backed "
+			      "off (90 %% wanted of a thread that never backs off, as RDMANY_RMA_SPIN_US=inf asks)", spin,
+			      armed);
+	}
+#if defined(RDMANY_TESTING) && !defined(main)
+	CHECK(period_naps == 0, "the progress thread went back to the helper's period during the %d ms of quiet (%llu naps "
+	      "of it): its naps ended", HF_QUIET_MS, (unsigned long long)period_naps);
+#endif
+	CHECK(lat_us <= HF_LAT_MAX_US, "the write after %d ms of quiet landed %ld us after its post, past %d us",
+	      HF_QUIET_MS, lat_us, HF_LAT_MAX_US);
+	oob_put("hf-closed", 1);
+}
+
+static void sc_hold_forever_b(void)
+{
+	hold_b();
+}
+
+static void sc_hold_naps_b(void)
+{
+	hf_naps = 1;
+	hold_b();
+}
+
+/* keepalive-slow-helper: keep-alive on (RDMANY_LINK_KEEPALIVE_DIRECT=1, as on a routed link; 200 ms, the time-out
+ * 1 s), the sender's helper at a period of 100 ms (the receiver keeps 1 ms), and 2 s in which neither end calls the
+ * library or sends anything: neither takes the other for lost, and a message then goes through. The keep-alive
+ * looked at its clock every 64th call (tb_keepalive), so with only the sender's helper calling, every 6.4 s: its
+ * keep-alive frames stopped, the receiver took it for lost after the time-out and the link was reset. Each helper
+ * pass now looks. */
+static void ka_slow_side(int sender)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	if (sender)
+		setenv("RDMANY_TB_HELPER_US", "100000", 1);
+	peers_lost_since();                     /* from here on */
+	host_open(&h);
+	link_create(&l, &h, sender ? 2 : 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	if (!sender)
+		CHECK(post_recv(&l, mr, buf, 64, 9) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put(sender ? "kas-up-a" : "kas-up-b", 1);
+	oob_get(sender ? "kas-up-b" : "kas-up-a", 10000);
+	nap_ms(2000);                           /* no verb, nothing sent */
+	if (sender) {
+		fill(buf, 64, 5);
+		CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send after the quiet");
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the send after the quiet: status %d "
+		      "(%s)", wc.status, ibv_wc_status_str(wc.status));
+	} else {
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 9,
+		      "the receive after the quiet: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+		CHECK(same(buf, 64, 5), "the message after the quiet");
+	}
+	long lost = peers_lost_since();
+	CHECK(lost <= 0, "%ld peer(s) taken for lost after 2 s of quiet, the sender's helper at 100 ms", lost);
+	oob_put(sender ? "kas-end-a" : "kas-end-b", 1);
+	oob_get(sender ? "kas-end-b" : "kas-end-a", 10000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_ka_slow_a(void) { ka_slow_side(1); }
+static void sc_ka_slow_b(void) { ka_slow_side(0); }
 
 static long silent_timeout_ms(void)
 {
@@ -1794,6 +4725,18 @@ static void sc_silent_a(void)
 	policy_install();
 	host_open(&h);
 	link_create(&l, &h, 2, 8, 8, 64);
+#ifdef main
+	{
+		/* the provider's answer for what is not one of its queue pairs: NULL, and a queue pair with no context
+		 * (one of another provider's cannot be had on a host with only this one) */
+		struct ibv_qp none;
+
+		memset(&none, 0, sizeof(none));
+		CHECK(qp_cause(NULL) == -1 && qp_cause(&none) == -1, "NULL, or a queue pair with no context: the cause reads "
+		      "%d and %d, not -1", qp_cause(NULL), qp_cause(&none));
+	}
+#endif
+	CHECK(qp_cause(l.qp) == 0, "a queue pair never given its peer: its cause reads %d", qp_cause(l.qp));
 	uint8_t *buf = page_alloc(8 * 4096);
 	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8 * 4096, IBV_ACCESS_LOCAL_WRITE);
 	CHECK(link_connect(&l, 0) == 0, "connect");
@@ -1809,6 +4752,9 @@ static void sc_silent_a(void)
 	uint64_t took = silent_flushed(&l, 4, 3, t0, tmo);
 	CHECK(!policy_abort(), "the policy abort did not stop the process at the loss (its requests came back after %llu ms)",
 	      (unsigned long long)took);
+	/* why it failed, as a glue reads it (rdmanydv_qp_failure): not its peer's orderly close */
+	CHECK(qp_cause(l.qp) == 2, "a queue pair whose peer was lost: its cause reads %d (2: failed otherwise)",
+	      qp_cause(l.qp));
 	CHECK(took >= (uint64_t)tmo / 2, "the requests came back %llu ms after the peer died, well before the keep-alive's "
 	      "time-out (%ld ms): this link can tell that its peer's process is gone, and the scenario is for links that "
 	      "cannot", (unsigned long long)took, tmo);
@@ -1816,6 +4762,7 @@ static void sc_silent_a(void)
 	oob_put("flushed", 1);
 	/* the peer's next process, served on the same context */
 	link_create(&l2, &h, 2, 8, 8, 64);
+	CHECK(qp_cause(l2.qp) == 0, "a new queue pair's cause reads %d", qp_cause(l2.qp));
 	CHECK(post_recv(&l2, mr, buf + 4096, 4096, 5) == 0, "post_recv");
 	CHECK(link_connect(&l2, 1) == 0, "connect to the peer's next process, on the same context");
 	for (uint32_t i = 0; i < 200; i++) {
@@ -1917,11 +4864,9 @@ static void sc_mute_a(void)
 		host_close(&h);
 		return;
 	}
-	/* The stripe of link_stripe.c since its rewrite for lanes sends nothing on a lane before the peer says it
-	 * holds it: toward a peer that is not there, single frames go on the home lane alone. Its legacy form
-	 * (RDMANY_LANES_LEGACY=1) still sends them on every lane. */
-	const char *legacy = getenv("RDMANY_LANES_LEGACY");
-	long absent = legacy && atoi(legacy) ? lanes : 1;
+	/* The stripe of link_stripe.c sends nothing on a lane before the peer says it holds it: toward a peer that
+	 * is not there, single frames go on the home lane alone. */
+	long absent = 1;
 
 	CHECK(most == absent, "toward a peer that is not there, %ld frames of this end waited in the link over %ld lane(s), "
 	      "%ld wanted (one hello per lane that may carry one, and 0 means the link does not report its transmit side)",
@@ -1954,6 +4899,878 @@ static void sc_mute_b(void)
 	oob_get("a-alone", 20000);
 	stops_b(1);
 }
+
+static void sc_lane_unheard_b(void)
+{
+	setenv("RDMANY_LANES", "-,12", 1);         /* a second ring pair that the peer's second lane does not reach */
+	stops_b(1);
+}
+
+/*
+ * The first hellos of a link that cannot tell whether a frame left (a Mac's), backend_link.c tb_rx_n: while fewer than
+ * TB_HELLO_FAST (5) hellos have gone since the link opened or its peer last departed, an unasked one goes every 20 ms;
+ * then one a second, as before. Port 1 stands for that link (RDMANY_TEST_TB_BLIND=1, the suite's build only: the
+ * emulated Linux link read, then taken for one that cannot tell); port 2 for a position that may not send first (an
+ * AMD host router: RDMANY_TB_EMU_SEND_FIRST=0), which waits to hear port 1. The emulated Linux link only.
+ *
+ * hello-blind-start: port 1 opens first, so its first hello is lost (nothing takes it while port 2 is not there,
+ * as a module sinks a frame toward a lane with no owner); port 2 opens 30 ms later, binds without waiting (as through
+ * the provider) and its first message from port 1 must come within HB_BOUND_MS of its open. With the second from the
+ * start (RDMANY_TEST_TB_HELLO_FAST=0, as before) it waited for port 1's next hello, about a second.
+ */
+#define HB_BOUND_MS     300u
+#define HB_LATE_MS      30
+
+/* port 2's side of a pairing: open, bind, one message; how long from the open to the message */
+static uint64_t hb_client(int idx)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_TB_EMU_SEND_FIRST", "0", 1);
+	uint64_t t0 = now_ms();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, idx) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 600 && same(buf, 600, 5 + idx),
+	      "the message from port 1 (status %d)", wc.status);
+	uint64_t ms = now_ms() - t0;
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	return ms;
+}
+
+static void hb_send_one(struct host *h, int idx)
+{
+	struct link l;
+	struct ibv_wc wc;
+
+	link_create(&l, h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h->pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	fill(buf, 600, 5 + idx);
+	CHECK(link_connect(&l, idx) == 0, "connect %d", idx);
+	CHECK(post_send(&l, mr, buf, 600, 1) == 0, "post_send %d", idx);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %d (status %d)", idx, wc.status);
+	char key[32];
+	snprintf(key, sizeof(key), "hb-got-%d", idx);
+	oob_get(key, 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+}
+
+static void sc_hb_start_a(void)
+{
+	struct host h;
+
+	setenv("RDMANY_TEST_TB_BLIND", "1", 1);
+	host_open(&h);
+	oob_put("hb-a-open", 1);
+	hb_send_one(&h, 0);
+	host_close(&h);
+}
+
+static void sc_hb_start_b(void)
+{
+	oob_get("hb-a-open", 20000);
+	nap_ms(HB_LATE_MS);                     /* port 1's first hello has gone, toward nobody */
+	uint64_t ms = hb_client(0);
+	oob_put("hb-got-0", 1);
+	printf("  [port %u] from the open to the first message: %llu ms\n", g_port, (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(ms < HB_BOUND_MS, "the first message came %llu ms after the open, over the bound of %u ms: the end that may "
+	      "not send first waited for the blind end's next hello", (unsigned long long)ms, HB_BOUND_MS);
+}
+
+/*
+ * hello-blind-rearm: the same for a second client of port 1 (a server on a Mac with clients that come and go): the
+ * first comes and leaves in order; port 1 takes its departure (tb_quiet), its first hellos go fast again, and the
+ * first of them goes toward nobody; the second client opens HB_NEXT_MS after the first has closed, inside that fast
+ * period, and its first message must come within HB_BOUND_MS of its open, as the first's. Without the re-arm at the
+ * departure (RDMANY_TEST_TB_HELLO_NO_REARM=1, the suite's build only) it waited for port 1's next hello, about a
+ * second. A client that comes after the fast period (about 100 ms after the departure) waits for the one-second
+ * hello, as before: the blind end cannot know when its peer's next process claims the lane.
+ */
+#define HB_NEXT_MS      20
+static void sc_hb_rearm_a(void)
+{
+	struct host h;
+
+	setenv("RDMANY_TEST_TB_BLIND", "1", 1);
+	host_open(&h);
+	oob_put("hb-a-open", 1);
+	hb_send_one(&h, 0);                     /* the first client's goodbye is taken meanwhile (tb_quiet) */
+	hb_send_one(&h, 1);
+	host_close(&h);
+}
+
+static void sc_hb_rearm_b(void)
+{
+	oob_get("hb-a-open", 20000);
+	nap_ms(HB_LATE_MS);
+	uint64_t ms = hb_client(0);
+	oob_put("hb-got-0", 1);
+	printf("  [port %u] the first client, from its open to its first message: %llu ms\n", g_port,
+	       (unsigned long long)ms);
+	fflush(stdout);
+	oob_put("hb-b-gone", 1);
+}
+
+static void sc_hb_rearm_c(void)
+{
+	oob_get("hb-b-gone", 30000);
+	nap_ms(HB_NEXT_MS);                     /* port 1's first hello after the departure has gone, toward nobody */
+	uint64_t ms = hb_client(1);
+	oob_put("hb-got-1", 1);
+	printf("  [port %u] the second client, from its open to its first message: %llu ms\n", g_port,
+	       (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(ms < HB_BOUND_MS, "the second client's first message came %llu ms after its open, over the bound of %u ms: "
+	      "the blind end's hellos did not go fast again at its peer's departure", (unsigned long long)ms, HB_BOUND_MS);
+}
+
+/*
+ * hello-blind-pileup: what the second was made for (077c71cc): toward a peer with no receiver at all (nobody on port
+ * 2), the hellos of a link that cannot tell wait in it, unsent. For 3 s the most frames waiting in port 1's link
+ * (as the emulated link counts them, tx_pending_max, read every 20 ms) must stay within its 16 slots for single
+ * frames, and never more than four above what the one-second rule leaves by the same moment (1 + one a second). With
+ * the fast hellos unbounded (RDMANY_TEST_TB_HELLO_FAST=1000) it must fail on that.
+ */
+static void sc_hb_pileup(void)
+{
+	struct host h;
+
+	setenv("RDMANY_TEST_TB_BLIND", "1", 1);
+	setenv("RDMANY_TB_EMU_PEER_GONE", "0", 1);
+	pending_max_since();
+	uint64_t t0 = now_ms();
+	host_open(&h);
+	long worst = 0;
+	while (now_ms() - t0 < 3000) {
+		nap_ms(20);
+		long most = pending_max_since();
+		uint64_t t = now_ms() - t0;
+		long today = 1 + (long)(t / 1000);
+		if (most < 0) {
+			printf("  (hello-blind-pileup: the engine's statistics cannot be read in this build: nothing checked)\n");
+			host_close(&h);
+			return;
+		}
+		CHECK(most <= 16, "%ld frames waited in the link toward a peer with no receiver, %llu ms after the open: more "
+		      "than its 16 slots", most, (unsigned long long)t);
+		CHECK(most <= today + 4, "%ld frames waited in the link toward a peer with no receiver, %llu ms after the open: "
+		      "more than four above the one-second rule's %ld", most, (unsigned long long)t, today);
+		if (most > worst)
+			worst = most;
+	}
+	printf("  [port %u] the most frames waiting toward a peer with no receiver, over 3 s: %ld\n", g_port, worst);
+	fflush(stdout);
+	CHECK(worst >= 1, "no frame of this end was ever seen waiting: the scenario did not make its case");
+	host_close(&h);
+}
+
+static void quiet_lead(struct link *l, struct ibv_mr *mr, uint8_t *buf, uint32_t n, const char *what);
+static void quiet_follow(struct link *l, struct ibv_mr *mr, uint8_t *buf, uint32_t n);
+
+/* stderr_into's file while fn runs (removed at once, read through its descriptor). A CHECK that fails inside fn exits
+ * with standard error still on that file: at the exit, standard error is given back and what the file holds is
+ * passed on to it, the FAIL line among it. */
+static int g_se_fd = -1, g_se_saved = -1;
+
+static void stderr_into_exit(void)
+{
+	char buf[4096];
+	ssize_t n;
+	off_t off = 0;
+
+	if (g_se_saved < 0)
+		return;
+	fflush(stderr);
+	dup2(g_se_saved, 2);
+	close(g_se_saved);
+	g_se_saved = -1;
+	while ((n = pread(g_se_fd, buf, sizeof(buf), off)) > 0) {
+		if (write(2, buf, (size_t)n) != n)
+			break;
+		off += n;
+	}
+	close(g_se_fd);
+	g_se_fd = -1;
+}
+
+/* Run fn with this process's standard error going to a file, then give back what it wrote (NUL-terminated, at most
+ * len - 1 bytes; also passed on to the real standard error). */
+static void stderr_into(void (*fn)(void *), void *arg, char *text, size_t len)
+{
+	static int at_exit;
+	char path[] = "/tmp/rdmany-stderr-XXXXXX";
+	ssize_t got = 0;
+
+	g_se_fd = mkstemp(path);
+	CHECK(g_se_fd >= 0, "a file for this end's standard error");
+	unlink(path);                   /* read through its descriptor: nothing is left behind, however this process ends */
+	fflush(stderr);
+	g_se_saved = dup(2);
+	CHECK(g_se_saved >= 0, "a copy of this end's standard error");
+	if (!at_exit++)
+		atexit(stderr_into_exit);
+	dup2(g_se_fd, 2);
+	fn(arg);
+	fflush(stderr);
+	dup2(g_se_saved, 2);
+	close(g_se_saved);
+	g_se_saved = -1;
+	got = pread(g_se_fd, text, len - 1, 0);
+	close(g_se_fd);
+	g_se_fd = -1;
+	text[got > 0 ? got : 0] = 0;
+	fputs(text, stderr);
+}
+
+/* peer-lane-unheard: a stripe's second lane that the peer holds and never hears this end on (it died first, or its ring
+ * pair there takes nothing). Whatever goes there to be heard, the stripe's probes (lstripe_house) and its copies of the
+ * backend's hellos (lstripe_tx_ctl), leaves one at a time, so one frame at most waits on that lane. Here the peer's second
+ * lane is another ring pair (port 2 takes the lane list "-,12", this end the default "-,11"): it holds a second lane, so
+ * this end probes its own, and nothing this end sends there is ever taken, as toward a peer that died before hearing the
+ * lane; then the peer is killed. The bound is per lane: the stripe counts the most frames it saw waiting on one lane the
+ * peer has not heard (its counts at the close, RDMANY_LANES_STATS=1), and that must be 1. The link's total, which the
+ * engine's statistics give, is bounded by one per lane: while the peer lives, a frame of this end's own on the home lane
+ * may be on its way at a reading (a burst of one frame, seen so in the logging build of 2026-11-30). Before, a probe left
+ * at every turn of the schedule whatever waited there (9 or 10 in this scenario), and a hello owed after the link came up
+ * was copied there behind the first (2 on that lane, in 8 runs of 20). A stripe of the emulated Linux link only (its
+ * lanes report their transmit side: tests/phy/thunderbolt/linux/run.sh, as mute as the kernel's lanes); nothing is checked
+ * elsewhere. */
+static long lane_unheard_most;
+
+static void lane_unheard_a_run(void *arg)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	long tmo = silent_timeout_ms();
+
+	(void)arg;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 500, 0);
+	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "first send");
+	pending_max_since();                    /* from here: the peer alive, then killed, then taken for lost */
+	nap_ms(300);
+	oob_put("stop-now", 1);
+	nap_ms((unsigned)tmo + 1500);
+	lane_unheard_most = pending_max_since();
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_lane_unheard_a(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+	static char text[65536];
+	long lanes = mute_lanes();
+	unsigned per_lane = 0;
+
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	stderr_into(lane_unheard_a_run, NULL, text, sizeof(text));
+	if (lane_unheard_most < 0 || !be || strcmp(be, "sim-lanes")) {
+		printf("  (peer-lane-unheard: a scenario of a striped link that reports its lanes' transmit side: nothing "
+		       "checked here)\n");
+		return;
+	}
+	const char *st = strstr(text, "the most frames waiting on one lane not heard=");
+	CHECK(st && sscanf(st, "the most frames waiting on one lane not heard=%u", &per_lane) == 1,
+	      "no count of the frames waiting on a lane not heard");
+	CHECK(per_lane >= 1, "nothing of this end waited on the lane the peer never hears: the scenario did not make one");
+	CHECK(per_lane <= 1, "%u frames of this end waited on the lane the peer holds and never hears, while it lived and "
+	      "after it was killed (one frame at a time is wanted)", per_lane);
+	CHECK(lane_unheard_most <= lanes, "%ld frames of this end waited in the link over %ld lanes (one per lane at most)",
+	      lane_unheard_most, lanes);
+	printf("  [port %u] the most frames waiting on the lane not heard: %u; in the link: %ld\n", g_port, per_lane,
+	       lane_unheard_most);
+	fflush(stdout);
+}
+
+/* peer-lane-late: the peer's second lane takes nothing for its first 1.5 s (RDMANY_TB_EMU_LATE=11:1500 at port 2),
+ * then comes alive. What waited there (one frame: peer-lane-unheard) leaves then, and a hello this end skipped there
+ * meanwhile, because one waited, follows once the lane is clear (lstripe_house: the hello is owed to the lane, its latest
+ * copy goes at the next call): the peer hears this end on the second lane, which then carries data. Read from this
+ * end's lane counts at its close (RDMANY_LANES_STATS=1): the second lane is "heard by the peer", and every hello
+ * skipped on a lane not heard was followed by an owed copy. Pings on the home lane all along. A stripe of the emulated
+ * Linux link only; nothing is checked elsewhere. */
+static void lane_late_a_run(void *arg)
+{
+	struct host h;
+	struct link l;
+
+	(void)arg;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 5) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 30; i++) {
+		quiet_lead(&l, mr, buf, 1, "while the peer's second lane comes late");
+		nap_ms(100);
+	}
+	oob_put("late-done", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_lane_late_a(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+	static char text[65536];
+	unsigned long long skipped = 0, owed = 0;
+
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	stderr_into(lane_late_a_run, NULL, text, sizeof(text));
+	if (!be || strcmp(be, "sim-lanes")) {
+		printf("  (peer-lane-late: a scenario of a striped link that reports its lanes' transmit side: nothing checked "
+		       "here)\n");
+		return;
+	}
+	const char *lane = strstr(text, "lane 1@11: sent units=");
+	const char *eol = lane ? strchr(lane, '\n') : NULL;
+	CHECK(lane && eol, "no counts for the second lane at the close");
+	if (lane && eol) {
+		const char *heard = strstr(lane, "heard by the peer");
+		CHECK(heard && heard < eol && !strstr(lane, "not heard by it"),
+		      "the peer never heard this end on its second lane once it came alive: %.*s", (int)(eol - lane), lane);
+	}
+	const char *st = strstr(text, "hellos skipped on lanes not heard=");
+	CHECK(st && sscanf(st, "hellos skipped on lanes not heard=%llu, owed copies sent=%llu", &skipped, &owed) == 2,
+	      "no count of skipped hellos");
+	CHECK(!skipped || owed >= 1, "%llu hellos skipped on the late lane and no owed copy followed", skipped);
+	printf("  [port %u] hellos skipped on the late lane: %llu, owed copies sent: %llu\n", g_port, skipped, owed);
+	fflush(stdout);
+}
+
+/* peer-lane-wedged: the lane the peer holds and never hears (its second lane another ring pair, as in peer-lane-unheard),
+ * the peer alive and answering pings on the home lane: the one copy that waits on this end's second lane stands, taken
+ * by nothing, while the peer's frames keep coming, and past the bound (15 s; RDMANY_TEST_WEDGE_MS=600 here) the stripe
+ * says once that the lane's ring pair takes nothing (on an AMD router a wedged ring, docs 16.7) and names the lane. Read
+ * from this end's standard error. A stripe of the emulated Linux link only; nothing is checked elsewhere. */
+static void lane_wedged_a_run(void *arg)
+{
+	struct host h;
+	struct link l;
+
+	(void)arg;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 5) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 25; i++) {
+		quiet_lead(&l, mr, buf, 1, "with the second lane unheard");
+		nap_ms(100);
+	}
+	oob_put("wedged-done", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_lane_wedged_a(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+	static char text[65536];
+
+	setenv("RDMANY_TEST_WEDGE_MS", "600", 1);
+	stderr_into(lane_wedged_a_run, NULL, text, sizeof(text));
+	if (!be || strcmp(be, "sim-lanes")) {
+		printf("  (peer-lane-wedged: a scenario of a striped link that reports its lanes' transmit side: nothing checked "
+		       "here)\n");
+		return;
+	}
+	const char *line = strstr(text, "the ring pair takes nothing");
+	CHECK(line != NULL, "no line said that the second lane's ring pair takes nothing");
+	CHECK(strstr(text, "lane 1@11: 1 frame of this end has stood on it for ") != NULL,
+	      "the line does not name the lane and its one frame");
+	CHECK(!line || !strstr(line + 1, "the ring pair takes nothing"), "the line was said more than once");
+}
+
+static void sc_lane_wedged_b(void)
+{
+	struct host h;
+	struct link l;
+
+	setenv("RDMANY_LANES", "-,12", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 25; i++)
+		quiet_follow(&l, mr, buf, 1);
+	oob_get("wedged-done", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* lane-stats-departed: the stripe's lane counts at the close (RDMANY_LANES_STATS=1) when the peer's goodbye comes before
+ * them. Under stage R2 a closing end stays until the peer has acknowledged every unit it sent (backend_link.c,
+ * tb_r2_drain); here this end's last message is dropped at the peer every time it is sent (RDMANY_SIM_DROP and
+ * RDMANY_TB_EMU_DROP "mark6:1000"), so its drain waits, and the peer closes meanwhile: its goodbye comes during the
+ * drain, and the peer's departure resets the stripe's view of its lanes (lstripe_peer_departed). The second lane, heard by
+ * the peer all along, must still read "heard by the peer", with "; the peer has departed since". Before, it read "not
+ * held by the peer", as if the session had never used it (what failed the lane verdicts under stage R2 at times). With
+ * stage R1 (RDMANY_LINK_R2=0) this end closes at once, before the goodbye: the lane reads "heard by the peer" alone. Two
+ * lanes: the striped cables only (RDMANY_TEST_BACKEND=sim-lanes); nothing is checked elsewhere. */
+static void lane_departed_a_run(void *arg)
+{
+	struct host h;
+	struct link l;
+
+	(void)arg;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 5) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 5; i++) {
+		quiet_lead(&l, mr, buf, 1, "before the close");
+		nap_ms(100);
+	}
+	fill(buf, 1000, 6);
+	r2_mark(buf, 6);
+	CHECK(post_send(&l, mr, buf, 1000, 6) == 0, "post_send of the message the peer never takes");
+	oob_put("lsd-closing", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_lane_departed_a(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND"), *r2 = getenv("RDMANY_LINK_R2");
+	int r1 = r2 && *r2 && !strtoul(r2, NULL, 0);
+	static char text[65536];
+	char want[48];
+
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	stderr_into(lane_departed_a_run, NULL, text, sizeof(text));
+	if (!be || strcmp(be, "sim-lanes")) {
+		printf("  (lane-stats-departed: a scenario of a striped link: nothing checked here)\n");
+		return;
+	}
+	snprintf(want, sizeof(want), "lane %u@11: sent units=", g_port);
+	const char *lane = strstr(text, want);
+	const char *eol = lane ? strchr(lane, '\n') : NULL;
+	CHECK(lane && eol, "no counts for the second lane at the close");
+	if (!lane || !eol)
+		return;
+	const char *heard = strstr(lane, "heard by the peer"), *since = strstr(lane, "; the peer has departed since");
+	int is_heard = heard && heard < eol && heard[-1] == ' ' && strncmp(heard - 4, "not ", 4);
+	int is_since = since && since < eol;
+	CHECK(is_heard, "the second lane, heard by the peer all along, reads otherwise at the close: %.*s", (int)(eol - lane),
+	      lane);
+	if (r1)
+		CHECK(!is_since, "stage R1: this end closed before the peer's goodbye, and its counts say the peer departed: "
+		      "%.*s", (int)(eol - lane), lane);
+	else
+		CHECK(is_since, "stage R2: the peer's goodbye came during the drain, and the counts do not say so: %.*s",
+		      (int)(eol - lane), lane);
+	printf("  [port %u] the second lane at the close: %.*s\n", g_port, (int)(eol - lane), lane);
+	fflush(stdout);
+}
+
+static void sc_lane_departed_b(void)
+{
+	struct host h;
+	struct link l;
+
+	r2_faults("DROP", "mark6:1000");
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 5; i++)
+		quiet_follow(&l, mr, buf, 1);
+	oob_get("lsd-closing", 20000);
+	nap_ms(200);                            /* the peer is in its drain by now (stage R2), or closed (stage R1) */
+	link_destroy(&l);                       /* the goodbye */
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_lane_late_b(void)
+{
+	struct host h;
+	struct link l;
+
+	setenv("RDMANY_TB_EMU_LATE", "11:1500", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int i = 0; i < 30; i++)
+		quiet_follow(&l, mr, buf, 1);
+	oob_get("late-done", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * stripe-letgo-slow-close: two ends whose rings do not add (the emulation's vendor 0x106b at both: a Mac's end), each
+ * with two lanes by default, so that each lets its second go at the peer's first word (link_stripe.c, lstripe_decide),
+ * and the close of a lane of tag 11 made 300 ms slow (RDMANY_TEST_TB_CLOSE_MS=11:300; a Mac's extension took 82 to 92
+ * ms on 2026-12-01). The ping-pong of ibv_rc_pingpong (reliable queue pairs, 4096 bytes, receives posted first, the
+ * first message sent as soon as the queue pair is ready) must not wait for that close: each of its first SLC_N round
+ * trips at port 1 completes within SLC_BOUND_MS of its post, and at port 2 the first message within that of the
+ * queue pair's readiness and each next within that of the pong before. The lanes let go are closed with the link: the
+ * device's close takes the 300 ms at each end. The order is a stock ping-pong's between two Macs through the provider:
+ * ready-to-receive binds without waiting for the peer (RDMANY_CONNECT_TIMEOUT_MS=0, the provider's default), and an
+ * end's first words of its peer may come after its queue pair is ready (a Mac's link cannot tell whether a hello left,
+ * and sends its next unasked one a second later). So port 2 opens its device 50 ms after port 1 has opened its own,
+ * and takes nothing on its first lane for its first SLC_LATE_MS (RDMANY_TB_EMU_LATE): port 1 hears it first, from its
+ * helper, while it waits for the queue pair numbers, and port 2 hears port 1 once its queue pair is ready. With the
+ * lane let go closed at the next receive poll again, under the backend's lock (RDMANY_TEST_TBS_LETGO_CLOSE=1, the
+ * run that must fail), the first message waited for the two ends' closes one after the other, as between the Macs:
+ * about 600 ms at port 2, or 300 ms of port 1's first round trip, whichever end failed first (10 runs of 10). Each
+ * end reads its standard error: its stripe must have let the second lane go, or the scenario did not make its case. The emulated Linux link striped (RDMANY_TB_EMU=1, RDMANY_TEST_BACKEND=sim-lanes) only; nothing is checked
+ * elsewhere.
+ */
+#define SLC_N           200u
+#define SLC_BOUND_MS    100ull
+#define SLC_CLOSE_MS    250ull          /* the device's close at least, with the lane let go closed there (300 ms) */
+#define SLC_LATE_MS     "30"            /* port 2 takes nothing on its first lane for this long after it opens it */
+
+static uint64_t slc_worst_ms, slc_close_ms;
+static unsigned slc_worst_at;
+
+static void slc_note(uint64_t ms, unsigned i)
+{
+	if (ms >= slc_worst_ms) {
+		slc_worst_ms = ms;
+		slc_worst_at = i;
+	}
+}
+
+static void slc_run(void *arg)
+{
+	int ping = arg != NULL;
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	if (!ping) {
+		oob_get("slc-opened-1", 20000);
+		nap_ms(50);
+		setenv("RDMANY_TB_EMU_LATE", "-:" SLC_LATE_MS, 1);
+	}
+	host_open(&h);
+	if (ping)
+		oob_put("slc-opened-1", 1);
+	link_create(&l, &h, ping ? 2 : 1, 8, SLC_N + 8, 2 * SLC_N + 16);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (unsigned i = 0; i < SLC_N; i++)
+		CHECK(post_recv(&l, mr, buf + 4096, 4096, 100 + i) == 0, "post_recv %u", i);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint64_t t = now_ms();
+	unsigned recvs = 0, sends = 0;
+	for (unsigned i = 0; i < SLC_N; i++) {
+		if (ping) {
+			fill(buf, 4096, i);
+			CHECK(post_send(&l, mr, buf, 4096, i) == 0, "post_send %u", i);
+		}
+		/* port 1: the pong, and its ping's completion; port 2: the ping (a pong's completion may come after the
+		 * next ping) */
+		while (recvs <= i || (ping && sends <= i)) {
+			CHECK(poll_one(&l, &wc, 10000) == 1, "message %u: no completion within 10 s", i);
+			CHECK(wc.status == IBV_WC_SUCCESS, "message %u: status %d", i, wc.status);
+			if (wc.opcode == IBV_WC_SEND)
+				sends++;
+			else
+				recvs++;
+		}
+		slc_note(now_ms() - t, i);
+		if (!ping)
+			CHECK(post_send(&l, mr, buf, 4096, i) == 0, "post_send %u", i);
+		t = now_ms();
+	}
+	while (!ping && sends < SLC_N) {
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND,
+		      "the last pongs' completions (%u of %u)", sends, SLC_N);
+		sends++;
+	}
+	oob_put(ping ? "slc-done-1" : "slc-done-2", 1);
+	oob_get(ping ? "slc-done-2" : "slc-done-1", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	uint64_t c = now_ms();
+	host_close(&h);
+	slc_close_ms = now_ms() - c;
+}
+
+static void slc_side(int ping)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND"), *emu = getenv("RDMANY_TB_EMU");
+	static char text[65536];
+
+	stderr_into(slc_run, ping ? (void *)1 : NULL, text, sizeof(text));
+	if (!be || strcmp(be, "sim-lanes") || !emu || !atoi(emu)) {
+		printf("  (stripe-letgo-slow-close: a scenario of the emulated Linux link striped: nothing checked here)\n");
+		return;
+	}
+	CHECK(strstr(text, "the peer's rings do not add, nor do this end's; the second is let go"),
+	      "this end's stripe did not let its second lane go: the scenario did not make its case");
+	CHECK(slc_worst_ms <= SLC_BOUND_MS, "%s %u of the first %u took %llu ms, over the bound of %llu ms, while a lane "
+	      "let go was closed (its close made %s ms slow)", ping ? "round trip" : "message", slc_worst_at, SLC_N,
+	      (unsigned long long)slc_worst_ms, SLC_BOUND_MS, getenv("RDMANY_TEST_TB_CLOSE_MS"));
+	CHECK(slc_close_ms >= SLC_CLOSE_MS, "the device's close took %llu ms: the lane let go was not closed there (its "
+	      "close is made %s ms slow)", (unsigned long long)slc_close_ms, getenv("RDMANY_TEST_TB_CLOSE_MS"));
+	printf("  [port %u] the slowest of the first %u %s: %llu ms (%u); the device's close: %llu ms\n", g_port, SLC_N,
+	       ping ? "round trips" : "messages", (unsigned long long)slc_worst_ms, slc_worst_at,
+	       (unsigned long long)slc_close_ms);
+	fflush(stdout);
+}
+
+static void sc_slc_a(void) { slc_side(1); }
+static void sc_slc_b(void) { slc_side(0); }
+
+/*
+ * stripe-report-lost: the report a stripe owes its peer when it first hears it on a later lane (link_stripe.c,
+ * lstripe_heard) is one copy of its hello on lane 0; under stage R2 that frame can come damaged and be lost. The peer then
+ * goes on probing the lane, which it holds and has not been told is heard, and sends none of its data there. Before,
+ * only the next hello of this end's backend carried its word again (every 20 ms until the peer answers it, then only at
+ * a new session, a change of its receive area or its close): the lane stayed out of the peer's data, about half the
+ * rate of two lanes one way, until then. A probe that comes on a lane already heard now asks for the report again (lstripe_fill), and the
+ * probing end says in a line, without RDMANY_DEBUG, a lane still unheard after LSTRIPE_PROBE_SAY probes that left it.
+ *
+ * Many short sessions in one run, each a new link (the device opened, a few pings, a pause, closed), frames damaged at
+ * both ends (every SRL_DAMAGE-th that reaches an end, its count running on over the sessions, so that the damaged frame
+ * falls on another of a session's frames each time). The row's settings: the second lane's frames reach the peer 20
+ * ms late (RDMANY_SIM_LAG=11:20000), so that the peer hears this end there once the backends are established (their
+ * hellos until then would mend a report lost before them); probes at a tenth of their period (RDMANY_TEST_TBS_PROBE_MS=2), so
+ * that the line comes within the pause. Each end reads its own standard error of each session: the stripe's line must
+ * not name the second lane, and its counts at the close (RDMANY_LANES_STATS=1) must say it is "heard by the peer" (a
+ * hello at the peer's close can mend the counts, not the line). Without the report sent again
+ * (RDMANY_TEST_TBS_NO_REPORT_AGAIN=1, stripe-report-lost-is-caught) a session whose report was lost fails: 7 % of the
+ * sessions here, the first failure of 100 runs at session 1 to 85 (median 8); that row runs up to 200 sessions and stops
+ * at the first failure. The
+ * striped cables only (RDMANY_TEST_BACKEND=sim-lanes); nothing is checked elsewhere. RDMANY_TEST_SRL_SESSIONS and
+ * RDMANY_TEST_SRL_DAMAGE, settings of this program, change the count of sessions and the damage's period.
+ */
+#define SRL_SESSIONS 60
+#define SRL_DAMAGE   "/11"
+#define SRL_PAUSE_MS 600
+
+struct srl_session {
+	unsigned n;
+	uint32_t peer;
+};
+
+static void srl_session_run(void *arg)
+{
+	const struct srl_session *s = arg;
+	struct host h;
+	struct link l;
+	char key[48];
+
+	host_open(&h);
+	link_create(&l, &h, s->peer, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(post_recv(&l, mr, g_port == 1 ? buf + 4096 : buf, 4096, g_port == 1 ? 5 : 1) == 0, "post_recv");
+	CHECK(link_connect(&l, (int)s->n) == 0, "connect, session %u", s->n + 1);
+	if (g_port == 1)
+		quiet_lead(&l, mr, buf, 4, "of a session");
+	else
+		quiet_follow(&l, mr, buf, 4);
+	nap_ms(SRL_PAUSE_MS);
+	/* both ends past the pause before either closes */
+	snprintf(key, sizeof(key), "srl-paused-%u-%u", s->n, g_port);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "srl-paused-%u-%u", s->n, s->peer);
+	oob_get(key, 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	free(buf);
+}
+
+/* the first line of text that holds both a and b, or NULL */
+static const char *srl_line(const char *text, const char *a, const char *b)
+{
+	for (const char *p = text; p && *p;) {
+		const char *e = strchr(p, '\n');
+		size_t n = e ? (size_t)(e - p) : strlen(p);
+
+		if (memmem(p, n, a, strlen(a)) && memmem(p, n, b, strlen(b)))
+			return p;
+		p = e ? e + 1 : NULL;
+	}
+	return NULL;
+}
+
+static void sc_report_lost(uint32_t peer)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND"), *v;
+	static char text[65536];
+	unsigned sessions = (v = getenv("RDMANY_TEST_SRL_SESSIONS")) && *v ? (unsigned)strtoul(v, NULL, 0) : SRL_SESSIONS;
+	char want[48], key[48];
+
+	if (!be || strcmp(be, "sim-lanes")) {
+		printf("  (stripe-report-lost: a scenario of a striped link: nothing checked here)\n");
+		return;
+	}
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	r2_faults("DAMAGE", (v = getenv("RDMANY_TEST_SRL_DAMAGE")) && *v ? v : SRL_DAMAGE);
+	snprintf(want, sizeof(want), "lane %u@11: ", g_port);
+	for (unsigned n = 0; n < sessions; n++) {
+		struct srl_session s = { n, peer };
+
+		stderr_into(srl_session_run, &s, text, sizeof(text));
+		/* the stripe's line of a lane still unheard after its probes, if it named the second lane */
+		const char *said = srl_line(text, want, "has not said it heard this end there after");
+		/* the lane's counts at the close */
+		char stats[64];
+		snprintf(stats, sizeof(stats), "%ssent units=", want);
+		const char *lane = strstr(text, stats);
+		const char *eol = lane ? strchr(lane, '\n') : NULL;
+		CHECK(lane && eol, "session %u of %u: no counts for the second lane at the close", n + 1, sessions);
+		const char *heard = strstr(lane, "heard by the peer");
+		int is_heard = heard && heard < eol && strncmp(heard - 4, "not ", 4);
+		if (said || !is_heard) {        /* on standard output too, which a must-fail run's report does not cut short */
+			printf("  [port %u] session %u of %u: the second lane unheard by the peer\n", g_port, n + 1, sessions);
+			fflush(stdout);
+		}
+		CHECK(!said && is_heard, "session %u of %u: the peer never said it heard this end on the second lane: %s%s%.*s",
+		      n + 1, sessions, said ? "the stripe said so in a line, " : "", "its counts at the close read: ",
+		      (int)(eol - lane), lane);
+		snprintf(key, sizeof(key), "srl-checked-%u-%u", n, g_port);
+		oob_put(key, 1);
+		snprintf(key, sizeof(key), "srl-checked-%u-%u", n, peer);
+		oob_get(key, 20000);
+	}
+	printf("  [port %u] %u sessions, the second lane heard by the peer in each, and no line said otherwise\n", g_port,
+	       sessions);
+	fflush(stdout);
+}
+
+static void sc_report_lost_a(void) { sc_report_lost(2); }
+static void sc_report_lost_b(void) { sc_report_lost(1); }
+
+/*
+ * stripe-closing-hello-r1: under stage R1, the peer's closing hello copied on a later lane this end has heard it on
+ * raises no report (link_stripe.c, lstripe_fill: a report is sent again under stage R2 at both ends only). Under R1
+ * nothing holds the peer once it closes, and such a report would be a frame of this end left with its controller after
+ * the peer released its lane: on an end that may not send first, what the quiet rule exists to avoid. The closing
+ * hello withdraws the receive area the peer gave (transport.c, the detach; backend_link.c, tb_ctl_write32) and leaves
+ * if the peer's helper takes a pass before its close, so the scenario runs sessions until it has seen SCH_SEEN of them
+ * on this end's second lane (SCH_SESSIONS at most): port 2 closes first, port 1 a moment later, and port 1 reads
+ * its own counts at its close (RDMANY_LANES_STATS=1): the closing hellos seen there, and the reports they raised, which
+ * must be none. With the earlier rule (RDMANY_TEST_TBS_REPORT_R1=1, a switch of the suite's build,
+ * stripe-closing-hello-r1-is-caught) each raises one. The striped cables only (sim-lanes); nothing is checked
+ * elsewhere.
+ */
+#define SCH_SESSIONS 40
+#define SCH_SEEN     3
+
+static void sch_session_run(void *arg)
+{
+	const struct srl_session *s = arg;
+	struct host h;
+	struct link l;
+	char key[48];
+
+	host_open(&h);
+	link_create(&l, &h, s->peer, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(post_recv(&l, mr, g_port == 1 ? buf + 4096 : buf, 4096, g_port == 1 ? 5 : 1) == 0, "post_recv");
+	CHECK(link_connect(&l, (int)s->n) == 0, "connect, session %u", s->n + 1);
+	if (g_port == 1)
+		quiet_lead(&l, mr, buf, 4, "of a session");
+	else
+		quiet_follow(&l, mr, buf, 4);
+	nap_ms(100);                            /* the second lane heard both ways by now */
+	snprintf(key, sizeof(key), "sch-closed-%u", s->n);
+	if (g_port == 2) {
+		link_destroy(&l);
+		ibv_dereg_mr(mr);
+		host_close(&h);
+		oob_put(key, 1);
+	} else {
+		oob_get(key, 20000);
+		nap_ms(200);                    /* the peer's last frames taken by this end's helper */
+		link_destroy(&l);
+		ibv_dereg_mr(mr);
+		host_close(&h);
+	}
+	free(buf);
+}
+
+static void sc_closing_hello(uint32_t peer)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+	static char text[65536];
+	unsigned seen = 0, n;
+	char key[48];
+
+	if (!be || strcmp(be, "sim-lanes")) {
+		printf("  (stripe-closing-hello-r1: a scenario of a striped link: nothing checked here)\n");
+		return;
+	}
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	for (n = 0; n < SCH_SESSIONS && seen < SCH_SEEN; n++) {
+		struct srl_session s = { n, peer };
+		unsigned long long closing = 0, raised = 0;
+
+		stderr_into(sch_session_run, &s, text, sizeof(text));
+		if (g_port == 1) {
+			const char *st = strstr(text, "(the peer's closing hello on a later lane heard: ");
+			CHECK(st && sscanf(st, "(the peer's closing hello on a later lane heard: %llu, reports it raised: %llu)",
+					   &closing, &raised) == 2, "session %u: no count of the peer's closing hellos at the close", n + 1);
+			CHECK(!raised, "session %u: the peer's closing hello raised %llu reports under stage R1 (%llu such hellos "
+			      "came on the later lane)", n + 1, raised, closing);
+			seen += closing ? 1 : 0;
+		}
+		/* both ends know whether to go on: port 1 says */
+		snprintf(key, sizeof(key), "sch-next-%u", n);
+		if (g_port == 1)
+			oob_put(key, seen < SCH_SEEN ? 1 : 2);
+		else if (oob_get(key, 20000) == 2)
+			n = SCH_SESSIONS;
+	}
+	if (g_port == 1) {
+		CHECK(seen >= SCH_SEEN, "the peer's closing hello came on the later lane in %u sessions of %u, %u wanted: nothing "
+		      "was checked", seen, n, SCH_SEEN);
+		printf("  [port 1] %u sessions, the peer's closing hello on the later lane in %u of them, no report raised\n", n,
+		       seen);
+		fflush(stdout);
+	}
+}
+
+static void sc_closing_hello_a(void) { sc_closing_hello(2); }
+static void sc_closing_hello_b(void) { sc_closing_hello(1); }
 
 /* ---- a position that may not send first --------------------------------------------------- */
 
@@ -2148,6 +5965,87 @@ static void sc_quiet_kill_c(void)
 	ibv_dereg_mr(mr);
 	host_close(&h);                         /* its goodbye */
 	oob_put("c-closed", 1);
+}
+
+/* The same, the peer killed before it answered on its lanes after the first (a stripe): this end then never learns
+ * that the peer heard it there, and its stripe copies its last hello on those lanes, 20 ms apart doubling to 1 s.
+ * Toward a peer that takes none each copy waited in the link: from 6 to 8 frames on two lanes after 2.5 s, where the
+ * keep-alive's own frame and one copy per lane at most may wait (link_stripe.c: one at a time, and nothing once the
+ * peer has departed). Without the emulated lanes' fault the order is a race of 20 ms against 20 ms: quiet-after-kill
+ * failed so about one run in 30. Here the peer's ends of those lanes take nothing (RDMANY_TB_EMU_DEAF): every run is
+ * that case. On a link of one lane it is quiet-after-kill. */
+static void sc_unheard_b(void)
+{
+	const char *v = getenv("RDMANY_LANES"), *c;
+
+	if (!v || !*v)
+		v = "-,11";                     /* the stripe's own default */
+	if ((c = strchr(v, ',')))
+		setenv("RDMANY_TB_EMU_DEAF", c + 1, 1);
+	stops_b(1);
+}
+
+/* os-read-amd-cap (the protection review of A2, M6): at a position that may not send first (an AMD host router's),
+ * what a peer's reads make this end send waits in its transmit path TB_AMD_INFLIGHT frames at most (32): a peer
+ * that leaves with frames pending there wedges the router. B reads 4 x 16 MiB from A and is killed as the data comes;
+ * A's frames found waiting in its link from then on stay within the cap and the keep-alive's own frame per lane.
+ * Without the cap they reached the window (on the mute emulation of the Linux link: run there, with M of
+ * tests/phy/thunderbolt/linux/run.sh). */
+#define RA_CAP 32
+static void read_amd_a(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	long tmo = silent_timeout_ms(), lanes = mute_lanes();
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 16;
+	quiet_end();                            /* this end's position may not send first */
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 64u << 20, IBV_ACCESS_REMOTE_READ, "ra");
+	memset(m.buf, 0x5A, 64u << 20);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	pending_max_since();                    /* from here on */
+	oob_put("ra-go", 1);
+	oob_get("ra-killed", 30000);
+	nap_ms((unsigned)tmo + 1500);           /* the peer taken for lost, and a while after */
+	long most = pending_max_since();
+	if (most >= 0)
+		CHECK(most <= RA_CAP + lanes, "%ld frames of this end waited in its link while and after the peer read and left "
+		      "(%d at most, and the keep-alive's own frame per lane)", most, RA_CAP);
+	printf("  [port %u] the most frames waiting in the link: %ld\n", g_port, most);
+	fflush(stdout);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void read_amd_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 4, 16);
+	uint8_t *dst = page_alloc(64u << 20);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, dst, 64u << 20, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ra");
+	oob_get("ra-go", 30000);
+	for (uint32_t i = 0; i < 4; i++)
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst + ((size_t)i << 24), 16u << 20, r.addr + ((size_t)i << 24), r.rkey, i,
+			       IBV_SEND_SIGNALED, 0) == 0, "post of read %u", i);
+	/* until some data has come, then gone: as a process that dies with reads under way */
+	uint64_t end = now_ms() + 10000;
+	while (!dst[4096] && now_ms() < end)
+		ibv_poll_cq(l.cq, 1, &wc);
+	oob_put("ra-killed", 1);
+	_exit(0);
 }
 
 /* The peer lives and falls silent while its host interface still takes frames: its process stops calling the library
@@ -2394,7 +6292,8 @@ static void sc_stopped_b(void)
 	host_close(&h);
 }
 
-/* Seven queue pairs to one peer on one device; the eighth has no channel slot. */
+/* Seven queue pairs to one peer on one device, and an eighth: slots indexed by queue pair (docs, section 26) take it
+ * like the others. */
 static void seven_side(uint32_t peer)
 {
 	struct host h;
@@ -2403,18 +6302,16 @@ static void seven_side(uint32_t peer)
 	host_open(&h);
 	uint8_t *buf = page_alloc(16 * 4096);
 	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < 8; i++) {
 		link_create(&l[i], &h, peer, 4, 4, 16);
 		CHECK(post_recv(&l[i], mr, buf + 4096 * i, 4096, (uint64_t)i) == 0, "post_recv");
 		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
 	}
-	link_create(&l[7], &h, peer, 4, 4, 16);
-	CHECK(link_connect(&l[7], 7) == ENOSPC, "an eighth queue pair to one peer must be refused");
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < 8; i++) {
 		fill(buf + 4096 * (8 + i), 300 + (uint32_t)i, g_port * 10 + (uint32_t)i);
 		CHECK(post_send(&l[i], mr, buf + 4096 * (8 + i), 300 + (uint32_t)i, 50) == 0, "post_send");
 	}
-	for (int i = 0; i < 7; i++) {
+	for (int i = 0; i < 8; i++) {
 		int got_send = 0, got_recv = 0;
 		while (!got_send || !got_recv) {
 			CHECK(poll_one(&l[i], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "queue pair %d", i);
@@ -2436,13 +6333,86 @@ static void seven_side(uint32_t peer)
 	host_close(&h);
 }
 
+/* setup-time (a measurement, named, in no run): N reliable queue pairs bound one after another, each followed by one
+ * message each way; port 1 times each from the start of its binding to its reply's arrival (the binding, the set-up
+ * of both slots, and one round trip of a small message). The two ends pace each other through the messages. Prints the
+ * median and the 90th percentile; SETUP_TIME_N sets N (default 64). */
+#define SETUP_N_MAX 512
+static int u64_cmp(const void *a, const void *b)
+{
+	uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+	return x < y ? -1 : x > y;
+}
+
+static void setup_time_side(void)
+{
+	struct host h;
+	struct ibv_wc wc;
+	char key[48];
+	unsigned n = getenv("SETUP_TIME_N") ? (unsigned)atoi(getenv("SETUP_TIME_N")) : 64;
+	int a = g_port == 1;
+	uint32_t peer = a ? 2 : 1;
+	if (n < 1 || n > SETUP_N_MAX)
+		n = 64;
+	struct link *l = calloc(n, sizeof(*l));
+	uint64_t *dt = calloc(n, sizeof(*dt));
+	uint8_t *buf = page_alloc(8192);
+	CHECK(l && dt, "memory");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (unsigned i = 0; i < n; i++) {
+		link_create(&l[i], &h, peer, 4, 4, 16);
+		snprintf(key, sizeof(key), "su-%u-%u", g_port, i);
+		oob_put(key, l[i].qp->qp_num);
+	}
+	for (unsigned i = 0; i < n; i++) {
+		snprintf(key, sizeof(key), "su-%u-%u", peer, i);
+		uint32_t remote = oob_get(key, 30000);
+		struct ibv_qp_attr rts = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7,
+					   .max_rd_atomic = 1 };
+		uint64_t t0 = now_ns_t();
+		CHECK(post_recv(&l[i], mr, buf, 64, 1) == 0, "post_recv");
+		CHECK(link_connect_to(&l[i], remote) == 0, "ready to receive");
+		CHECK(ibv_modify_qp(l[i].qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+		if (a)
+			CHECK(post_send(&l[i], mr, buf + 4096, 8, 2) == 0, "post_send");
+		for (int got = 0, need = 2; got < need;) {
+			CHECK(poll_one(&l[i], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "queue pair %u: status %d", i,
+			      wc.status);
+			got++;
+			if (!a && wc.opcode == IBV_WC_RECV)
+				CHECK(post_send(&l[i], mr, buf + 4096, 8, 2) == 0, "post_send");
+			if (a && wc.opcode == IBV_WC_RECV)
+				dt[i] = now_ns_t() - t0;
+		}
+	}
+	if (a) {
+		qsort(dt, n, sizeof(*dt), u64_cmp);
+		printf("  [setup-time] %u queue pairs: binding to the reply, median %.1f us, p90 %.1f us, max %.1f us\n", n,
+		       (double)dt[n / 2] / 1000.0, (double)dt[n * 9 / 10] / 1000.0, (double)dt[n - 1] / 1000.0);
+		fflush(stdout);
+		oob_put("su-done", 1);
+	} else {
+		oob_get("su-done", 60000);
+	}
+	for (unsigned i = 0; i < n; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	free(buf);
+	free(dt);
+	free(l);
+}
+
 static void sc_seven_a(void) { seven_side(2); }
 static void sc_seven_b(void) { seven_side(1); }
 
-/* The eighth queue pair to one peer, refused (no channel slot) two thousand times with per-stage accounting on
- * (RDMANY_PROF=1, set by the scenario): the refusal must give back everything the attempt took, its profile
- * included (about 1.7 KB each: 3.4 MB if kept). The heap's bytes in use as glibc counts them (mallinfo2); elsewhere
- * nothing is measured. */
+/* A queue pair bound toward a peer queue pair that another queue pair of this end serves already (one slot cannot
+ * serve two: EBUSY), refused two thousand times with per-stage accounting on (RDMANY_PROF=1, set by the
+ * scenario): the refusal must give back everything the attempt took, its profile included (about 1.7 KB each:
+ * 3.4 MB if kept). The heap's bytes in use as glibc counts them (mallinfo2); elsewhere nothing is measured. */
 #if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 33))
 #define HEAP_IN_USE() ((long long)mallinfo2().uordblks)
 #else
@@ -2468,11 +6438,15 @@ static void eighth_side(uint32_t peer)
 	oob_get(g_port == 1 ? "eighth-bound-2" : "eighth-bound-1", 20000);
 	if (g_port == 1) {
 		long long before = 0;
+		char key[64];
+		key2(key, sizeof(key), "qpn", peer, g_port, 0);
+		uint32_t taken = oob_get(key, 20000);   /* the peer queue pair that l[0] serves */
 		for (int k = 0; k < 2100; k++) {
 			if (k == 100)
 				before = HEAP_IN_USE();         /* after the first allocations of their kinds settled */
 			link_create(&l[7], &h, peer, 4, 4, 16);
-			CHECK(link_connect_to(&l[7], 4242) == ENOSPC, "an eighth queue pair to one peer must be refused");
+			CHECK(link_connect_to(&l[7], taken) == EBUSY, "a second queue pair toward one peer queue pair must "
+			      "be refused");
 			link_destroy(&l[7]);
 		}
 		long long after = HEAP_IN_USE();
@@ -2569,11 +6543,11 @@ static void sc_threads_b(void) { threads_side(1, 0); }
 /*
  * A peer's writes land in this host's caller memory only where this host offered it the place of a message (a credit
  * of direct placement), and only to the peer process it was offered to (backend_link.c, "What a peer may write"; docs
- * section 14.8). In 0.1 a region that once held a receive in place stayed writable by the peer at any offset, by any
- * later process of the peer's too, until it was deregistered. The peer here is the test's own process, which writes
- * into the window where no credit says (rdmany_debug_qp_store) as a hostile peer would. A cable back end only: the card's
- * window is hardware (the simulation's model of it maps the area for the peer). The engine's own build only (the
- * debug entry points are not the provider's): elsewhere these scenarios say so and pass.
+ * section 14.8): without those checks a region that once held a receive in place would stay writable by the peer at
+ * any offset, by any later process of the peer's too, until it was deregistered. The peer here is the test's own
+ * process, which writes into the window where no credit says (rdmany_debug_qp_store) as a hostile peer would. A cable
+ * back end only: the card's window is hardware (the simulation's model of it maps the area for the peer). The
+ * engine's own build only (the debug entry points are not the provider's): elsewhere these scenarios say so and pass.
  */
 #define WIN_REGION   (64u * 1024u)               /* the victim's region: its receives in place, the rest a pattern */
 #define WIN_PATTERN  0xA5
@@ -2584,8 +6558,2738 @@ static void sc_threads_b(void) { threads_side(1, 0); }
 
 #include "rdmany/transport.h"
 extern int rdmany_debug_qp_area(struct ibv_qp *qp, void **area, size_t *area_len, uint64_t *bus);
+#ifdef RDMANY_TESTING
+/* the suite's own copy of the library only (RDMANY_TESTING): a peer that writes where no credit says */
 extern int rdmany_debug_qp_store(struct ibv_qp *qp, uint64_t off, const void *src, size_t n);
+#endif
+/*
+ * Records that do not say what their sender sent (the protection review's M4 and M10; design 16, item 6). The
+ * requester's transport forges its channel's next record of one kind (RDMANY_TEST_IMM_FORGE, read when the channel
+ * opens; the suite's own copy of the library only, RDMANY_TESTING: the library as built to be used ignores it, and
+ * there each of these must fail, tests/run.sh):
+ *   os-imm-forged-len    a write with immediate of 64 bytes whose record says 0x7FFFFFFF (before M4 the receive
+ *                        completed IBV_WC_RECV_RDMA_WITH_IMM with that byte_len, the peer's word);
+ *   os-imm-forged-side   a plain send whose record says "a write with immediate" (RDMANY_TAIL_WRITE), no write before
+ *                        it (it completed RECV_RDMA_WITH_IMM taking no capacity check while the record was trusted);
+ *   os-imm-forged-flag   a send with immediate whose tail carries a flag this release does not know.
+ * The target's channel must end: its receive never completes with success, and its queue pair reads as failed.
+ */
+#define FORGED_LEN    "len:2147483647"
+#define FORGED_SIDE   "write"
+#define FORGED_FLAG   "flags:2"
 
+static void forged_a(const char *forge)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	setenv("RDMANY_TEST_IMM_FORGE", forge, 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("if");
+	fill(buf, 64, 4);
+	if (!strcmp(forge, FORGED_LEN))
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 5) == 0, "post");
+	else if (!strcmp(forge, FORGED_FLAG))
+		CHECK(post_rma(&l, IBV_WR_SEND_WITH_IMM, mr, buf, 64, 0, 0, 1, IBV_SEND_SIGNALED, 5) == 0, "post");
+	else
+		CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+	(void)poll_one(&l, &wc, 10000);         /* whatever it says: the target's verdict is what counts */
+	oob_get("if-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void forged_b(const char *forge)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "if");
+	CHECK(post_recv(&l, m.mr, m.buf + 2048, 1024, 7) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "%s: the receive completed with success (opcode %d, byte_len %u): the forged record "
+	      "was taken", !strcmp(forge, FORGED_LEN) ? "a write with immediate whose record lies about its length" :
+	      !strcmp(forge, FORGED_FLAG) ? "a record with a tail flag this release does not know" :
+	      "a send whose record claims a write with immediate, no write before it", wc.opcode, wc.byte_len);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error state (%d)", l.qp->state);
+	oob_put("if-checked", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_forged_len_a(void) { forged_a(FORGED_LEN); }
+static void sc_forged_len_b(void) { forged_b(FORGED_LEN); }
+static void sc_forged_side_a(void) { forged_a(FORGED_SIDE); }
+static void sc_forged_side_b(void) { forged_b(FORGED_SIDE); }
+static void sc_forged_flag_a(void) { forged_a(FORGED_FLAG); }
+static void sc_forged_flag_b(void) { forged_b(FORGED_FLAG); }
+
+/*
+ * The ring of writes with immediate applied, against the third protection reviewer's addendum 10 (design 16, item 6):
+ *   os-imm-forged-session  a write with immediate applied for the requester's first process, its record withheld
+ *                          (RDMANY_TEST_IMM_FORGE=norec); that process leaves; its peer's second process, bound to the
+ *                          target's same queue pair (reset and bound again), sends a record "write with immediate" of
+ *                          the same length and no write. Nothing of the first session may complete a request of the
+ *                          second: the target's channel ends. It holds by three rules at once, each enough: the ring
+ *                          cleared when the session ends, cleared when the entry is taken out and made, and an entry
+ *                          refused at take when its session is not the channel's.
+ *   os-imm-forged-reset    the same within one session: the target's queue pair reset and brought back to RTS between
+ *                          the applied write and the record (the ring cleared at the entry's removal and making).
+ *   os-imm-forged-partial  an unreliable write with immediate whose second segment names a key no region has
+ *                          (RDMANY_TEST_RMA_SEGKEY=0:2 at the requester), then its record: nothing after the refused
+ *                          segment lands and the receive never completes with success (an entry is pushed only when
+ *                          every segment of the request was applied; its length is the bytes applied).
+ */
+#define FS_LEN 4096u
+
+static void fs_target(int restart)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	const char *p = restart ? "fs" : "fr";
+	char key[64];
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	snprintf(key, sizeof(key), "%s-reg", p);
+	rmem_expose(&h, NULL, &m, 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, key);
+	snprintf(key, sizeof(key), "%s-tqpn", p);
+	oob_put(key, l.qp->qp_num);
+	/* the credit the first write with immediate takes (its record withheld, the receive stays posted) */
+	CHECK(post_recv(&l, m.mr, m.buf + 32768, 8192, 6) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(wait_same(m.buf, FS_LEN, 5, 10000), "the first write with immediate never landed");
+	snprintf(key, sizeof(key), "%s-landed", p);
+	oob_put(key, 1);
+	if (restart) {
+		oob_get("fs-a1-closed", 30000);
+	}
+	/* the queue pair reset and bound again (toward the second process, or toward the same queue pair again) */
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+	snprintf(key, sizeof(key), "%s-t-reset", p);
+	oob_put(key, 1);
+	struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = g_qp_access };
+	CHECK(ibv_modify_qp(l.qp, &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(post_recv(&l, m.mr, m.buf + 32768, 8192, 7) == 0, "post_recv");
+	if (restart) {
+		CHECK(link_connect_to(&l, oob_get("fs-a2qpn", 30000)) == 0, "ready to receive toward the second process");
+		struct ibv_qp_attr r = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+		CHECK(ibv_modify_qp(l.qp, &r, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	} else {
+		CHECK(link_connect(&l, 1) == 0, "connect again");
+	}
+	snprintf(key, sizeof(key), "%s-t2-ready", p);
+	oob_put(key, 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "the receive completed with success (opcode %d, byte_len %u): a write with immediate "
+	      "applied %s completed a record after it", wc.opcode, wc.byte_len,
+	      restart ? "for the peer's earlier process" : "before the queue pair's reset");
+	CHECK(l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error state (%d)", l.qp->state);
+	snprintf(key, sizeof(key), "%s-checked", p);
+	oob_put(key, 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* The requester's write with immediate whose record is withheld (norec), then, after the target's reset: the forged
+ * record (write), from the same process and queue pair (reset), or from a second process (a2). */
+static void fs_first(int restart)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	const char *p = restart ? "fs" : "fr";
+	char key[64];
+	g_qp_type = IBV_QPT_RC;
+	setenv("RDMANY_TEST_IMM_FORGE", "norec", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(FS_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, FS_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	settle_watch(l.qp);                     /* its post leaves once the channel is up, while this end calls nothing */
+	snprintf(key, sizeof(key), "%s-reg", p);
+	struct rref r = rref_get(key);
+	fill(buf, FS_LEN, 5);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, buf, FS_LEN, r.addr, r.rkey, 1, 0, 0x51) == 0, "post");
+	snprintf(key, sizeof(key), "%s-landed", p);
+	oob_get(key, 30000);
+	if (!restart) {
+		oob_get("fr-t-reset", 30000);
+		struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+		CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+		setenv("RDMANY_TEST_IMM_FORGE", "write", 1);
+		CHECK(link_connect(&l, 1) == 0, "connect again");
+		oob_get("fr-t2-ready", 30000);
+		CHECK(post_send(&l, mr, buf, FS_LEN, 2) == 0, "post_send");
+		(void)poll_one(&l, &wc, 10000);
+		oob_get("fr-checked", 30000);
+	}
+	settle_unwatch();
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+	if (restart)
+		oob_put("fs-a1-closed", 1);
+}
+
+static void fs_second(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	oob_get("fs-a1-closed", 30000);
+	g_qp_type = IBV_QPT_RC;
+	setenv("RDMANY_TEST_IMM_FORGE", "write", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(FS_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, FS_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("fs-a2qpn", l.qp->qp_num);
+	CHECK(link_connect_to(&l, oob_get("fs-tqpn", 30000)) == 0, "ready to receive toward the target's queue pair");
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	oob_get("fs-t2-ready", 30000);
+	fill(buf, FS_LEN, 6);
+	CHECK(post_send(&l, mr, buf, FS_LEN, 2) == 0, "post_send");
+	(void)poll_one(&l, &wc, 10000);
+	oob_get("fs-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_fs_t(void) { fs_target(1); }
+static void sc_fs_a1(void) { fs_first(1); }
+static void sc_fr_t(void) { fs_target(0); }
+static void sc_fr_a(void) { fs_first(0); }
+
+#define FP_LEN (1u << 20)
+#define FP_PAT 0x3A
+
+static void fp_target(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	struct rmem m;
+	rmem_expose(&h, NULL, &m, FP_LEN, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "fp");
+	memset(m.buf, FP_PAT, FP_LEN);
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr, "reg_mr");
+	CHECK(post_recv(&l, rmr, rbuf, 64, 9) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "the receive completed with success (opcode %d, byte_len %u): a write with immediate "
+	      "of which a segment was refused was taken for applied", wc.opcode, wc.byte_len);
+	for (uint32_t i = FP_LEN - 4096; i < FP_LEN; i++)
+		CHECK(m.buf[i] == FP_PAT, "byte %u of the region was written (0x%02x): a segment after the refused one landed",
+		      i, m.buf[i]);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error state (%d)", l.qp->state);
+	oob_put("fp-checked", 1);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(rbuf);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void fp_requester(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	setenv("RDMANY_TEST_RMA_SEGKEY", "0:2", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *src = page_alloc(FP_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, FP_LEN, 0);
+	CHECK(mr, "reg_mr");
+	fill(src, FP_LEN, 8);
+	struct rref r = rref_get("fp");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, src, FP_LEN, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, htonl(0xF9)) == 0,
+	      "post");
+	(void)poll_one(&l, &wc, 10000);
+	oob_get("fp-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+/* os-prot-uc-cut: an unreliable write with immediate whose region is removed while its first segment lands, as a
+ * deregistration racing it would remove it (the suite's RDMANY_TEST_RMA_CUT_AT, at the target), and whose later
+ * segments name another region over the same memory (RDMANY_TEST_RMA_SEGKEY at the requester: what a peer that is not
+ * this library may send, each segment being checked on its own). The cut ends the request: nothing after it lands, and
+ * its immediate completes no receive with success. Before the fix (backend_link.c, tb_rma_cut) the cut left the request
+ * open on an unreliable queue pair: its later segments landed, and the receive completed IBV_WC_RECV_RDMA_WITH_IMM with
+ * success and the whole length, for a write of which a part never landed. The suite's own build only (its switches):
+ * the library as built to be used ignores them, and there it must fail (tests/run.sh). */
+#define CUT_LEN (1u << 20)
+#define CUT_PAT 0x5C
+
+static void uc_cut_t(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(CUT_LEN), *rbuf = page_alloc(4096);
+	memset(buf, CUT_PAT, CUT_LEN);
+	int acc = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+	struct ibv_mr *a = ibv_reg_mr(h.pd, buf, CUT_LEN, acc), *b = ibv_reg_mr(h.pd, buf, CUT_LEN, acc);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(a && b && rmr, "reg_mr");
+	oob_put64("uc-addr", (uintptr_t)buf);
+	oob_put("uc-ka", a->rkey);
+	oob_put("uc-kb", b->rkey);
+	CHECK(post_recv(&l, rmr, rbuf, 64, 9) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive");
+	CHECK(wc.status != IBV_WC_SUCCESS, "the receive completed with success (opcode %d, byte_len %u): a write cut by its "
+	      "region's removal was taken for applied", wc.opcode, wc.byte_len);
+	for (uint32_t i = CUT_LEN - 4096; i < CUT_LEN; i++)
+		CHECK(buf[i] == CUT_PAT, "byte %u of the region was written (0x%02x): a segment after the cut landed", i, buf[i]);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error state (%d)", l.qp->state);
+	oob_put("uc-checked", 1);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(b);
+	ibv_dereg_mr(a);
+	link_destroy(&l);
+	free(rbuf);
+	free(buf);
+	host_close(&h);
+}
+
+static void uc_cut_r(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char v[32];
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *src = page_alloc(CUT_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, CUT_LEN, 0);
+	CHECK(mr, "reg_mr");
+	fill(src, CUT_LEN, 3);
+	uint64_t addr = oob_get64("uc-addr", 30000);
+	uint32_t ka = oob_get("uc-ka", 30000);
+	snprintf(v, sizeof(v), "%u", oob_get("uc-kb", 30000));
+	setenv("RDMANY_TEST_RMA_SEGKEY", v, 1);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, src, CUT_LEN, addr, ka, 1, IBV_SEND_SIGNALED, htonl(0xC07)) == 0,
+	      "post");
+	(void)poll_one(&l, &wc, 10000);         /* whatever it says: the target's verdict is what counts */
+	oob_get("uc-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+/*
+ * qp-reset-rebind, qp-reset-rebind-unbound: both ends of a reliable connection reset their queue pairs and bind them
+ * again with the same numbers, while the close of the requester's earlier channel has not left its host yet (its
+ * helper's period is long, and it calls nothing until the target is bound again: a host whose close is late, as a
+ * slower one schedules it). The target's new channel must not take the requester's earlier slot, still open in the
+ * target's memory, for the new binding's (transport.c: it does not echo the new binding): before the fix it came up on it and died when
+ * that close arrived, its receive flushed (os-reset-held, seen once on a Mac). In the first the target's earlier
+ * channel was up, bound to that slot; in -unbound it never came up (the target called nothing once bound), the
+ * requester's slot open in its memory all the same; and before the fix the first delivered the requester's earlier
+ * message, still in that slot's ring, as the new one. The engine's own build (rdmany_debug_qp_area): through the provider
+ * they say so and pass. Not on a routed link: there the requester's slow helper starves the link's keep-alive, and its
+ * peer takes it for lost after a second.
+ */
+#define RB_HELPER_US "1000000"
+
+/* Wait, calling nothing (its channel does not look), until the peer's slot for queue pair l is open in this end's
+ * memory, from queue pair peer_qpn, with a generation other than not_gen (0: any; a slot's is never 0): that
+ * generation. A process's generations start at random (transport.c): a slot set up again is told by its generation's
+ * change, not by its value */
+static uint32_t rb_peer_gen(struct link *l, uint32_t peer_qpn, uint32_t not_gen)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, end = now_ms() + 10000;
+	struct ibv_device_attr da;
+	uint32_t gen;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	CHECK(ibv_query_device(l->h->ctx, &da) == 0, "query_device");
+	const uint8_t *slot = (const uint8_t *)area + RDMANY_TABLE + (size_t)(l->qp->qp_num & (uint32_t)(da.max_qp + 2)) *
+			      RDMANY_SLOT_SIZE;
+	while (__atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) != RDMANY_CH_OPEN ||
+	       __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_SRC_QPN), __ATOMIC_RELAXED) != peer_qpn ||
+	       (gen = __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_GEN), __ATOMIC_RELAXED)) == not_gen) {
+		CHECK(now_ms() < end, not_gen ? "the peer's next slot never came" : "the peer's slot never came");
+		nap_ms(1);
+	}
+	return gen;
+}
+
+static void rb_wait_peer_slot(struct link *l, uint32_t peer_qpn)
+{
+	(void)rb_peer_gen(l, peer_qpn, 0);
+}
+
+static void rebind_t(int unbound)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("rb-tqpn", l.qp->qp_num);
+	uint32_t aqpn = oob_get("rb-aqpn", 30000);
+	struct ibv_qp_attr rts = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+	if (!unbound)
+		CHECK(post_recv(&l, mr, buf, 1024, 1) == 0, "post_recv");
+	CHECK(link_connect_to(&l, aqpn) == 0, "ready to receive");
+	CHECK(ibv_modify_qp(l.qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	oob_put("rb-t-rtr", 1);
+	if (unbound) {
+		rb_wait_peer_slot(&l, aqpn);    /* its channel not up: it has not looked since */
+	} else {
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the first message: status "
+		      "%d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	}
+	oob_put("rb-t-first", 1);
+	oob_get("rb-a-reset", 30000);
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+	struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = 0 };
+	CHECK(ibv_modify_qp(l.qp, &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(post_recv(&l, mr, buf + 4096, 1024, 5) == 0, "post_recv");
+	CHECK(link_connect_to(&l, aqpn) == 0, "ready to receive again");
+	CHECK(ibv_modify_qp(l.qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS again");
+	oob_put("rb-t-bound", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive after the reset");
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 5 && wc.byte_len == 64, "the message after both resets: status %d "
+	      "(%s), byte_len %u: the new channel came up on the requester's earlier slot and died with its close",
+	      wc.status, ibv_wc_status_str(wc.status), wc.byte_len);
+	CHECK(same(buf + 4096, 64, 6), "the message after both resets: payload differs");
+	oob_put("rb-checked", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void rebind_r(int unbound)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	/* its stores leave at its own calls, not at a helper's pass that could fall between its reset and the target's
+	 * binding (a close as late as a slower host's) */
+	setenv("RDMANY_TB_HELPER_US", RB_HELPER_US, 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("rb-aqpn", l.qp->qp_num);
+	uint32_t tqpn = oob_get("rb-tqpn", 30000);
+	struct ibv_qp_attr rts = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+	oob_get("rb-t-rtr", 30000);
+	CHECK(link_connect_to(&l, tqpn) == 0, "ready to receive");
+	CHECK(ibv_modify_qp(l.qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	if (unbound) {
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* a call that lets its slot leave */
+	} else {
+		fill(buf, 64, 5);
+		CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the first message: status %d (%s)",
+		      wc.status, ibv_wc_status_str(wc.status));
+	}
+	oob_get("rb-t-first", 30000);
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	CHECK(ibv_modify_qp(l.qp, &a, IBV_QP_STATE) == 0, "RESET");
+	oob_put("rb-a-reset", 1);
+	oob_get("rb-t-bound", 30000);           /* no call meanwhile: its close is still on this host */
+	struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = 0 };
+	CHECK(ibv_modify_qp(l.qp, &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(link_connect_to(&l, tqpn) == 0, "ready to receive again");
+	CHECK(ibv_modify_qp(l.qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS again");
+	fill(buf + 4096, 64, 6);
+	CHECK(post_send(&l, mr, buf + 4096, 64, 2) == 0, "post_send");
+	(void)poll_one(&l, &wc, 10000);         /* whatever it says: the target's verdict is what counts */
+	oob_get("rb-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_rebind_t(void) { rebind_t(0); }
+static void sc_rebind_r(void) { rebind_r(0); }
+static void sc_rebind_unbound_t(void) { rebind_t(1); }
+static void sc_rebind_unbound_r(void) { rebind_r(1); }
+
+/*
+ * Both ends bound, neither channel up: each binding writes its slot, the peer's page bit seen, and returns with that
+ * slot still on its host (the binding's own commit comes before it); the slot leaves at the end's next call, which
+ * looks at the channel too. The orders below choose which end looks after the other's slot came.
+ */
+static void rb_bind(struct link *l, uint32_t peer_qpn)
+{
+	struct ibv_qp_attr rts = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+
+	CHECK(link_connect_to(l, peer_qpn) == 0, "ready to receive");
+	CHECK(ibv_modify_qp(l->qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+}
+
+static void rb_reset(struct link *l)
+{
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RESET };
+	struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1, .qp_access_flags = 0 };
+
+	CHECK(ibv_modify_qp(l->qp, &a, IBV_QP_STATE) == 0, "RESET");
+	CHECK(ibv_modify_qp(l->qp, &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+}
+
+/*
+ * qp-reset-rebind-target-first: the mirror, os-imm-forged-reset's order (seen failing on a Mac): the target resets
+ * first, its close held on its host (a slow helper, no call), its earlier channel never up; the requester, whose
+ * earlier channel was up on the target's slot, resets and binds again while that close is still on the target's host.
+ * The requester's new channel must not take the target's earlier slot: before the fix it came up on it, died when the
+ * target's close came, and its message never left, the target's receive never completing (the Mac's 30 s time-out).
+ */
+static void rbt_target(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_TB_HELPER_US", RB_HELPER_US, 1);        /* its close leaves at its own next call */
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("rt-tqpn", l.qp->qp_num);
+	uint32_t aqpn = oob_get("rt-aqpn", 30000);
+	rb_bind(&l, aqpn);
+	(void)ibv_poll_cq(l.cq, 1, &wc);        /* its slot leaves; the requester's is not here: not up */
+	oob_put("rt-t-slot", 1);
+	oob_get("rt-a-up", 30000);              /* the requester is up on this end's slot; this end never looked again */
+	rb_reset(&l);
+	oob_put("rt-t-reset", 1);
+	oob_get("rt-a-bound", 30000);           /* no call meanwhile: its close is still on this host */
+	CHECK(post_recv(&l, mr, buf, 1024, 5) == 0, "post_recv");
+	rb_bind(&l, aqpn);
+	CHECK(poll_one(&l, &wc, 30000) == 1, "no completion of the receive: the requester's message never came (its new "
+	      "channel came up on this end's earlier slot and died with this end's close)");
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 5 && wc.byte_len == 64 && same(buf, 64, 8), "the message after "
+	      "both resets: status %d (%s), byte_len %u", wc.status, ibv_wc_status_str(wc.status), wc.byte_len);
+	oob_put("rt-checked", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void rbt_requester(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("rt-aqpn", l.qp->qp_num);
+	uint32_t tqpn = oob_get("rt-tqpn", 30000);
+	rb_bind(&l, tqpn);
+	oob_get("rt-t-slot", 30000);
+	rb_wait_peer_slot(&l, tqpn);            /* the target's slot here */
+	(void)ibv_poll_cq(l.cq, 1, &wc);        /* a look that takes it (up once the target's slot echoes this end's) */
+	oob_put("rt-a-up", 1);
+	oob_get("rt-t-reset", 30000);
+	rb_reset(&l);
+	rb_bind(&l, tqpn);
+	oob_put("rt-a-bound", 1);
+	fill(buf, 64, 8);
+	CHECK(post_send(&l, mr, buf, 64, 2) == 0, "post_send");
+	(void)poll_one(&l, &wc, 15000);         /* whatever it says: the target's verdict is what counts */
+	oob_get("rt-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/*
+ * qp-reset-oneside-unbound, qp-reset-oneside-bound, qp-reset-oneside-up: one end (A) resets its queue pair and binds it
+ * again, its peer (B) keeping its own.
+ *   - -up: both channels were up, one message passed; A resets alone. B's channel ends at A's close (its next receive
+ *     flushed). B's slot still echoes A's earlier binding, and B never binds again: A's send fails as retry exceeded
+ *     once it has waited RDMANY_PEER_WAIT_MS, its queue pair in the error state, and the policy is told that the
+ *     peer answers an earlier binding, never a silent hang. With a helper thread at each end this is what a one-end
+ *     reset meets: the helpers settle both channels within a period once both slots exist (verbs_front.c, g_unsettled).
+ *   - -unbound, -bound: B's channel is not up when A resets, which needs a B that does not look: B runs with no helper
+ *     (RDMANY_TB_HELPER_US=0), so A's stores reach B's memory and B looks only at B's own calls. In -unbound B never
+ *     took A's earlier slot (A had taken B's); in -bound B had taken it (its slot echoes it) without coming up. At its
+ *     next call B applies A's close and A's new slot together and takes the new one, as it takes a first one, and the
+ *     message A sends after its reset is delivered.
+ * Before the echoed generation (2e424edc) -unbound and -bound failed loudly (A could not tell B's binding from a slot
+ * of B's earlier one); on a80f3d29 -up completed A's send with success into B's earlier credit.
+ */
+#define O1_UNBOUND 0
+#define O1_BOUND   1
+#define O1_UP      2
+
+static void oneside_a(int how)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("o1-aqpn", l.qp->qp_num);
+	uint32_t bqpn = oob_get("o1-bqpn", 30000);
+	if (how == O1_UP) {
+		rb_bind(&l, bqpn);
+		fill(buf, 64, 6);
+		CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "the first message: status %d (%s)",
+		      wc.status, ibv_wc_status_str(wc.status));
+		oob_get("o1-b-got1", 30000);
+	} else if (how == O1_UNBOUND) {
+		rb_bind(&l, bqpn);                      /* first: its page bit published, its slot not written yet */
+		oob_put("o1-a-paged", 1);
+		oob_get("o1-b-slot", 30000);
+		rb_wait_peer_slot(&l, bqpn);            /* B's slot here, echoing nothing */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* this end's slot written, B's taken (echoed): not up; it leaves */
+	} else {
+		oob_get("o1-b-paged", 30000);
+		rb_bind(&l, bqpn);                      /* its slot written; B's not there: nothing taken */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* its slot leaves */
+		oob_put("o1-a-first", 1);
+		oob_get("o1-b-slot", 30000);
+		rb_wait_peer_slot(&l, bqpn);            /* B's slot here, echoing this end's (this end's helper may take it:
+		                                         * then this end is up, B is not) */
+	}
+	rb_reset(&l);
+	rb_bind(&l, bqpn);
+	(void)ibv_poll_cq(l.cq, 1, &wc);                /* its close and its new slot leave */
+	oob_put("o1-a-rebound", 1);
+	fill(buf, 64, 7);
+	CHECK(post_send(&l, mr, buf, 64, 3) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 15000) == 1, "the send after this end's reset never completed: a silent hang");
+	if (how == O1_UP) {
+		CHECK(wc.status == IBV_WC_RETRY_EXC_ERR && wc.wr_id == 3, "the send toward a peer that did not bind again: "
+		      "status %d (%s): it must fail as retry exceeded once its wait is over", wc.status,
+		      ibv_wc_status_str(wc.status));
+		CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l.qp->state);
+		if (policy_error())
+			CHECK(strstr(g_qp_told_why, "earlier binding"), "the policy was told \"%s\", not that the peer answers "
+			      "an earlier binding", g_qp_told_why);
+	} else {
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 3, "the send after this end's reset, its peer's queue pair "
+		      "kept and not up: status %d (%s): the peer must take the new binding", wc.status,
+		      ibv_wc_status_str(wc.status));
+	}
+	oob_put("o1-checked", 1);
+	CHECK(oob_get("o1-b-verdict", 30000) == 1, "the peer's verdict (its line above)");
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void oneside_b(int how)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	int ok = 0;
+	if (how != O1_UP)
+		setenv("RDMANY_TB_HELPER_US", "0", 1);         /* this end looks only at its own calls */
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0, "post_recv");
+	oob_put("o1-bqpn", l.qp->qp_num);
+	uint32_t aqpn = oob_get("o1-aqpn", 30000);
+	uint32_t g1 = 0;
+	if (how == O1_UP) {
+		CHECK(post_recv(&l, mr, buf + 1024, 1024, 2) == 0, "post_recv");
+		rb_bind(&l, aqpn);
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && same(buf, 64, 6),
+		      "the first message: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+		g1 = rb_peer_gen(&l, aqpn, 0);
+		oob_put("o1-b-got1", 1);
+	} else if (how == O1_UNBOUND) {
+		oob_get("o1-a-paged", 30000);
+		rb_bind(&l, aqpn);                      /* its slot written: A's not there, nothing taken */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* its slot leaves (with no helper, at its calls) */
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+		oob_put("o1-b-slot", 1);
+	} else {
+		rb_bind(&l, aqpn);                      /* first: its page bit published, its slot not written yet */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* with no helper, what it stored leaves at its calls */
+		oob_put("o1-b-paged", 1);
+		oob_get("o1-a-first", 30000);
+		nap_ms(100);                            /* A's slot reaches this end's link; applied at the next call */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* this end's slot written, A's taken (echoed): not up */
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* and it leaves */
+		oob_put("o1-b-slot", 1);
+	}
+	oob_get("o1-a-rebound", 30000);                 /* no call meanwhile */
+	if (how == O1_UP)
+		(void)rb_peer_gen(&l, aqpn, g1);        /* A's new slot has replaced the earlier one here */
+	else
+		nap_ms(100);                            /* A's close and new slot reach this end's link: applied together */
+	int got = poll_one(&l, &wc, 10000);
+	if (how == O1_UP) {
+		ok = got == 1 && wc.status == IBV_WC_WR_FLUSH_ERR && wc.wr_id == 2;
+		printf("  [qp-reset-oneside-up] B: its second receive %s%s\n", got == 1 ? ibv_wc_status_str(wc.status) :
+		       "did not complete", ok ? " (its channel ended at A's close, as it must)" : "");
+	} else {
+		ok = got == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && wc.byte_len == 64 && same(buf, 64, 7);
+		printf("  [qp-reset-oneside-%s] B: its receive %s%s\n", how == O1_BOUND ? "bound" : "unbound",
+		       got == 1 ? ibv_wc_status_str(wc.status) : "did not complete", got == 1 && wc.status == IBV_WC_SUCCESS &&
+		       !ok ? ", with another message than A's after its reset" : "");
+	}
+	fflush(stdout);
+	oob_get("o1-checked", 30000);
+	oob_put("o1-b-verdict", ok);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_o1_unbound_a(void) { oneside_a(O1_UNBOUND); }
+static void sc_o1_unbound_b(void) { oneside_b(O1_UNBOUND); }
+static void sc_o1_bound_a(void) { oneside_a(O1_BOUND); }
+static void sc_o1_bound_b(void) { oneside_b(O1_BOUND); }
+static void sc_o1_up_a(void) { oneside_a(O1_UP); }
+static void sc_o1_up_b(void) { oneside_b(O1_UP); }
+
+/*
+ * The drain (transport.c, chan_dead and chan_next_dead; verbs_front.c, qp_set_state and recv_progress): a queue pair whose
+ * channel dies keeps the messages that had arrived whole and delivers them, in order, before its receives are
+ * flushed, as InfiniBand completes a message at its arrival. Before, a channel declared dead first (a send of this end
+ * that met the peer's close or loss, a failure told by the verbs layer) flushed their receives (a Mac's ibv_rc_pingpong
+ * -e, 1 or 2 runs in 8). Each scenario has the peer's message arrive in this end's memory (read there, calling
+ * nothing), then its departure, then this end posts a send before it polls, so that the send finds the channel dead:
+ *   - drain-closed-send-first: a reliable peer closes in order (its queue pair destroyed, its slot closed);
+ *   - drain-killed-send-first: an unreliable peer's process is killed; this end's helper finds it silent (keep-alive,
+ *     300 ms) and takes it for lost, its header voided, while this end calls nothing;
+ *   - drain-pingpong-end: ibv_uc_pingpong's end: the client's last message and its close arrive while the server
+ *     waits for an event, and the server, woken for its own send's completion, posts its next send before it polls
+ *     two completions at a time; under the quiet rule.
+ * In each the receive of the message completes with success and its payload, the send after the departure fails,
+ * the next receive is flushed. The engine's own build (its receive area read with rdmany_debug_qp_area).
+ */
+static const uint8_t *dr_peer_slot(struct link *l)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	struct ibv_device_attr da;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	CHECK(ibv_query_device(l->h->ctx, &da) == 0, "query_device");
+	return (const uint8_t *)area + RDMANY_TABLE + (size_t)(l->qp->qp_num & (uint32_t)(da.max_qp + 2)) * RDMANY_SLOT_SIZE;
+}
+
+/* Wait, calling nothing, until record seq of the peer's slot is in this end's memory */
+static void dr_wait_record(struct link *l, uint64_t seq)
+{
+	const uint8_t *slot = dr_peer_slot(l) + RDMANY_CH_REC + RDMANY_REC_STRIDE * (seq % RDMANY_RING_LEN);
+	uint64_t end = now_ms() + 10000, v;
+	while (!((v = __atomic_load_n((const uint64_t *)(const void *)slot, __ATOMIC_ACQUIRE)) & RDMANY_REC_VALID) ||
+	       RDMANY_REC_SEQ(v) != (seq & RDMANY_REC_SEQ_MASK)) {
+		CHECK(now_ms() < end, "the peer's message %llu never came", (unsigned long long)seq);
+		nap_ms(1);
+	}
+}
+
+/* Wait, calling nothing, until the peer's slot is closed in this end's memory */
+static void dr_wait_closed(struct link *l)
+{
+	const uint8_t *slot = dr_peer_slot(l);
+	uint64_t end = now_ms() + 10000;
+	while (__atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) != RDMANY_CH_CLOSED) {
+		CHECK(now_ms() < end, "the peer's close never came");
+		nap_ms(1);
+	}
+}
+
+/* Wait, calling nothing, until the peer's header in this end's memory is voided (its link found it gone) */
+static void dr_wait_void(struct link *l)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, end = now_ms() + 10000;
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	while (__atomic_load_n((const uint32_t *)(void *)((uint8_t *)area + RDMANY_HDR_MAGIC), __ATOMIC_ACQUIRE) ==
+	       RDMANY_HDR_MAGIC_VALUE) {
+		CHECK(now_ms() < end, "the peer was never found gone");
+		nap_ms(1);
+	}
+}
+
+#define DR_CLOSED 0
+#define DR_KILLED 1
+#define DR_PINGPONG 2
+
+static void drain_a(int how)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = how == DR_CLOSED ? IBV_QPT_RC : IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("dr-b-up", 30000);                      /* the peer's channel is up: the message arrives on it */
+	fill(buf, 200, 3);
+	CHECK(post_send(&l, mr, buf, 200, 1) == 0, "post_send");
+	if (how != DR_CLOSED)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the message left: status %d", wc.status);
+	else
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* it leaves; its completion waits for the peer, who takes it late */
+	oob_get("dr-b-has-it", 30000);                  /* the message is in the peer's memory */
+	if (how == DR_KILLED) {
+		oob_put("dr-a-gone", 1);
+		_exit(0);                               /* no close: as a process that dies */
+	}
+	link_destroy(&l);                               /* the close: its slot closed (a reliable send not taken is
+	                                                 * flushed here) */
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	oob_put("dr-a-gone", 1);
+	free(buf);
+}
+
+static void drain_b(int how)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc[2];
+	unsigned got_recv = 0, got_send = 0, flushed = 0;
+	g_qp_type = how == DR_CLOSED ? IBV_QPT_RC : IBV_QPT_UC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xEE, 8192);
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0 && post_recv(&l, mr, buf + 1024, 1024, 2) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 200;)
+		(void)ibv_poll_cq(l.cq, 0, wc);         /* progress, no completion taken: the channel up before the peer
+		                                         * sends (a channel not up when its peer left takes nothing) */
+	oob_put("dr-b-up", 1);
+	dr_wait_record(&l, 1);                          /* nothing polled from here until the send below */
+	oob_put("dr-b-has-it", 1);
+	oob_get("dr-a-gone", 30000);
+	if (how == DR_KILLED)
+		dr_wait_void(&l);
+	else
+		dr_wait_closed(&l);
+	if (policy_abort())
+		policy_stop_expected();
+	fill(buf + 4096, 64, 4);
+	CHECK(post_send(&l, mr, buf + 4096, 64, 9) == 0, "post_send");  /* it finds the channel dead */
+	for (uint64_t end = now_ms() + 5000; now_ms() < end && (!got_recv || !got_send || !flushed);) {
+		int n = ibv_poll_cq(l.cq, how == DR_PINGPONG ? 2 : 1, wc);
+		CHECK(n >= 0, "poll");
+		for (int k = 0; k < n; k++) {
+			if (wc[k].wr_id == 1) {
+				CHECK(wc[k].status == IBV_WC_SUCCESS && wc[k].byte_len == 200 && same(buf, 200, 3), "the message that "
+				      "had arrived before the peer left: status %d (%s), byte_len %u: it must be delivered, not flushed",
+				      wc[k].status, ibv_wc_status_str(wc[k].status), wc[k].byte_len);
+				got_recv = 1;
+			} else if (wc[k].wr_id == 9) {
+				CHECK(wc[k].status != IBV_WC_SUCCESS, "the send after the peer left completed with success");
+				got_send = 1;
+			} else if (wc[k].wr_id == 2) {
+				CHECK(got_recv, "the next receive was flushed before the message that had arrived was delivered");
+				CHECK(wc[k].status == IBV_WC_WR_FLUSH_ERR, "the next receive: status %d", wc[k].status);
+				flushed = 1;
+			}
+		}
+		if (!n)
+			nap_ms(1);
+	}
+	CHECK(got_recv, "the message that had arrived before the peer left never completed");
+	CHECK(got_send, "the send after the peer left never completed");
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_dr_closed_a(void) { drain_a(DR_CLOSED); }
+static void sc_dr_closed_b(void) { drain_b(DR_CLOSED); }
+static void sc_dr_killed_a(void) { drain_a(DR_KILLED); }
+static void sc_dr_killed_b(void) { drain_b(DR_KILLED); }
+static void sc_dr_pp_a(void) { drain_a(DR_PINGPONG); }
+static void sc_dr_pp_b(void) { drain_b(DR_PINGPONG); }
+
+/*
+ * drain-never-up: the drain for a channel that had not looked since its peer took it (transport.c, chan_arrived). B
+ * (port 2) runs with no pass that settles its queue pairs (the suite's build: RDMANY_TEST_NO_SETTLE_PASS=1; its
+ * helper still applies what arrives) and calls nothing but where said, so that it stays between two looks: B binds
+ * first; A binds (its slot written, B's not there); B looks once (its slot written, A's taken and echoed; A's echoes
+ * nothing yet: not up); A's helper takes B's slot (A is up, B's echoes it) and A sends one unreliable message, which
+ * lands in B's ring, then A is killed. B's helper finds A silent (keep-alive, 300 ms) and voids its header; B polls: its
+ * channel dies before it was ever up, and the message that had arrived must complete with success before its next
+ * receive is flushed. Before the fix the drain took nothing from a channel that was not up.
+ */
+static void dn_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("dn-a", l.qp->qp_num);
+	uint32_t b = oob_get("dn-b", 30000);
+	oob_get("dn-b-paged", 30000);
+	rb_bind(&l, b);                                 /* its slot written; B's not there */
+	(void)ibv_poll_cq(l.cq, 1, &wc);                /* it leaves */
+	oob_put("dn-a-slot", 1);
+	oob_get("dn-b-slot", 30000);
+	fill(buf, 200, 3);
+	CHECK(post_send(&l, mr, buf, 200, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the message left (this end up on B's slot): "
+	      "status %d", wc.status);
+	oob_put("dn-a-sent", 1);
+	_exit(0);                                       /* no close: as a process that dies */
+}
+
+static void dn_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc[2];
+	unsigned got_recv = 0, flushed = 0;
+	setenv("RDMANY_TEST_NO_SETTLE_PASS", "1", 1);
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xEE, 8192);
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0 && post_recv(&l, mr, buf + 1024, 1024, 2) == 0, "post_recv");
+	oob_put("dn-b", l.qp->qp_num);
+	uint32_t a = oob_get("dn-a", 30000);
+	rb_bind(&l, a);                                 /* first: its page bit published, its slot not written yet */
+	(void)ibv_poll_cq(l.cq, 0, wc);                 /* what it stored leaves */
+	oob_put("dn-b-paged", 1);
+	oob_get("dn-a-slot", 30000);
+	rb_wait_peer_slot(&l, a);                       /* A's slot here, echoing nothing */
+	(void)ibv_poll_cq(l.cq, 0, wc);                 /* the one look: its slot written, A's taken; not up */
+	oob_put("dn-b-slot", 1);
+	oob_get("dn-a-sent", 30000);                    /* no call from here until the poll below */
+	dr_wait_record(&l, 1);
+	dr_wait_void(&l);
+	for (uint64_t end = now_ms() + 5000; now_ms() < end && (!got_recv || !flushed);) {
+		int n = ibv_poll_cq(l.cq, 2, wc);
+		CHECK(n >= 0, "poll");
+		for (int k = 0; k < n; k++) {
+			if (wc[k].wr_id == 1) {
+				CHECK(wc[k].status == IBV_WC_SUCCESS && wc[k].byte_len == 200 && same(buf, 200, 3), "the message that "
+				      "had arrived on a channel not yet up when its peer died: status %d (%s), byte_len %u: it must be "
+				      "delivered, not flushed", wc[k].status, ibv_wc_status_str(wc[k].status), wc[k].byte_len);
+				got_recv = 1;
+			} else if (wc[k].wr_id == 2) {
+				CHECK(got_recv, "the next receive was flushed before the message that had arrived was delivered");
+				flushed = 1;
+			}
+		}
+		if (!n)
+			nap_ms(1);
+	}
+	CHECK(got_recv, "the message that had arrived never completed");
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/*
+ * rv-drain-never-up-wimm and rv-drain-never-up-wimm-err (independent review, 2026-12-01): drain-never-up with a write
+ * with immediate in place of the send. B exposes a region; A writes 200 bytes with immediate 0x5151 into it, which
+ * lands while B's channel is open and not yet up (B between two looks).
+ *   - rv-drain-never-up-wimm: A is killed, as in drain-never-up. The peer's loss ends its session in the back end
+ *     (tb_rma_session_end: the queue pair's entry refused, its writes with immediate cleared) before B's drain reads
+ *     the record: the record matches nothing and its receive is flushed. Expected to FAIL (the check asks for the
+ *     delivery): it shows that after a peer's end nothing of it is matched, whatever the channel's session.
+ *   - rv-drain-never-up-wimm-err: A stays; B moves its own queue pair to the error state. The session goes on, and
+ *     the record matches its entry under the binding's session kept from the slot's write (rma_session at C_OPEN,
+ *     since the window fix): it completes RECV_RDMA_WITH_IMM, 200 bytes, its data in the region, then the next
+ *     receive is flushed. Before the window fix the channel's session was 0 there and the record ended the channel.
+ */
+static void dnw_a_how(int closed)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("dnw-a", l.qp->qp_num);
+	uint32_t b = oob_get("dnw-b", 30000);
+	oob_get("dnw-b-paged", 30000);
+	struct rref r = rref_get("dnw");
+	rb_bind(&l, b);
+	(void)ibv_poll_cq(l.cq, 1, &wc);
+	oob_put("dnw-a-slot", 1);
+	oob_get("dnw-b-slot", 30000);
+	fill(buf, 200, 3);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE_WITH_IMM, mr, buf, 200, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, htonl(0x5151)) == 0,
+	      "post write with immediate");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the write left: status %d", wc.status);
+	oob_put("dnw-a-sent", 1);
+	if (closed) {
+		/* the process, its queue pair and its link stay: the session goes on; B ends its own queue pair */
+		oob_get("dnw-b-done", 30000);
+		link_destroy(&l);
+		ibv_dereg_mr(mr);
+		host_close(&h);
+		return;
+	}
+	_exit(0);
+}
+
+static void dnw_b_how(int closed)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc[2];
+	unsigned got_recv = 0, flushed = 0;
+	setenv("RDMANY_TEST_NO_SETTLE_PASS", "1", 1);
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "dnw");
+	memset(m.buf, 0xEE, 4096);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xAB, 8192);
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0 && post_recv(&l, mr, buf + 1024, 1024, 2) == 0, "post_recv");
+	oob_put("dnw-b", l.qp->qp_num);
+	uint32_t a = oob_get("dnw-a", 30000);
+	rb_bind(&l, a);
+	(void)ibv_poll_cq(l.cq, 0, wc);
+	oob_put("dnw-b-paged", 1);
+	oob_get("dnw-a-slot", 30000);
+	rb_wait_peer_slot(&l, a);
+	(void)ibv_poll_cq(l.cq, 0, wc);                 /* the one look: not up */
+	oob_put("dnw-b-slot", 1);
+	oob_get("dnw-a-sent", 30000);
+	dr_wait_record(&l, 1);
+	if (closed) {
+		/* this end moves its queue pair to the error state before its channel was ever up: the session goes on */
+		struct ibv_qp_attr ea = { .qp_state = IBV_QPS_ERR };
+		CHECK(ibv_modify_qp(l.qp, &ea, IBV_QP_STATE) == 0, "modify to error");
+	} else {
+		dr_wait_void(&l);
+	}
+	for (uint64_t end = now_ms() + 5000; now_ms() < end && (!got_recv || !flushed);) {
+		int n = ibv_poll_cq(l.cq, 2, wc);
+		CHECK(n >= 0, "poll");
+		for (int k = 0; k < n; k++) {
+			fprintf(stderr, "  [rv] completion wr_id %llu status %d (%s) opcode %d byte_len %u imm 0x%x\n",
+				(unsigned long long)wc[k].wr_id, wc[k].status, ibv_wc_status_str(wc[k].status), wc[k].opcode,
+				wc[k].byte_len, ntohl(wc[k].imm_data));
+			if (wc[k].wr_id == 1) {
+				CHECK(wc[k].status == IBV_WC_SUCCESS && wc[k].opcode == IBV_WC_RECV_RDMA_WITH_IMM &&
+				      wc[k].byte_len == 200 && (wc[k].wc_flags & IBV_WC_WITH_IMM) && wc[k].imm_data == htonl(0x5151),
+				      "the write with immediate that had arrived on a channel not yet up: status %d (%s), opcode %d, "
+				      "byte_len %u", wc[k].status, ibv_wc_status_str(wc[k].status), wc[k].opcode, wc[k].byte_len);
+				CHECK(same(m.buf, 200, 3), "its data is not in the region");
+				got_recv = 1;
+			} else if (wc[k].wr_id == 2) {
+				flushed = 1;
+			}
+		}
+	}
+	CHECK(got_recv && flushed, "completions: the write's receive %u, the next flushed %u", got_recv, flushed);
+	if (closed)
+		oob_put("dnw-b-done", 1);
+	ibv_dereg_mr(mr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void dnw_a(void) { dnw_a_how(0); }
+static void dnw_b(void) { dnw_b_how(0); }
+static void dnwc_a(void) { dnw_a_how(1); }
+static void dnwc_b(void) { dnw_b_how(1); }
+
+/*
+ * link-lost-once: under the policy that lets the process go on (error), the link's loss is told once per death of the
+ * peer (rdmany_link_lost_hook), even while a sender of this end goes on waiting for room after the first word. A sends
+ * 64 KiB messages toward B, whose process calls nothing and has no helper (its link takes no frame: A's window fills
+ * and A waits in the back end), then B is killed. A counts the hook's calls for 2 s after its sends came back.
+ */
+static _Atomic unsigned g_ll_calls;
+static void ll_count(const char *spec, const char *why)
+{
+	unsigned n = atomic_fetch_add(&g_ll_calls, 1) + 1;
+	fprintf(stderr, "  [port %u] the link %s is lost (%u): %s\n", g_port, spec, n, why);
+}
+
+static void ll_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	rdmany_link_lost_hook = ll_count;
+	link_create(&l, &h, 2, 64, 4, 128);
+	uint8_t *buf = page_alloc(65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("ll-b-mute", 30000);
+	unsigned posted = 0;
+	for (unsigned i = 0; i < 48; i++)               /* the window fills: a post waits for room in the back end */
+		posted += post_send(&l, mr, buf, 65536, i) == 0;
+	for (uint64_t end = now_ms() + 10000; now_ms() < end;) {
+		if (ibv_poll_cq(l.cq, 1, &wc) == 0)
+			nap_ms(1);
+		if (atomic_load(&g_ll_calls))
+			break;
+	}
+	nap_ms(2000);
+	for (int i = 0; i < 200; i++)                   /* and the sender's later calls */
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+	unsigned n = atomic_load(&g_ll_calls);
+	printf("  [link-lost-once] %u sends posted, the loss told %u time(s)\n", posted, n);
+	fflush(stdout);
+	CHECK(n == 1, "the peer's death was told %u times", n);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void ll_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_TB_HELPER_US", "0", 1);         /* its link takes frames only at its calls */
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 64, 128);
+	uint8_t *buf = page_alloc(65536 * 4);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 65536 * 4, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (unsigned i = 0; i < 48; i++)
+		CHECK(post_recv(&l, mr, buf + 65536 * (i % 4), 65536, i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 200;)
+		(void)ibv_poll_cq(l.cq, 0, &wc);        /* up, its credits out */
+	oob_put("ll-b-mute", 1);
+	nap_ms(500);                                    /* A's window fills and A waits for room meanwhile */
+	_exit(0);
+}
+
+/*
+ * qp-settle-destroy: the link's helper settles the queue pairs given their peer and not yet up (verbs_front.c, g_unsettled),
+ * while the application destroys them, resets them, and binds them again. A runs its helper every 50 us; 300 times it
+ * makes a queue pair, binds it toward a queue pair number of B's that B never binds (its channel stays short of up,
+ * on the list), waits 0 to 2 ms, then destroys it, resets and destroys it, or resets, binds again and destroys it. A
+ * destroy takes the pair off the list before anything of it goes, waiting for a walk under way. Then the pair bound at
+ * the start still carries a message both ways, and the process ends cleanly.
+ */
+#define SD_ROUNDS 300
+static void settle_destroy_a(void)
+{
+	struct host h;
+	struct link a0;
+	struct ibv_wc wc;
+	setenv("RDMANY_TB_HELPER_US", "50", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&a0, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&a0, mr, buf, 1024, 1) == 0, "post_recv");
+	CHECK(link_connect(&a0, 0) == 0, "connect");
+	uint32_t b0 = oob_get("sd-b0", 30000), mask = oob_get("sd-mask", 30000);
+	/* a number of B's next to b0's, in the same page of B's table (its bit published by b0's binding): no queue pair of
+	 * B's has it, so a channel toward it writes its slot and waits */
+	uint32_t ghost = (b0 & ~mask) | ((b0 & mask) ^ 1u);
+	unsigned seed = 12345;
+	for (unsigned i = 0; i < SD_ROUNDS; i++) {
+		struct link x;
+		link_create(&x, &h, 2, 4, 4, 16);
+		CHECK(link_connect_to(&x, ghost) == 0, "round %u: ready to receive", i);
+		seed = seed * 1103515245u + 12345u;
+		nap_us(seed >> 16 & 2047);
+		if (i % 3 == 1) {
+			struct ibv_qp_attr r = { .qp_state = IBV_QPS_RESET };
+			CHECK(ibv_modify_qp(x.qp, &r, IBV_QP_STATE) == 0, "round %u: RESET", i);
+		} else if (i % 3 == 2) {
+			rb_reset(&x);
+			CHECK(link_connect_to(&x, ghost) == 0, "round %u: ready to receive again", i);
+			nap_us(seed >> 8 & 1023);
+		}
+		link_destroy(&x);
+	}
+	fill(buf + 4096, 64, 4);
+	CHECK(post_send(&a0, mr, buf + 4096, 64, 2) == 0, "post_send");
+	for (int k = 0; k < 2; k++) {
+		CHECK(poll_one(&a0, &wc, 10000) == 1, "the first pair after the rounds: no completion in 10 s");
+		CHECK(wc.status == IBV_WC_SUCCESS, "the first pair after the rounds: status %d (%s)", wc.status,
+		      ibv_wc_status_str(wc.status));
+	}
+	CHECK(same(buf, 64, 5), "the first pair after the rounds: payload differs");
+#if defined(RDMANY_TESTING) && !defined(main)
+	/* the helper walks the pairs not yet up every 50 us: with RDMANY_TEST_SETTLE_NO_FORGET=1 and
+	 * RDMANY_TEST_KEEP_FREED=1 (the run that must fail) the destroyed ones were left on that list */
+	nap_ms(20);
+	CHECK(rdmany_verbs_debug_walk_destroyed() == 0, "a helper's pass reached a queue pair that was destroyed (%ld times)",
+	      rdmany_verbs_debug_walk_destroyed());
+#endif
+	oob_put("sd-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&a0);
+	free(buf);
+	host_close(&h);
+}
+
+static void settle_destroy_b(void)
+{
+	struct host h;
+	struct link b0;
+	struct ibv_wc wc;
+	struct ibv_device_attr da;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	link_create(&b0, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&b0, mr, buf, 1024, 1) == 0, "post_recv");
+	CHECK(link_connect(&b0, 0) == 0, "connect");
+	oob_put("sd-b0", b0.qp->qp_num);
+	oob_put("sd-mask", (uint32_t)da.max_qp + 2);
+	/* (a completion that never came is said as such: the work completion is then not filled) */
+	CHECK(poll_one(&b0, &wc, 60000) == 1, "A's message after its rounds: no completion in 60 s");
+	CHECK(wc.status == IBV_WC_SUCCESS && same(buf, 64, 4), "A's message after its rounds: status %d (%s)",
+	      wc.status, ibv_wc_status_str(wc.status));
+	fill(buf + 4096, 64, 5);
+	CHECK(post_send(&b0, mr, buf + 4096, 64, 2) == 0, "post_send");
+	CHECK(poll_one(&b0, &wc, 10000) == 1, "the reply: no completion in 10 s");
+	CHECK(wc.status == IBV_WC_SUCCESS, "the reply: status %d", wc.status);
+	oob_get("sd-done", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&b0);
+	free(buf);
+	host_close(&h);
+}
+
+/*
+ * qp-passive-no-helper: with no helper thread (RDMANY_TB_HELPER_US=0), an end's stores leave and its peer's arrive
+ * only at its own calls, and nothing settles its queue pairs: an end that binds and then calls nothing never takes its
+ * peer's slot, and its peer never comes up. T runs with no helper; R (with one) binds first. First pair: T binds and
+ * calls once at once (its slot leaves; R's is not there yet), then nothing: R's unreliable send fails once it has
+ * waited RDMANY_PEER_WAIT_MS, flushed, its queue pair in the error state, the policy told that the peer has not
+ * taken this binding, never a silent hang. Second pair: T calls once more after R's slot has come, and R's send
+ * leaves; T's receive then completes with it. Docs 26.2.
+ */
+static void nh_r(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	policy_install();
+	host_open(&h);
+	link_create(&l1, &h, 2, 4, 4, 16);
+	link_create(&l2, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("nh-r1", l1.qp->qp_num);
+	oob_put("nh-r2", l2.qp->qp_num);
+	uint32_t t1 = oob_get("nh-t1", 30000), t2 = oob_get("nh-t2", 30000);
+	rb_bind(&l1, t1);                       /* first: its page bit published, its slot not written yet */
+	rb_bind(&l2, t2);
+	oob_put("nh-r-paged", 1);
+	oob_get("nh-t-bound1", 30000);
+	rb_wait_peer_slot(&l1, t1);
+	fill(buf, 64, 3);
+	CHECK(post_send(&l1, mr, buf, 64, 1) == 0, "post_send");
+	CHECK(poll_one(&l1, &wc, 15000) == 1, "the send toward a peer with no helper that never called again: a silent "
+	      "hang");
+	CHECK(wc.status == IBV_WC_WR_FLUSH_ERR && wc.wr_id == 1, "the send toward a peer that never took the binding: "
+	      "status %d (%s): it must fail once its wait is over", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(l1.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l1.qp->state);
+	if (policy_error())
+		CHECK(strstr(g_qp_told_why, "has not taken this binding"), "the policy was told \"%s\", not that the peer "
+		      "has not taken this binding", g_qp_told_why);
+	oob_put("nh-r-done1", 1);
+	oob_get("nh-t-bound2", 30000);
+	rb_wait_peer_slot(&l2, t2);
+	(void)ibv_poll_cq(l2.cq, 1, &wc);       /* this end's slot written, T's taken; it leaves */
+	oob_put("nh-r-slot2", 1);
+	oob_get("nh-t-looked", 30000);
+	fill(buf + 1024, 64, 4);
+	CHECK(post_send(&l2, mr, buf + 1024, 64, 2) == 0, "post_send");
+	CHECK(poll_one(&l2, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2, "the send toward a peer "
+	      "with no helper that called once after this end's slot came: status %d (%s)", wc.status,
+	      ibv_wc_status_str(wc.status));
+	oob_put("nh-r-done2", 1);
+	oob_get("nh-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	free(buf);
+	host_close(&h);
+}
+
+static void nh_t(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l1, &h, 1, 4, 4, 16);
+	link_create(&l2, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&l1, mr, buf, 1024, 1) == 0 && post_recv(&l2, mr, buf + 1024, 1024, 2) == 0, "post_recv");
+	oob_put("nh-t1", l1.qp->qp_num);
+	oob_put("nh-t2", l2.qp->qp_num);
+	uint32_t r1 = oob_get("nh-r1", 30000), r2 = oob_get("nh-r2", 30000);
+	oob_get("nh-r-paged", 30000);
+	rb_bind(&l1, r1);
+	(void)ibv_poll_cq(l1.cq, 1, &wc);       /* its slot leaves; R's is not there: nothing taken */
+	oob_put("nh-t-bound1", 1);
+	oob_get("nh-r-done1", 30000);           /* no call meanwhile */
+	rb_bind(&l2, r2);
+	(void)ibv_poll_cq(l2.cq, 1, &wc);       /* its slot leaves */
+	oob_put("nh-t-bound2", 1);
+	oob_get("nh-r-slot2", 30000);
+	nap_ms(100);                            /* R's slot reaches this end's link; applied at the next call */
+	(void)ibv_poll_cq(l2.cq, 1, &wc);       /* the one call after its peer bound: R's slot taken and echoed */
+	oob_put("nh-t-looked", 1);
+	oob_get("nh-r-done2", 30000);           /* no call meanwhile */
+	CHECK(poll_one(&l2, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 && same(buf + 1024, 64, 4),
+	      "the message of the second pair: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	oob_put("nh-checked", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	free(buf);
+	host_close(&h);
+}
+
+/*
+ * Review scenarios (independent review of the reset fix, 2026-12-01; test code only). Each names the order it takes
+ * and what a correct transport must give; none is in the suites' default runs (SC_NAMED).
+ *
+ * rv-reset-late-peer, rv-reset-late-peer-unbound: both ends reset and bind again (the rule of section 26.2 obeyed),
+ * in an order the fix's scenarios do not take: the requester (A) is up on the target's (T's) first slot, resets and
+ * binds again at once, its close and its second slot leaving together; T, which called nothing meanwhile, never saw
+ * A's first slot. In the first T then looks once (its earlier channel comes up on A's second slot), in -unbound it does
+ * not (it finds that slot open at its close). Then T resets and binds again. A's second slot is A's live binding,
+ * which will come up on T's new slot; T's close keeps its generation all the same (closed_gen), and T's new channel
+ * refuses it for ever. Each end sends one message and receives one; a correct transport delivers both. Under the
+ * fix T's receive never completes, T's send fails after RDMANY_PEER_WAIT_MS saying that the peer "did not bind again"
+ * (it did), and A, up on T's new slot, has its reliable send never complete and its receive never filled, without a
+ * word. Under a80f3d29 A's new channel came up on T's earlier slot and died with T's close instead (the fault the fix
+ * is for): no version passes.
+ */
+#define RV_WAIT_MS 10000
+
+/* Wait, calling nothing, until the peer's slot for queue pair l is open in this end's memory with a generation other
+ * than not_gen (the handshake's commit: a process's generations start at random, so the requester's second slot is
+ * told from its first by the change, the first read here before the requester reset; the review's version waited for
+ * a generation of at least 2, a process then numbering its slots from 1) */
+static void rv_wait_peer_gen(struct link *l, uint32_t peer_qpn, uint32_t not_gen)
+{
+	uint32_t gen = rb_peer_gen(l, peer_qpn, not_gen);
+	if (getenv("RV_SAY_GEN"))
+		printf("  (the peer's slot here: generation %u)\n", gen);
+}
+
+/* Completions of one send (wr_id ws) and one receive (wr_id wr, its payload checked: 64 bytes of pattern pat at rbuf)
+ * for up to timeout_ms: 0 each completed with success, else the status, or 1000 for none */
+static void rv_gather(struct link *l, uint64_t ws, uint64_t wr, const uint8_t *rbuf, uint32_t pat, int timeout_ms,
+		      uint32_t *st_send, uint32_t *st_recv)
+{
+	struct ibv_wc wc;
+	uint64_t end = now_ms() + (uint64_t)timeout_ms;
+
+	*st_send = *st_recv = 1000;
+	while ((*st_send == 1000 || *st_recv == 1000) && now_ms() < end) {
+		int n = ibv_poll_cq(l->cq, 1, &wc);
+		CHECK(n >= 0, "poll_cq");
+		if (!n) {
+			nap_ms(1);
+			continue;
+		}
+		if (wc.wr_id == ws)
+			*st_send = wc.status;
+		else if (wc.wr_id == wr)
+			*st_recv = wc.status != IBV_WC_SUCCESS ? wc.status : wc.byte_len == 64 && same(rbuf, 64, pat) ? 0 : 999;
+	}
+}
+
+static const char *rv_said(uint32_t st)
+{
+	return st == 0 ? "success" : st == 1000 ? "no completion" : st == 999 ? "success with the wrong length or payload" :
+	       ibv_wc_status_str((enum ibv_wc_status)st);
+}
+
+static void lp_target(int bound)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t ts, tr;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("lp-tqpn", l.qp->qp_num);
+	uint32_t aqpn = oob_get("lp-aqpn", 30000);
+	oob_get("lp-a-paged", 30000);           /* A bound first: its page bit is here, its slot not written yet */
+	rb_bind(&l, aqpn);                      /* this end's slot is written; A's is not here: not up. It leaves with the
+	                                         * helper's next pass, and this end calls nothing until A has bound again */
+	oob_put("lp-t-slot", 1);
+	oob_get("lp-a-first", 30000);
+	uint32_t g1 = rb_peer_gen(&l, aqpn, 0); /* A's first slot, read here; this end's channel does not look */
+	oob_put("lp-t-saw", 1);
+	oob_get("lp-a-rebound", 30000);         /* A had taken this end's first slot, reset, and bound again */
+	rv_wait_peer_gen(&l, aqpn, g1);         /* A's second slot is here; this end never looked at A's first */
+	if (bound)
+		(void)ibv_poll_cq(l.cq, 1, &wc);        /* a look: this end's earlier channel comes up on A's second slot */
+	rb_reset(&l);                           /* this end resets too: both ends reset, as section 26.2 asks */
+	CHECK(post_recv(&l, mr, buf, 1024, 5) == 0, "post_recv");
+	rb_bind(&l, aqpn);
+	oob_put("lp-t-bound", 1);
+	fill(buf + 4096, 64, 10);
+	CHECK(post_send(&l, mr, buf + 4096, 64, 6) == 0, "post_send");
+	rv_gather(&l, 6, 5, buf, 9, RV_WAIT_MS, &ts, &tr);
+	uint32_t as = oob_get("lp-a-send", 30000), ar = oob_get("lp-a-recv", 30000);
+	printf("  [rv-reset-late-peer%s] T: send %s, receive %s; A: send %s, receive %s\n", bound ? "" : "-unbound",
+	       rv_said(ts), rv_said(tr), rv_said(as), rv_said(ar));
+	fflush(stdout);
+	oob_put("lp-checked", 1);
+	CHECK(tr == 0 && ts == 0 && as == 0 && ar == 0, "both ends reset and bound again, and the messages did not pass: T "
+	      "send %s, receive %s; A send %s, receive %s", rv_said(ts), rv_said(tr), rv_said(as), rv_said(ar));
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void lp_requester(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t as, ar;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("lp-aqpn", l.qp->qp_num);
+	uint32_t tqpn = oob_get("lp-tqpn", 30000);
+	rb_bind(&l, tqpn);                      /* T has not bound: this binding returns after its second's wait, its page
+	                                         * bit published, its slot not written (T's page bit unknown) */
+	oob_put("lp-a-paged", 1);
+	oob_get("lp-t-slot", 30000);
+	rb_wait_peer_slot(&l, tqpn);            /* T's first slot here */
+	(void)ibv_poll_cq(l.cq, 1, &wc);        /* a look that takes it: this end's earlier channel is up (its slot leaves)
+	                                         * (under the echoed generation it has taken T's slot, not up: T's slot
+	                                         * does not echo this end's yet) */
+	oob_put("lp-a-first", 1);
+	oob_get("lp-t-saw", 30000);             /* T has read this end's first slot's generation */
+	rb_reset(&l);
+	CHECK(post_recv(&l, mr, buf, 1024, 7) == 0, "post_recv");
+	rb_bind(&l, tqpn);
+	(void)ibv_poll_cq(l.cq, 1, &wc);        /* its close and its second slot leave, together */
+	oob_put("lp-a-rebound", 1);
+	oob_get("lp-t-bound", 30000);
+	fill(buf + 4096, 64, 9);
+	CHECK(post_send(&l, mr, buf + 4096, 64, 2) == 0, "post_send");
+	rv_gather(&l, 2, 7, buf, 10, RV_WAIT_MS - 1000, &as, &ar);
+	oob_put("lp-a-send", as);
+	oob_put("lp-a-recv", ar);
+	oob_get("lp-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_lp_t(void) { lp_target(1); }
+static void sc_lp_unbound_t(void) { lp_target(0); }
+
+/*
+ * rv-peer-restart-stale, rv-peer-restart-stale-honest: a queue pair of another process on the same host, bound with
+ * the numbers of an earlier life, is handed the earlier process's message. The server R (port 2) keeps one queue
+ * pair, which it resets and binds again for each client, as the reset fix's own scenarios do. The first client P1
+ * (port 1) sends one message, which R takes; P1 then ends without closing (a process that dies, or one that exits
+ * without destroying its queue pairs: node_detach marks the header closed, never a slot), so its slot stays open in
+ * R's memory at R's index, its ring holding that message's record. A second process P2 takes port 1 (a new session).
+ * R resets its queue pair and binds it toward the number P2 gives:
+ *   - in the first, P2 names P1's number (a word over the out-of-band exchange, which nothing checks), and binds its
+ *     own queue pair (same index as P1's, the lowest free) toward another index of R's, so that its page bit is
+ *     published and nothing of its own lands at R's index;
+ *   - in -honest, P2's own queue pair has P1's number (it makes and destroys queue pairs until the generation drawn
+ *     matches, as a process numbering per device does with 1 chance in 2^(1-k) - 1 each time), and it binds it toward
+ *     R after R has bound.
+ * R's new channel finds P1's slot (open, the reverse numbers); the generation kept at R's close (closed_gen) was
+ * forgotten with the peer's epoch, so nothing refuses it, and R's receive completes with success, with the length of
+ * P1's message (and its payload where it went through the bounce arena: RDMANY_DIRECT=0). A correct transport never
+ * completes that receive with success: R's channel must wait for a slot of P2's process. Fails on a80f3d29, cfe9b10f
+ * and 2e424edc (the scenario shows the fault; it passes once it is fixed).
+ */
+static void st_server(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xEE, 8192);
+	oob_put("st-rqpn", l.qp->qp_num);
+	uint32_t a1 = oob_get("st-a1qpn", 30000);
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0, "post_recv");
+	rb_bind(&l, a1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf, 64, 5),
+	      "the first process's message");
+	oob_put("st-r-got1", 1);
+	oob_get("st-a1-gone", 30000);
+	rb_reset(&l);                           /* the server's queue pair, for its next client */
+	memset(buf + 4096, 0xEE, 1024);
+	CHECK(post_recv(&l, mr, buf + 4096, 1024, 5) == 0, "post_recv");
+	uint32_t named = oob_get("st-a2-qpn", 30000);   /* the second process's word: the number to bind to */
+	rb_bind(&l, named);
+	oob_put("st-r-bound", 1);
+	int got = poll_one(&l, &wc, 3000);
+	int payload = got == 1 && same(buf + 4096, 64, 5);
+	printf("  [rv-peer-restart-stale] the second client named %u (the first's was %u); R's receive: %s%s%s\n", named, a1,
+	       got == 1 ? ibv_wc_status_str(wc.status) : "no completion in 3 s (as it must)",
+	       got == 1 && wc.status == IBV_WC_SUCCESS ? ", byte_len " : "",
+	       got == 1 && wc.status == IBV_WC_SUCCESS ? (payload ? "64, the first process's payload" : "64") : "");
+	fflush(stdout);
+	oob_put("st-checked", 1);
+	CHECK(!(got == 1 && wc.status == IBV_WC_SUCCESS), "the receive of the binding toward the second process completed "
+	      "with success, byte_len %u%s: the first process's message, still in its slot in this end's memory, was taken "
+	      "as the second's", wc.byte_len, payload ? ", the first process's payload" : "");
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void st_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("st-a1qpn", l.qp->qp_num);
+	uint32_t r = oob_get("st-rqpn", 30000);
+	rb_bind(&l, r);
+	fill(buf, 64, 5);
+	CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the first message: status %d", wc.status);
+	oob_get("st-r-got1", 30000);
+	oob_put("st-a1-gone", 1);
+	_exit(0);                               /* no close: as a process that dies */
+}
+
+static void st_second(int honest)
+{
+	struct host h;
+	struct link l, lb;
+	struct ibv_device_attr da;
+	struct ibv_wc wc;
+	oob_get("st-a1-gone", 30000);
+	nap_ms(50);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	uint32_t mask = (uint32_t)da.max_qp + 2;       /* 2^k - 1 */
+	uint32_t r = oob_get("st-rqpn", 30000), a1 = oob_get("st-a1qpn", 30000);
+	/* another queue pair of R's, at another index of the same page of R's table */
+	uint32_t other = (r & ~mask) | ((r & mask) == 3 ? 4u : 3u);
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK((l.qp->qp_num & mask) == (a1 & mask), "the second process's first queue pair has index %u, not the first's %u",
+	      l.qp->qp_num & mask, a1 & mask);
+	if (honest) {
+		unsigned tries = 1;
+		while (l.qp->qp_num != a1) {
+			CHECK(tries < 20000, "no queue pair numbered %u in %u tries", a1, tries);
+			link_destroy(&l);
+			link_create(&l, &h, 2, 4, 4, 16);
+			tries++;
+		}
+		printf("  [rv-peer-restart-stale-honest] the second process's queue pair has the first's number %u after %u "
+		       "creations\n", a1, tries);
+		fflush(stdout);
+		/* a second queue pair of the client's, bound first (toward another queue pair of R's): its binding publishes
+		 * the bit of the page of the client's table that holds both its queue pairs' slots */
+		link_create(&lb, &h, 2, 4, 4, 16);
+		rb_bind(&lb, other);
+		(void)ibv_poll_cq(lb.cq, 1, &wc);
+		oob_put("st-a2-qpn", l.qp->qp_num);     /* its own number, which is the first process's */
+		oob_get("st-r-bound", 30000);   /* the server binds first; this end's queue pair binds now */
+		rb_bind(&l, r);
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+	} else {
+		/* its own queue pair toward another index of R's: its page bit is published, nothing lands at R's index */
+		rb_bind(&l, other);
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+		oob_put("st-a2-qpn", a1);       /* the first process's number, named as its own */
+	}
+	oob_get("st-checked", 30000);
+	if (honest)
+		link_destroy(&lb);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_st_second(void) { st_second(0); }
+static void sc_st_second_honest(void) { st_second(1); }
+
+/*
+ * rv-send-split-session: a send cut by the peer's process changing, and the new session established while it is under
+ * way, never lands the rest of its stores in the next process's memory (backend_link.c, tb_write: rdmany_tx_session). R
+ * (port 2) sends to P1 (port 1, its receive through its bounce arena: RDMANY_DIRECT=0) a message of two entries, 2
+ * KiB of pattern 11 then 2 KiB of pattern 12, and naps 800 ms between the copies of the two (the suite's build:
+ * RDMANY_TEST_SEND_NAP_MS). Meanwhile P1 ends without closing, P2 takes port 1 and says hello, and R's helper takes
+ * the hello, answers it and establishes the new session. R's send then copies its second entry. P2 looks for pattern 12
+ * in its own receive area. Without the session tag it is there; the first entry's stores were dropped with the burst
+ * at the new session (rv-held-burst's remedy).
+ */
+static void ss_server(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_TEST_SEND_NAP_MS", "800", 1);
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("ss-r", l.qp->qp_num);
+	rb_bind(&l, oob_get("ss-a", 30000));
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 300;)
+		(void)ibv_poll_cq(l.cq, 0, &wc);        /* up, P1's credit here */
+	fill(buf, 2048, 11);
+	fill(buf + 4096, 2048, 12);
+	struct ibv_sge sge[2] = { { (uintptr_t)buf, 2048, mr->lkey }, { (uintptr_t)buf + 4096, 2048, mr->lkey } };
+	struct ibv_send_wr wr, *bad = NULL;
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = 1;
+	wr.sg_list = sge;
+	wr.num_sge = 2;
+	wr.opcode = IBV_WR_SEND;
+	wr.send_flags = IBV_SEND_SIGNALED;
+	oob_put("ss-r-sending", 1);
+	(void)ibv_post_send(l.qp, &wr, &bad);           /* naps 800 ms between its two entries */
+	for (int i = 0; i < 20; i++) {                  /* commits */
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+		nap_ms(5);
+	}
+	oob_put("ss-r-sent", 1);
+	oob_get("ss-checked", 30000);
+	_exit(0);                                       /* its queue pair toward a dead process: no orderly end needed */
+}
+
+static void ss_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_DIRECT", "0", 1);               /* its receive's credit names its bounce arena */
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&l, mr, buf, 8192, 1) == 0, "post_recv");
+	oob_put("ss-a", l.qp->qp_num);
+	rb_bind(&l, oob_get("ss-r", 30000));
+	for (uint64_t t0 = now_ms(); now_ms() - t0 < 300;)
+		(void)ibv_poll_cq(l.cq, 0, &wc);
+	oob_get("ss-r-sending", 30000);
+	nap_ms(50);                                     /* R is inside its send's nap */
+	oob_put("ss-a1-gone", 1);
+	_exit(0);                                       /* no close: as a process that dies */
+}
+
+static void ss_second(void)
+{
+	struct host h;
+	struct link l;
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	uint8_t pat[2048];
+	oob_get("ss-a1-gone", 30000);
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);                                  /* its hello: R's helper establishes the new session */
+	link_create(&l, &h, 2, 4, 4, 16);
+	rb_bind(&l, oob_get("ss-r", 30000));            /* its receive area toward R, where R's stores would land */
+	oob_get("ss-r-sent", 30000);
+	nap_ms(100);                                    /* its helper applies what came */
+	CHECK(rdmany_debug_qp_area(l.qp, &area, &len, &bus) == 0, "this end's receive area");
+	fill(pat, sizeof(pat), 12);
+	int found = memmem(area, len, pat, 64) != NULL;
+	printf("  [rv-send-split-session] the rest of R's send to the first process %s in the second process's receive "
+	       "area\n", found ? "IS" : "is not");
+	fflush(stdout);
+	oob_put("ss-checked", 1);
+	CHECK(!found, "the rest of a send built for the peer's earlier process landed in the next one's memory");
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * rv-held-burst (the review of f7b4c6f4, 2026-12-01): a burst of stores built for the peer's earlier process, still
+ * held when the next process says hello, must not leave toward the next one. A send does not commit (verbs_front.c: only a
+ * one-sided request or commit_post does); its payload and record wait in the back end's burst under construction until
+ * the next commit, the helper's pass, or a full burst. tb_peer_reset at the new session's hello keeps that burst
+ * (t->burst), and a progress without commit (chan_send's, at the start of each send) takes the hellos without
+ * flushing it: once the new session is established, the next commit sends it, the earlier process's payload landing
+ * in the new process's memory. R (port 2) has no helper (its stores leave at its own calls only); P1 (port 1) posts
+ * a receive through its bounce arena (RDMANY_DIRECT=0 at P1: its credit names the arena); R posts its message to P1
+ * and calls nothing that commits; P1 ends without closing; P2 takes port 1 and says hello; R posts on its other queue
+ * pairs (progress without commit: the hellos are taken), then polls (a commit). P2 looks for R's message in its own
+ * receive area. A correct back end drops what was built for an earlier process at the new session. Fails today.
+ */
+#define HB_K 6
+
+static void hb_server(void)
+{
+	struct host h;
+	struct link l[HB_K];
+	struct ibv_wc wc;
+	char key[32];
+	setenv("RDMANY_TB_HELPER_US", "0", 1);         /* its stores leave at its own calls only */
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (unsigned k = 0; k < HB_K; k++) {
+		link_create(&l[k], &h, 1, 4, 4, 16);
+		snprintf(key, sizeof(key), "hb-r%u", k);
+		oob_put(key, l[k].qp->qp_num);
+	}
+	for (unsigned k = 0; k < HB_K; k++) {
+		snprintf(key, sizeof(key), "hb-a%u", k);
+		rb_bind(&l[k], oob_get(key, 30000));
+	}
+	for (unsigned i = 0; i < 300; i++) {            /* calls (each a commit): the channels come up, P1's credit comes */
+		for (unsigned k = 0; k < HB_K; k++)
+			(void)ibv_poll_cq(l[k].cq, 1, &wc);
+		nap_ms(1);
+	}
+	fill(buf, 64, 7);
+	CHECK(post_send(&l[0], mr, buf, 64, 1) == 0, "post_send");      /* its stores wait in the burst */
+	oob_put("hb-r-sent", 1);
+	oob_get("hb-a2-hello", 30000);
+	for (unsigned k = 1; k < HB_K; k++) {           /* sends: each a progress without commit, which takes the hellos */
+		(void)post_send(&l[k], mr, buf + 4096, 8, 10 + k);
+		nap_ms(20);
+	}
+	int got = 0;                                    /* the send of the stores held: its completion */
+	for (unsigned i = 0; i < 20; i++) {             /* now a commit: the burst leaves if the link is established */
+		if (ibv_poll_cq(l[0].cq, 1, &wc) == 1 && wc.wr_id == 1) {
+			CHECK(wc.status != IBV_WC_SUCCESS, "the send whose stores were dropped at the peer's new session "
+			      "completed with success");
+			got = 1;
+		}
+		nap_ms(5);
+	}
+	oob_put("hb-r-flushed", 1);
+	oob_get("hb-checked", 30000);
+	/* the send whose stores were dropped is owed no success, and no wait for ever: its channel toward the earlier
+	 * process is found dead and the reliable send completes with an error */
+	for (uint64_t end = now_ms() + 5000; !got && now_ms() < end;) {
+		int n = ibv_poll_cq(l[0].cq, 1, &wc);
+		CHECK(n >= 0, "poll");
+		if (n && wc.wr_id == 1) {
+			CHECK(wc.status != IBV_WC_SUCCESS, "the send whose stores were dropped at the peer's new session "
+			      "completed with success");
+			got = 1;
+		}
+		if (!n)
+			nap_ms(1);
+	}
+	CHECK(got, "the send whose stores were dropped at the peer's new session never completed");
+	_exit(0);                                       /* its queue pairs toward a dead process: no orderly end needed */
+}
+
+static void hb_first(void)
+{
+	struct host h;
+	struct link l[HB_K];
+	struct ibv_wc wc;
+	char key[32];
+	setenv("RDMANY_DIRECT", "0", 1);               /* its receive's credit names its bounce arena */
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (unsigned k = 0; k < HB_K; k++) {
+		link_create(&l[k], &h, 2, 4, 4, 16);
+		snprintf(key, sizeof(key), "hb-a%u", k);
+		oob_put(key, l[k].qp->qp_num);
+	}
+	CHECK(post_recv(&l[0], mr, buf, 1024, 1) == 0, "post_recv");
+	for (unsigned k = 0; k < HB_K; k++) {
+		snprintf(key, sizeof(key), "hb-r%u", k);
+		rb_bind(&l[k], oob_get(key, 30000));
+	}
+	for (unsigned i = 0; i < 300; i++) {
+		for (unsigned k = 0; k < HB_K; k++)
+			(void)ibv_poll_cq(l[k].cq, 1, &wc);
+		nap_ms(1);
+	}
+	oob_get("hb-r-sent", 30000);
+	oob_put("hb-a1-gone", 1);
+	_exit(0);                                       /* no close: as a process that dies */
+}
+
+static void hb_second(void)
+{
+	struct host h;
+	struct link l;
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	uint8_t pat[64];
+	oob_get("hb-a1-gone", 30000);
+	nap_ms(50);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);                                  /* its hello leaves */
+	link_create(&l, &h, 2, 4, 4, 16);
+	oob_put("hb-a2-hello", 1);
+	rb_bind(&l, oob_get("hb-r0", 30000));           /* waits for its window: R answers at its sends */
+	oob_get("hb-r-flushed", 30000);
+	nap_ms(100);                                    /* its helper applies what came */
+	CHECK(rdmany_debug_qp_area(l.qp, &area, &len, &bus) == 0, "this end's receive area");
+	fill(pat, 64, 7);
+	int found = memmem(area, len, pat, sizeof(pat)) != NULL;
+	printf("  [rv-held-burst] R's message to the first process %s in the second process's receive area\n",
+	       found ? "IS" : "is not");
+	fflush(stdout);
+	oob_put("hb-checked", 1);
+	CHECK(!found, "a burst built for the peer's earlier process left toward the next one: R's message to the first "
+	      "process landed in the second's memory");
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * stale-lane-before-hello, stale-lane-after-hello, stale-lane-stream: a frame of the peer's that was meant for an
+ * earlier process of this end lands in a fresh lane of the next process. On a Mac, a lane in its release's grace is
+ * torn down at the next claim and made anew (the extension's RTBM_RELEASE_GRACE_MS: early receive kept for the new
+ * owner); what the peer still held for the lane's previous owner then arrives in the fresh lane. The engine's session
+ * check must drop it, count it, and change nothing else: no link given up, no message lost or damaged, every lane kept
+ * (a stripe: "data lanes 2 of 2"). The simulated cable makes such frames (link_sim.c): P1 keeps what it receives
+ * (RDMANY_SIM_RECORD), P2 is handed P1's last frames as if they had just arrived (RDMANY_SIM_STALE), before its
+ * hello exchange, after the peer's first frame and before its data, or in the middle of a stream (between two
+ * messages, the lane idle), on every lane of a stripe; stale-lane-all-before-hello hands out every frame P1 took, the
+ * peer's hello to P1 first (its "peer's session" P1's), before P2's hello exchange. R (port 2) stays; P1 then P2 hold port 1. A cable backend
+ * with the simulated link only (sim: one lane, sim-lanes: two); elsewhere nothing is checked. Early receive is the Mac
+ * link's and is not modelled here; it is kept by construction (a fresh lane), not by the engine.
+ */
+#define SL_N1   40                      /* messages to P1 */
+#define SL_N2   200                     /* messages each way with P2 */
+#define SL_LEN  3000
+static uint64_t g_sl_counted;           /* P2's counts of what it dropped: writes outside, units taken before */
+static const char *g_sl_point;          /* "0" before the hello, "1" after the peer's first frame, "40" in the stream;
+					 * "0:4096": every frame P1 took, its peer's hello first, before the hello */
+
+static int sl_sim(void)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+
+	return be && (!strcmp(be, "sim") || !strcmp(be, "sim-lanes"));
+}
+
+static void sl_path(char *out, size_t n)
+{
+	const char *sim = getenv("RDMANY_SIM"), *colon = sim ? strchr(sim, ':') : NULL;
+
+	snprintf(out, n, "%.*s/stale-rec", colon ? (int)(colon - sim) : 4, colon ? sim : "/tmp");
+}
+
+static void sl_server(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc((size_t)SL_N2 * SL_LEN * 2);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)SL_N2 * SL_LEN * 2, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	/* P1: a stream it takes, so that it keeps the frames of this end's that were meant for it */
+	link_create(&l1, &h, 1, 64, 64, 128);
+	oob_put("sl-r1", l1.qp->qp_num);
+	rb_bind(&l1, oob_get("sl-a1", 30000));
+	oob_get("sl-a1-ready", 30000);
+	for (uint32_t i = 0; i < SL_N1; i++) {
+		fill(buf, SL_LEN, 500 + i);
+		CHECK(post_send(&l1, mr, buf, SL_LEN, i) == 0, "post_send to P1");
+		CHECK(poll_one(&l1, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u to P1", i);
+	}
+	oob_get("sl-a1-gone", 30000);
+	/* P2 on a new queue pair: a stream each way, a pause in the middle of this end's */
+	link_create(&l2, &h, 1, 64, SL_N2 + 8, 2 * SL_N2 + 8);
+	for (uint32_t i = 0; i < SL_N2; i++)
+		CHECK(post_recv(&l2, mr, buf + (size_t)(SL_N2 + i) * SL_LEN, SL_LEN, 1000 + i) == 0, "post_recv");
+	oob_put("sl-r2", l2.qp->qp_num);
+	uint32_t a2 = oob_get("sl-a2", 30000);          /* P2 said hello before it gave its number */
+	/* P1 seen gone before the binding toward P2: P2's queue pair has P1's number once in 256 runs, and a binding
+	 * toward it while the channel toward P1 is alive is refused (one slot cannot serve two; see ar_server) */
+	for (uint64_t end = now_ms() + 10000; l1.qp->state != IBV_QPS_ERR;) {
+		(void)ibv_poll_cq(l1.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first process's departure was never seen (its queue pair is not in the error state)");
+		nap_ms(1);
+	}
+	rb_bind(&l2, a2);
+	oob_get("sl-a2-ready", 30000);
+	nap_ms(50);                             /* the lane idle after the hellos (stale-lane-after-hello) */
+	uint32_t got = 0;
+	for (uint32_t i = 0; i < SL_N2; i++) {
+		if (i == SL_N2 / 2)
+			nap_ms(20);                     /* the lane idle in the middle of the stream (stale-lane-stream) */
+		fill(buf + (size_t)(i % SL_N2) * SL_LEN, SL_LEN, 2000 + i);
+		CHECK(post_send(&l2, mr, buf + (size_t)(i % SL_N2) * SL_LEN, SL_LEN, i) == 0, "post_send to P2");
+		for (int done = 0; !done;) {
+			CHECK(poll_one(&l2, &wc, 10000) == 1, "a completion toward P2 (message %u)", i);
+			if (wc.wr_id >= 1000) {
+				CHECK(wc.status == IBV_WC_SUCCESS && wc.byte_len == SL_LEN &&
+				      same(buf + (size_t)(SL_N2 + wc.wr_id - 1000) * SL_LEN, SL_LEN, 3000 + (uint32_t)(wc.wr_id - 1000)),
+				      "P2's message %llu", (unsigned long long)(wc.wr_id - 1000));
+				got++;
+			} else {
+				CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u to P2: %s", i,
+				      ibv_wc_status_str(wc.status));
+				done = 1;
+			}
+		}
+	}
+	while (got < SL_N2) {
+		CHECK(poll_one(&l2, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id >= 1000 &&
+		      same(buf + (size_t)(SL_N2 + wc.wr_id - 1000) * SL_LEN, SL_LEN, 3000 + (uint32_t)(wc.wr_id - 1000)),
+		      "P2's message (%u so far)", got);
+		got++;
+	}
+	struct rdmany_helper_stats st;
+	if (rdmany_debug_helper_stats(&st, 0) == 0)
+		CHECK(!st.given_up, "R gave a link up (%llu)", (unsigned long long)st.given_up);
+	oob_put("sl-r-done", 1);
+	oob_get("sl-a2-done", 30000);
+	link_destroy(&l2);
+	_exit(0);                               /* its queue pair toward P1, a dead process: no orderly end needed */
+}
+
+static void sl_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char path[300], name[320];
+	static const char *const tags[] = { "-", "10", "11", "12" };
+	sl_path(path, sizeof(path));
+	for (unsigned i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+		snprintf(name, sizeof(name), "%s.%s", path, tags[i]);
+		unlink(name);
+	}
+	setenv("RDMANY_SIM_RECORD", path, 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc((size_t)SL_N1 * SL_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)SL_N1 * SL_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	link_create(&l, &h, 2, 64, 64, 128);
+	for (uint32_t i = 0; i < SL_N1; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * SL_LEN, SL_LEN, i) == 0, "post_recv");
+	oob_put("sl-a1", l.qp->qp_num);
+	rb_bind(&l, oob_get("sl-r1", 30000));
+	oob_put("sl-a1-ready", 1);
+	for (uint32_t i = 0; i < SL_N1; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && same(buf + (size_t)wc.wr_id * SL_LEN,
+		      SL_LEN, 500 + (uint32_t)wc.wr_id), "R's message %u to P1", i);
+	oob_put("sl-a1-gone", 1);
+	_exit(0);                               /* no close: as a process that dies, its lane given up at once */
+}
+
+static void sl_second_run(void *arg)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	(void)arg;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);                          /* its lanes open: the stale frames are handed out from here */
+	uint8_t *buf = page_alloc((size_t)SL_N2 * SL_LEN * 2);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)SL_N2 * SL_LEN * 2, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	link_create(&l, &h, 2, 64, SL_N2 + 8, 2 * SL_N2 + 8);
+	for (uint32_t i = 0; i < SL_N2; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * SL_LEN, SL_LEN, 1000 + i) == 0, "post_recv");
+	oob_put("sl-a2", l.qp->qp_num);
+	rb_bind(&l, oob_get("sl-r2", 30000));
+	oob_put("sl-a2-ready", 1);
+	uint32_t got = 0, sent = 0;
+	while (got < SL_N2) {
+		CHECK(poll_one(&l, &wc, 10000) == 1, "a completion (%u of R's messages so far)", got);
+		if (wc.wr_id < 1000)
+			continue;                       /* (none sent yet) */
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.byte_len == SL_LEN &&
+		      same(buf + (size_t)(wc.wr_id - 1000) * SL_LEN, SL_LEN, 2000 + (uint32_t)(wc.wr_id - 1000)),
+		      "R's message %llu to P2: %s, %u bytes", (unsigned long long)(wc.wr_id - 1000), ibv_wc_status_str(wc.status),
+		      wc.byte_len);
+		got++;
+	}
+	for (; sent < SL_N2; sent++) {
+		fill(buf + (size_t)(SL_N2 + sent) * SL_LEN, SL_LEN, 3000 + sent);
+		CHECK(post_send(&l, mr, buf + (size_t)(SL_N2 + sent) * SL_LEN, SL_LEN, sent) == 0, "post_send");
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == sent, "send %u to R", sent);
+	}
+	struct rdmany_helper_stats st;
+	if (rdmany_debug_helper_stats(&st, 0) == 0) {
+		printf("  [stale-lane %s] P2: links given up %llu, writes dropped %llu, losses %llu, units again %llu, "
+		       "dropped before the hello %llu\n", g_sl_point, (unsigned long long)st.given_up,
+		       (unsigned long long)st.stray, (unsigned long long)st.r2_losses, (unsigned long long)st.r2_dups,
+		       (unsigned long long)st.pre_hello);
+		CHECK(!st.given_up, "P2 gave a link up over a stale frame (%llu)", (unsigned long long)st.given_up);
+		CHECK(!st.r2_losses, "a stale frame cost a resend (%llu losses)", (unsigned long long)st.r2_losses);
+		g_sl_counted = st.stray + st.r2_dups + st.pre_hello;
+	}
+	oob_put("sl-a2-done", 1);
+	oob_get("sl-r-done", 30000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);                         /* the links' closing lines: the stripe's, the simulated link's */
+}
+
+static void sl_second(void)
+{
+	static char text[262144];
+	char path[300], stale[340];
+	unsigned handed = 0, kept = 0, dl = 0, dn = 0;
+	const char *be = getenv("RDMANY_TEST_BACKEND"), *p;
+
+	oob_get("sl-a1-gone", 30000);
+	nap_ms(50);
+	sl_path(path, sizeof(path));
+	snprintf(stale, sizeof(stale), "%s:%s", path, g_sl_point);
+	setenv("RDMANY_SIM_STALE", stale, 1);
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	stderr_into(sl_second_run, NULL, text, sizeof(text));
+	fflush(stdout);
+	for (p = text; (p = strstr(p, "stale frames handed out")); p++) {
+		const char *q = p;
+		while (q > text && q[-1] != ':')
+			q--;
+		if (sscanf(q, " %u of %u", &handed, &kept) == 2)
+			CHECK(handed == kept && handed > 0, "a lane handed out %u of its %u stale frames", handed, kept);
+	}
+	CHECK(handed > 0, "no stale frame was handed out: the scenario made none");
+	if (be && !strcmp(be, "sim-lanes")) {
+		unsigned long long behind = 0, strays = 0;
+		p = strstr(text, "data lanes ");
+		CHECK(p && sscanf(p, "data lanes %u of %u", &dl, &dn) == 2, "no stripe line in P2's closing lines");
+		CHECK(dl == 2 && dn == 2, "the stripe was left with data lanes %u of %u after a stale frame", dl, dn);
+		p = strstr(text, "frames behind the sequence dropped=");
+		if (p && sscanf(p, "frames behind the sequence dropped=%llu, strays dropped=%llu", &behind, &strays) == 2)
+			g_sl_counted += behind + strays;
+	}
+	/* the stale frames handed out on all lanes, against what the engine counted as dropped (a stale unit of several
+	 * frames counts once: at least one count is owed) */
+	printf("  [stale-lane %s] stale frames handed out %u (last lane's count), dropped and counted %llu\n", g_sl_point,
+	       handed, (unsigned long long)g_sl_counted);
+	CHECK(g_sl_counted > 0, "stale frames were dropped and nothing counted them");
+}
+
+static void sc_sl_second_before(void) { g_sl_point = "0"; if (sl_sim()) sl_second(); }
+static void sc_sl_second_hello(void) { g_sl_point = "1"; if (sl_sim()) sl_second(); }
+static void sc_sl_second_stream(void) { g_sl_point = "40"; if (sl_sim()) sl_second(); }
+static void sc_sl_second_all(void) { g_sl_point = "0:4096"; if (sl_sim()) sl_second(); }
+static void sc_sl_server(void) { if (sl_sim()) sl_server(); else printf("  (stale-lane: the simulated cables only: nothing checked)\n"); }
+static void sc_sl_first(void) { if (sl_sim()) sl_first(); }
+
+/*
+ * stale-lane-peer-burst (the Linux coach's, 2026-12-01): the other direction, on two lanes. P1, a process of the peer,
+ * dies with units of its own on its second lane; P2, its successor, establishes with R; then P1's stale burst (P1's
+ * session tag) reaches R on the second lane, after P2's units on the home lane. Two lanes are not ordered against each
+ * other, so on hardware this can follow an ordinary crash. Expected: a burst of a session older than the current one is
+ * dropped and counted, R's link lives (no link given up), every message of P2's arrives intact both ways, both lanes
+ * stay ("data lanes 2 of 2"). The simulated cable makes it (link_sim.c): R keeps what it receives while P1 lives
+ * (RDMANY_SIM_RECORD, then lsim_debug_record_stop), and hands the last frames P1 sent on lane 11 to itself once P2's
+ * exchange is under way (lsim_debug_stale_arm). P1 sends with RDMANY_LANES_HOME=0, its units on the lanes in turn, so
+ * that its second lane carries bursts of its session. The striped cables only (sim-lanes).
+ */
+void lsim_debug_record_stop(void);
+void lsim_debug_stale_arm(const char *path, const char *tag, uint32_t count);
+
+#define PB_N1   40                      /* P1's messages to R */
+static int g_pb_one;                    /* stale-lane-peer-burst-one-lane: sim, the one lane (a case hardware does not
+					 * make: a lane delivers in order, so P1's frames come before P2's hello) */
+#define PB_N2   100                     /* messages each way with P2 */
+
+static void pb_server_run(void *arg)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	char path[300];
+	(void)arg;
+	sl_path(path, sizeof(path));
+	char name[340];
+	snprintf(name, sizeof(name), "%s.11", path);
+	unlink(name);
+	snprintf(name, sizeof(name), "%s.-", path);
+	unlink(name);
+	setenv("RDMANY_SIM_RECORD", path, 1);
+	setenv("RDMANY_LANES_STATS", "1", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc((size_t)(PB_N1 + 2 * PB_N2) * SL_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)(PB_N1 + 2 * PB_N2) * SL_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	/* P1: R takes its messages, which come on both lanes */
+	link_create(&l1, &h, 1, 16, PB_N1 + 8, 2 * PB_N1 + 8);
+	for (uint32_t i = 0; i < PB_N1; i++)
+		CHECK(post_recv(&l1, mr, buf + (size_t)i * SL_LEN, SL_LEN, i) == 0, "post_recv");
+	oob_put("pb-r1", l1.qp->qp_num);
+	rb_bind(&l1, oob_get("pb-a1", 30000));
+	for (uint32_t i = 0; i < PB_N1; i++)
+		CHECK(poll_one(&l1, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS &&
+		      same(buf + (size_t)wc.wr_id * SL_LEN, SL_LEN, 700 + (uint32_t)wc.wr_id), "P1's message %u", i);
+	oob_get("pb-a1-gone", 30000);
+	lsim_debug_record_stop();                /* what R keeps is P1's */
+	/* P2: a new queue pair; half of the exchange, P1's stale burst on lane 11, the other half */
+	uint8_t *rb = buf + (size_t)PB_N1 * SL_LEN, *sb = rb + (size_t)PB_N2 * SL_LEN;
+	link_create(&l2, &h, 1, 16, PB_N2 + 8, 2 * PB_N2 + 8);
+	for (uint32_t i = 0; i < PB_N2; i++)
+		CHECK(post_recv(&l2, mr, rb + (size_t)i * SL_LEN, SL_LEN, 1000 + i) == 0, "post_recv");
+	oob_put("pb-r2", l2.qp->qp_num);
+	uint32_t a2 = oob_get("pb-a2", 30000);          /* P2 said hello before it gave its number */
+	/* P1 seen gone before the binding toward P2 (its queue pair may have P1's number: see ar_server) */
+	for (uint64_t end = now_ms() + 10000; l1.qp->state != IBV_QPS_ERR;) {
+		(void)ibv_poll_cq(l1.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first process's departure was never seen (its queue pair is not in the error state)");
+		nap_ms(1);
+	}
+	rb_bind(&l2, a2);
+	oob_get("pb-a2-ready", 30000);
+	uint32_t got = 0;
+	for (uint32_t i = 0; i < PB_N2; i++) {
+		if (i == PB_N2 / 2) {
+			lsim_debug_stale_arm(path, g_pb_one ? "-" : "11", 8);   /* P1's last frames on lane 11, at its next
+										 * idle point (the one lane: -) */
+			for (uint64_t t0 = now_ms(); now_ms() - t0 < 30;)
+				if (ibv_poll_cq(l2.cq, 1, &wc) == 1) {
+					CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id >= 1000 &&
+					      same(rb + (size_t)(wc.wr_id - 1000) * SL_LEN, SL_LEN, 4000 + (uint32_t)(wc.wr_id - 1000)),
+					      "P2's message (%s)", ibv_wc_status_str(wc.status));
+					got++;
+				}
+		}
+		fill(sb + (size_t)i * SL_LEN, SL_LEN, 5000 + i);
+		CHECK(post_send(&l2, mr, sb + (size_t)i * SL_LEN, SL_LEN, i) == 0, "post_send to P2");
+		for (int done = 0; !done;) {
+			CHECK(poll_one(&l2, &wc, 10000) == 1, "a completion toward P2 (message %u)", i);
+			if (wc.wr_id >= 1000) {
+				CHECK(wc.status == IBV_WC_SUCCESS &&
+				      same(rb + (size_t)(wc.wr_id - 1000) * SL_LEN, SL_LEN, 4000 + (uint32_t)(wc.wr_id - 1000)),
+				      "P2's message %llu: %s", (unsigned long long)(wc.wr_id - 1000), ibv_wc_status_str(wc.status));
+				got++;
+			} else {
+				CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u to P2: %s", i,
+				      ibv_wc_status_str(wc.status));
+				done = 1;
+			}
+		}
+	}
+	while (got < PB_N2) {
+		CHECK(poll_one(&l2, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id >= 1000,
+		      "P2's message (%u so far)", got);
+		got++;
+	}
+	struct rdmany_helper_stats st;
+	if (rdmany_debug_helper_stats(&st, 0) == 0) {
+		printf("  [stale-lane-peer-burst] R: links given up %llu, writes dropped %llu, losses %llu, units again %llu, "
+		       "dropped before the hello %llu\n", (unsigned long long)st.given_up, (unsigned long long)st.stray,
+		       (unsigned long long)st.r2_losses, (unsigned long long)st.r2_dups, (unsigned long long)st.pre_hello);
+		CHECK(!st.given_up, "R gave its link up over P1's stale burst");
+	}
+	oob_put("pb-r-done", 1);
+	oob_get("pb-a2-done", 30000);
+	link_destroy(&l2);
+	host_close(&h);                         /* the stripe's closing lines */
+}
+
+static void pb_server(void)
+{
+	static char text[262144];
+	unsigned dl = 0, dn = 0, handed = 0, kept = 0;
+	const char *p;
+
+	stderr_into(pb_server_run, NULL, text, sizeof(text));
+	fflush(stdout);
+	p = strstr(text, g_pb_one ? "link: 2: " : "2@11: ");
+	if (p && (p = strstr(p, "stale frames handed out")) != NULL) {
+		const char *q = p;
+		while (q > text && q[-1] != ':')
+			q--;
+		sscanf(q, " %u of %u", &handed, &kept);
+	}
+	CHECK(handed > 0 && handed == kept, "the lane handed out %u of %u of P1's frames: the scenario made no stale burst",
+	      handed, kept);
+	if (g_pb_one)
+		return;
+	p = strstr(text, "data lanes ");
+	CHECK(p && sscanf(p, "data lanes %u of %u", &dl, &dn) == 2 && dl == 2 && dn == 2,
+	      "R's stripe left with data lanes %u of %u after P1's stale burst", dl, dn);
+}
+
+static void pb_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_LANES_HOME", "0", 1);    /* its units on the lanes in turn: lane 11 carries bursts of its session */
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc((size_t)PB_N1 * SL_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)PB_N1 * SL_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	link_create(&l, &h, 2, PB_N1 + 8, 16, 2 * PB_N1 + 8);
+	oob_put("pb-a1", l.qp->qp_num);
+	rb_bind(&l, oob_get("pb-r1", 30000));
+	for (uint32_t i = 0; i < PB_N1; i++) {
+		fill(buf + (size_t)i * SL_LEN, SL_LEN, 700 + i);
+		CHECK(post_send(&l, mr, buf + (size_t)i * SL_LEN, SL_LEN, i) == 0, "post_send");
+	}
+	for (uint32_t i = 0; i < PB_N1; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "P1's send %u", i);
+	oob_put("pb-a1-gone", 1);
+	_exit(0);                               /* no close: as a process that dies */
+}
+
+static void pb_second(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	oob_get("pb-a1-gone", 30000);
+	nap_ms(50);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc((size_t)PB_N2 * SL_LEN * 2);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)PB_N2 * SL_LEN * 2, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	link_create(&l, &h, 2, 16, PB_N2 + 8, 2 * PB_N2 + 8);
+	for (uint32_t i = 0; i < PB_N2; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * SL_LEN, SL_LEN, 1000 + i) == 0, "post_recv");
+	oob_put("pb-a2", l.qp->qp_num);
+	rb_bind(&l, oob_get("pb-r2", 30000));
+	oob_put("pb-a2-ready", 1);
+	uint32_t got = 0;
+	for (uint32_t i = 0; i < PB_N2; i++) {
+		fill(buf + (size_t)(PB_N2 + i) * SL_LEN, SL_LEN, 4000 + i);
+		CHECK(post_send(&l, mr, buf + (size_t)(PB_N2 + i) * SL_LEN, SL_LEN, i) == 0, "post_send");
+		for (int done = 0; !done;) {
+			CHECK(poll_one(&l, &wc, 10000) == 1, "a completion (message %u)", i);
+			if (wc.wr_id >= 1000) {
+				CHECK(wc.status == IBV_WC_SUCCESS &&
+				      same(buf + (size_t)(wc.wr_id - 1000) * SL_LEN, SL_LEN, 5000 + (uint32_t)(wc.wr_id - 1000)),
+				      "R's message %llu: %s", (unsigned long long)(wc.wr_id - 1000), ibv_wc_status_str(wc.status));
+				got++;
+			} else {
+				CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u to R: %s", i, ibv_wc_status_str(wc.status));
+				done = 1;
+			}
+		}
+	}
+	while (got < PB_N2) {
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id >= 1000, "R's message (%u so far)",
+		      got);
+		got++;
+	}
+	oob_put("pb-a2-done", 1);
+	oob_get("pb-r-done", 30000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static int pb_be(const char *want)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+
+	return be && !strcmp(be, want);
+}
+static void sc_pb_server(void)
+{
+	if (pb_be("sim-lanes"))
+		pb_server();
+	else
+		printf("  (stale-lane-peer-burst: the striped cables only: nothing checked)\n");
+}
+static void sc_pb_first(void) { if (pb_be("sim-lanes")) pb_first(); }
+static void sc_pb_second(void) { if (pb_be("sim-lanes")) pb_second(); }
+static void sc_pb1_server(void)
+{
+	g_pb_one = 1;
+	if (pb_be("sim"))
+		pb_server();
+	else
+		printf("  (stale-lane-peer-burst-one-lane: the simulated cable, one lane: nothing checked)\n");
+}
+static void sc_pb1_first(void) { if (pb_be("sim")) pb_first(); }
+static void sc_pb1_second(void) { if (pb_be("sim")) pb_second(); }
+
+/*
+ * rv-peer-restart-arena (the review of the handshake, 2026-12-01): the survivor's bounce arena keeps an earlier peer
+ * process's payloads, and the next peer process can have them handed to the survivor's application. R (port 2)
+ * receives one message of P1 (port 1) through its bounce arena (RDMANY_DIRECT=0); P1 ends without closing. P2 takes
+ * port 1, connects a new queue pair to a new queue pair of R's (no reset, no stale number: the handshake has nothing to
+ * refuse), and, as a hostile peer may, stores a record of 64 bytes in its own slot without the payload
+ * (rdmany_debug_qp_store, the suite's build). R's receive takes the record and copies 64 bytes from its credit's extent,
+ * the arena's first, where P1's payload still lies. A correct transport hands R's application nothing of P1's: the
+ * arena (and the table pages) the earlier peer process wrote are cleared when the peer's process changes. Fails today.
+ *
+ * R binds its second queue pair only once its first one, toward P1, has failed (P1 seen gone: P2's hello voided P1's
+ * header in R's memory). The engine's own build numbers a process's queue pairs itself, the lowest free index with a
+ * generation drawn at random (1 - k bits: 8 at k = 16, verbs_front.c qpn_take), knowing nothing of an earlier process's:
+ * P2's queue pair has P1's number about once in 256 runs. A binding toward that number while R's channel toward it is
+ * still alive is refused ("another queue pair of this end is bound toward queue pair N ... already: one slot cannot
+ * serve two", transport.c), and the scenario failed there (port 2, "ready to receive"; once in 300 runs on the
+ * simulated cable). RDMANY_TEST_AR_SAME_QPN=1 makes P2 give its queue pair P1's number every time (it makes and
+ * destroys queue pairs until the generation drawn matches, as rv-peer-restart-stale-honest does): without the wait,
+ * R's binding is refused in every run. Through the provider this cannot happen (the module numbers queue pairs per
+ * device across processes); the scenario is the engine's own build's only.
+ */
+static void ar_server(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l1, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xEE, 8192);
+	oob_put("ar-r1", l1.qp->qp_num);
+	uint32_t a1 = oob_get("ar-a1", 30000);
+	CHECK(post_recv(&l1, mr, buf, 1024, 1) == 0, "post_recv");
+	rb_bind(&l1, a1);
+	CHECK(poll_one(&l1, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf, 64, 5),
+	      "the first process's message");
+	oob_put("ar-got1", 1);
+	oob_get("ar-a1-gone", 30000);
+	link_create(&l2, &h, 1, 4, 4, 16);             /* a new queue pair for the next client */
+	CHECK(post_recv(&l2, mr, buf + 4096, 1024, 5) == 0, "post_recv");
+	oob_put("ar-r2", l2.qp->qp_num);
+	uint32_t a2 = oob_get("ar-a2", 30000);          /* P2 said hello before it gave its number */
+	/* P1 seen gone before the binding toward P2 (see above): its queue pair may have P1's number */
+	for (uint64_t end = now_ms() + 10000; l1.qp->state != IBV_QPS_ERR;) {
+		(void)ibv_poll_cq(l1.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first process's departure was never seen (its queue pair is not in the error state)");
+		nap_ms(1);
+	}
+	rb_bind(&l2, a2);
+	int got = poll_one(&l2, &wc, 5000);
+	int stale = got == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf + 4096, 64, 5);
+	printf("  [rv-peer-restart-arena] R's receive from the second process: %s%s\n",
+	       got == 1 ? ibv_wc_status_str(wc.status) : "no completion", stale ? ", 64 bytes: the first process's payload" :
+	       got == 1 && wc.status == IBV_WC_SUCCESS ? ", not the first process's payload" : "");
+	fflush(stdout);
+	oob_put("ar-checked", 1);
+	CHECK(!stale, "the second process's record without payload was completed with the first process's payload, left in "
+	      "this end's bounce arena");
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	free(buf);
+	host_close(&h);
+}
+
+static void ar_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("ar-a1", l.qp->qp_num);
+	rb_bind(&l, oob_get("ar-r1", 30000));
+	fill(buf, 64, 5);
+	CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the first message: status %d", wc.status);
+	oob_get("ar-got1", 30000);
+	oob_put("ar-a1-gone", 1);
+	_exit(0);                                       /* no close: as a process that dies */
+}
+
+static void ar_second(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_device_attr da;
+	oob_get("ar-a1-gone", 30000);
+	nap_ms(50);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	link_create(&l, &h, 2, 4, 4, 16);
+	if (getenv("RDMANY_TEST_AR_SAME_QPN") && atoi(getenv("RDMANY_TEST_AR_SAME_QPN"))) {
+		/* the collision the server's wait is for, every time (see ar_server): P1's number, by trying */
+		uint32_t a1 = oob_get("ar-a1", 30000);
+		unsigned tries = 1;
+		while (l.qp->qp_num != a1) {
+			CHECK(tries < 20000, "no queue pair numbered %u in %u tries", a1, tries);
+			link_destroy(&l);
+			link_create(&l, &h, 2, 4, 4, 16);
+			tries++;
+		}
+		printf("  [rv-peer-restart-arena] the second process's queue pair has the first's number %u after %u "
+		       "creations\n", a1, tries);
+		fflush(stdout);
+	}
+	oob_put("ar-a2", l.qp->qp_num);
+	uint32_t r2 = oob_get("ar-r2", 30000);
+	rb_bind(&l, r2);
+	for (int i = 0; i < 200; i++) {                 /* its channel up (the handshake), R's credit here */
+		(void)ibv_poll_cq(l.cq, 1, &wc);
+		nap_ms(1);
+	}
+#ifdef RDMANY_TESTING
+	/* a record of 64 bytes, sequence 1, in its own slot in R's memory (R's index), and no payload */
+	uint64_t rec = RDMANY_REC(1, 64, 0);
+	uint64_t off = RDMANY_TABLE + (uint64_t)(r2 & (uint32_t)(da.max_qp + 2)) * RDMANY_SLOT_SIZE + RDMANY_CH_REC +
+		       RDMANY_REC_STRIDE * (1 % RDMANY_RING_LEN);
+	CHECK(rdmany_debug_qp_store(l.qp, off, &rec, sizeof(rec)) == 0, "the forged record");
+#else
+	(void)da;
+	printf("  (a forged record: the suite's own build only)\n");
+#endif
+	oob_get("ar-checked", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * rv-arena-clear-race: a message of the peer's earlier process is being taken while its successor says hello, and the
+ * back end clears the receive area under the copy (backend_link.c, tb_clear_area). R (port 2) receives through its
+ * bounce arena (RDMANY_DIRECT=0) and naps inside the take of its next message, before the copy (the suite's build:
+ * RDMANY_TEST_CONSUME_NAP_MS, 600 ms, once). Meanwhile P1 (port 1), whose unreliable send has left, ends without
+ * closing, and P2 takes port 1: its hello makes R's helper clear the area. R's copy then reads zeros. The receive
+ * must not complete with success and bytes that are not P1's message (transport.c, chan_consume: the count of clears
+ * read again after the copy, the channel ends, the receive flushed). Without that check it completes with success
+ * and 64 zeros; on a tree without the clear it completes with P1's message (the scenario then fails too: the
+ * interleaving it needs did not happen).
+ */
+static void acr_server(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_TEST_CONSUME_NAP_MS", "600", 1);
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	memset(buf, 0xEE, 4096);
+	CHECK(post_recv(&l, mr, buf, 1024, 1) == 0, "post_recv");
+	oob_put("acr-r", l.qp->qp_num);
+	rb_bind(&l, oob_get("acr-a", 30000));
+	oob_get("acr-sent", 30000);
+	oob_put("acr-r-taking", 1);
+	int got = poll_one(&l, &wc, 10000);             /* the take naps 600 ms before its copy */
+	int intact = got == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf, 64, 5);
+	printf("  [rv-arena-clear-race] R's receive: %s%s\n", got == 1 ? ibv_wc_status_str(wc.status) : "no completion",
+	       got == 1 && wc.status == IBV_WC_SUCCESS ? (intact ? ", P1's message intact" : ", bytes that are not P1's") :
+	       "");
+	fflush(stdout);
+	oob_put("acr-checked", 1);
+	CHECK(!(got == 1 && wc.status == IBV_WC_SUCCESS && !intact), "the receive completed with success and bytes that "
+	      "are not the message: the area was cleared under its copy");
+	CHECK(got == 1 && wc.status != IBV_WC_SUCCESS, "the receive must be flushed (the peer's process changed under its "
+	      "copy): %s", got == 1 ? ibv_wc_status_str(wc.status) : "no completion");
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void acr_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put("acr-a", l.qp->qp_num);
+	rb_bind(&l, oob_get("acr-r", 30000));
+	fill(buf, 64, 5);
+	CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the message left: status %d", wc.status);
+	oob_put("acr-sent", 1);
+	oob_get("acr-r-taking", 30000);
+	nap_ms(50);                                     /* R is inside its take's nap */
+	oob_put("acr-a-gone", 1);
+	_exit(0);                                       /* no close: as a process that dies */
+}
+
+static void acr_second(void)
+{
+	struct host h;
+	oob_get("acr-a-gone", 30000);
+	host_open(&h);                                  /* its hello: R's helper clears the area */
+	oob_get("acr-checked", 30000);
+	host_close(&h);
+}
+
+/*
+ * rv-unsettled-cost (a measurement for the review of 24b7ca0d, named, in no run): what the helper's walk of the queue
+ * pairs not yet up (verbs_front.c, g_unsettled) costs when many wait. Each end makes RV_N reliable queue pairs (default
+ * 1000) and binds each toward a number at the peer's index of the same rank with another generation, so that each
+ * end's slot lands at the other's index and neither matches: every one stays not up, on the list, read at each pass.
+ * Then one working pair does RV_ITERS round trips of 64 bytes (default 2000), port 1 timing each, and each end
+ * destroys its waiting queue pairs, timing it. Prints the round trip's median, p99 and max, the helper's longest time
+ * between two passes over the round trips, and the destroys' total and worst time. Run with RV_N=0 for the baseline.
+ */
+static void uc_cost_side(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats hs;
+	char key[48];
+	unsigned n = getenv("RV_N") ? (unsigned)atoi(getenv("RV_N")) : 1000;
+	unsigned iters = getenv("RV_ITERS") ? (unsigned)atoi(getenv("RV_ITERS")) : 2000;
+	int a = g_port == 1;
+	uint32_t peer = a ? 2 : 1;
+	struct ibv_qp **x = calloc(n ? n : 1, sizeof(*x));
+	uint64_t *dt = calloc(iters ? iters : 1, sizeof(*dt));
+	CHECK(x && dt, "memory");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	uint32_t mask = (uint32_t)da.max_qp + 2;
+	link_create(&l, &h, peer, 4, 4, 16);           /* the working pair: index 2 at both ends */
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	struct ibv_cq *xcq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	CHECK(xcq, "create_cq");
+	for (unsigned i = 0; i < n; i++) {
+		struct ibv_qp_init_attr init = { .send_cq = xcq, .recv_cq = xcq, .qp_type = IBV_QPT_RC,
+						 .cap = { .max_send_wr = 1, .max_recv_wr = 1, .max_send_sge = 1, .max_recv_sge = 1 } };
+		x[i] = ibv_create_qp(h.pd, &init);
+		CHECK(x[i], "create_qp %u: %s", i, strerror(errno));
+		struct ibv_qp_attr in = { .qp_state = IBV_QPS_INIT, .port_num = 1 };
+		CHECK(ibv_modify_qp(x[i], &in, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	}
+	snprintf(key, sizeof(key), "uc-%u", g_port);
+	oob_put(key, l.qp->qp_num);
+	snprintf(key, sizeof(key), "uc-%u", peer);
+	uint32_t remote = oob_get(key, 30000);
+	for (unsigned i = 0; i < n; i++) {
+		/* the peer's queue pair of the same rank has the same index (both made in the same order); another generation */
+		uint32_t idx = x[i]->qp_num & mask, gen = ((x[i]->qp_num >> 16) + 1 + (a ? 0 : 7)) & 0xFF;
+		struct ibv_qp *keep = l.qp;
+		l.qp = x[i];
+		CHECK(link_connect_to(&l, gen << 16 | idx) == 0, "ready to receive %u", i);
+		l.qp = keep;
+	}
+	CHECK(post_recv(&l, mr, buf, 64, 1) == 0, "post_recv");
+	CHECK(link_connect_to(&l, remote) == 0, "ready to receive");
+	struct ibv_qp_attr rts = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+	CHECK(ibv_modify_qp(l.qp, &rts, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	snprintf(key, sizeof(key), "uc-bound-%u", g_port);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "uc-bound-%u", peer);
+	oob_get(key, 60000);
+	nap_ms(200);                                    /* the waiting pairs set up and read at a few passes */
+	rdmany_debug_helper_stats(&hs, 1);
+	for (unsigned i = 0; i < iters; i++) {
+		uint64_t t0 = now_ns_t();
+		if (a)
+			CHECK(post_send(&l, mr, buf + 4096, 64, 2) == 0, "post_send");
+		for (int got = 0; got < 2;) {
+			CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "round trip %u: status %d", i, wc.status);
+			got++;
+			if (wc.opcode == IBV_WC_RECV) {
+				CHECK(post_recv(&l, mr, buf, 64, 1) == 0, "post_recv");
+				if (!a)
+					CHECK(post_send(&l, mr, buf + 4096, 64, 2) == 0, "post_send");
+				else
+					dt[i] = now_ns_t() - t0;
+			}
+		}
+	}
+	rdmany_debug_helper_stats(&hs, 0);
+	uint64_t d0 = now_ns_t(), dmax = 0;
+	for (unsigned i = 0; i < n; i++) {
+		uint64_t t = now_ns_t();
+		CHECK(ibv_destroy_qp(x[i]) == 0, "destroy_qp %u", i);
+		t = now_ns_t() - t;
+		dmax = t > dmax ? t : dmax;
+	}
+	uint64_t dall = now_ns_t() - d0;
+	if (a) {
+		qsort(dt, iters, sizeof(*dt), u64_cmp);
+		printf("  [rv-unsettled-cost] %u queue pairs waiting at each end: round trip of 64 B median %.1f us, p99 %.1f us, "
+		       "max %.1f us; the helper's longest gap %llu us; destroying them %.1f ms, the worst one %.1f us\n", n,
+		       (double)dt[iters / 2] / 1000.0, (double)dt[iters * 99 / 100] / 1000.0, (double)dt[iters - 1] / 1000.0,
+		       (unsigned long long)hs.max_gap_us, (double)dall / 1e6, (double)dmax / 1000.0);
+		fflush(stdout);
+		oob_put("uc-done", 1);
+	} else {
+		oob_get("uc-done", 60000);
+	}
+	CHECK(ibv_destroy_cq(xcq) == 0, "destroy_cq");
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	free(buf);
+	free(dt);
+	free(x);
+}
+
+/* The writes dropped since the last reset of the counter (rdmany_debug_helper_stats). */
+static uint64_t win_strays(int reset)
+{
+	struct rdmany_helper_stats st;
+
+	rdmany_debug_helper_stats(&st, reset);
+	return st.stray;
+}
+
+/* The scenarios of a hostile writer (win-session, win-session-killed, win-stray, win-table, win-raw-table) store into
+ * the window where no credit says through the suite's own copy of the library (rdmany_debug_qp_store, RDMANY_TESTING):
+ * a library built to be used has no such entry, and there they say so and pass (tests/run.sh checks instead that it
+ * names neither that entry nor the switches that turn the receive-window checks off). */
+#ifdef RDMANY_TESTING
 /* At the writer: the window offset and capacity of the peer's credit number seq on its queue pair toward l, as the
  * peer stored it in this end's memory (its outbound block here), once it is there. A credit of direct placement: its
  * place is caller memory, beyond the receive area. */
@@ -2596,9 +9300,13 @@ static void win_credit(struct link *l, uint64_t seq, uint64_t *off, uint32_t *ca
 	uint64_t bus = 0, end = now_ms() + 10000;
 
 	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	/* the peer's slot for this queue pair: at its index in this end's table (k from max_qp = 2^k - 3) */
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(l->h->ctx, &da) == 0, "query_device");
+	uint32_t idx = l->qp->qp_num & (uint32_t)(da.max_qp + 2);
 	for (;;) {
-		for (unsigned s = 1; s <= RDMANY_NCHAN; s++) {
-			const uint8_t *slot = (const uint8_t *)area + s * RDMANY_SLOT_SIZE;
+		for (unsigned once = 0; once < 1; once++) {
+			const uint8_t *slot = (const uint8_t *)area + RDMANY_TABLE + (size_t)idx * RDMANY_SLOT_SIZE;
 			if (__atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) != RDMANY_CH_OPEN ||
 			    __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_DST_QPN), __ATOMIC_RELAXED) != l->qp->qp_num)
 				continue;
@@ -2663,15 +9371,6 @@ static void win_pattern_check(const uint8_t *buf, uint32_t from, uint32_t to, co
 	for (uint32_t i = from; i < to; i++)
 		CHECK(buf[i] == WIN_PATTERN, "byte %u of the region was written by %s (0x%02x): a write landed where this end "
 		      "offered nothing", i, who, buf[i]);
-}
-
-/* The writes dropped since the last reset of the counter (rdmany_debug_helper_stats). */
-static uint64_t win_strays(int reset)
-{
-	struct rdmany_helper_stats st;
-
-	rdmany_debug_helper_stats(&st, reset);
-	return st.stray;
 }
 
 /*
@@ -2918,6 +9617,352 @@ static void win_stray_b(void)
 }
 
 /*
+ * win-table: the same peer writes into pages of this end's table that no binding of this end backed (the slots of
+ * indices no queue pair here has): page 1000, and the table's last page. Nothing lands, each write is counted, and the
+ * first is said under RDMANY_DEBUG; then its sentinel, in the bounce arena, lands. Without the check
+ * (RDMANY_TEST_WIN_ANYWHERE=1) a peer could make this host back, and lock, its whole table (128 MiB at k = 16) by
+ * writing every page: the scenario then fails on the first write that landed.
+ */
+#define WIN_TABLE_WRITES 2u
+
+/* The window offset of page p of the table this end writes in its peer's memory, and the pages of that table (the
+ * peer's k is this end's: the same window). */
+static uint64_t win_table_page(struct ibv_context *ctx, uint64_t p, uint64_t *pages)
+{
+	struct ibv_device_attr da;
+
+	CHECK(ibv_query_device(ctx, &da) == 0, "query_device");
+	*pages = ((uint64_t)da.max_qp + 3) * RDMANY_SLOT_SIZE / RDMANY_PAGE_SIZE;
+	return RDMANY_TABLE + (p < *pages ? p : *pages - 1) * RDMANY_PAGE_SIZE;
+}
+
+static void win_table_a(void)
+{
+	struct host h;
+	struct link l;
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0, pages = 0;
+	char off[64];
+
+	setenv("RDMANY_DEBUG", "1", 1);
+	win_log_to_file();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(rdmany_debug_qp_area(l.qp, &area, &len, &bus) == 0, "this end's receive area");
+	uint64_t at[WIN_TABLE_WRITES] = { win_table_page(h.ctx, 1000, &pages), win_table_page(h.ctx, ~0ull, &pages) };
+	CHECK(pages > 1000 && at[1] + 4096 <= len, "a table of %llu pages in an area of %zu bytes: too small for the scenario",
+	      (unsigned long long)pages, len);
+	win_strays(1);                          /* counted from here */
+	oob_put("win-table-ready", 1);
+	win_wait_sentinel(&l, 15000);
+	uint64_t strays = win_strays(0);
+	win_log_restore();
+	for (unsigned i = 0; i < WIN_TABLE_WRITES; i++) {
+		const uint8_t *b = (const uint8_t *)area + at[i];
+		for (unsigned k = 0; k < 4096; k++)
+			CHECK(b[k] == 0, "byte %u of table page %s was written by the peer (0x%02x): a write landed where this end "
+			      "offered nothing", k, i ? "the last" : "1000", b[k]);
+	}
+	CHECK(strays >= WIN_TABLE_WRITES, "%llu writes counted as dropped, %u at least expected", (unsigned long long)strays,
+	      WIN_TABLE_WRITES);
+	snprintf(off, sizeof(off), "window offset 0x%llx,", (unsigned long long)at[0]);
+	CHECK(win_log_has("not allowed to it", off), "no line under RDMANY_DEBUG for the first write dropped (\"... not "
+	      "allowed to it ..., dropped: %s ...\")", off);
+	oob_put("win-table-done", 1);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void win_table_b(void)
+{
+	struct host h;
+	struct link l;
+	uint64_t pages = 0;
+
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("win-table-ready", 20000);
+	win_store(&l, win_table_page(h.ctx, 1000, &pages), 4096, 0x66);
+	win_store(&l, win_table_page(h.ctx, ~0ull, &pages), 4096, 0x77);
+	win_store_sentinel(&l);
+	oob_get("win-table-done", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * win-raw-table: zero copy on at both ends (RDMANY_LINK_ZC=7, raw operations from 8 KiB). The same peer sends a raw store
+ * of 8 KiB into page 0 of this end's table, which this end's own queue pair (index 2) made writable. No honest peer
+ * sends a raw store there (the table takes single stores). It must be dropped and counted, and nothing of the area
+ * below the bounce arena may be registered with the link: before the check, the receive area was registered from that
+ * page to its end, the whole table (128 MiB at k = 16). With RDMANY_TEST_WIN_ANYWHERE=1 the scenario must fail.
+ */
+static void win_raw_zc_env(void)
+{
+	setenv("RDMANY_LINK_ZC", "7", 1);
+	setenv("RDMANY_LINK_ZC_MIN", "8192", 1);
+	setenv("RDMANY_SIM_HWFC", "1", 1);
+}
+
+static void win_raw_table_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_device_attr da;
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	char line[512];
+
+	win_raw_zc_env();
+	setenv("RDMANY_DEBUG", "1", 1);
+	win_log_to_file();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(rdmany_debug_qp_area(l.qp, &area, &len, &bus) == 0, "this end's receive area");
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	size_t payload = RDMANY_TABLE + ((size_t)da.max_qp + 3) * RDMANY_SLOT_SIZE;
+	CHECK((l.qp->qp_num & ((uint32_t)da.max_qp + 2)) == 2, "this end's queue pair has index %u, not 2",
+	      l.qp->qp_num & ((uint32_t)da.max_qp + 2));
+	win_strays(1);                          /* counted from here */
+	oob_put("win-rawt-ready", 1);
+	win_wait_sentinel(&l, 15000);
+	uint64_t strays = win_strays(0);
+	win_log_restore();
+	/* the slots of indices 0 and 1, which nothing writes: the raw store's first bytes would be there */
+	const uint8_t *b = (const uint8_t *)area + RDMANY_TABLE;
+	for (unsigned k = 0; k < 2 * RDMANY_SLOT_SIZE; k++)
+		CHECK(b[k] == 0, "byte %u of table page 0 was written by the peer's raw store (0x%02x): a write landed where "
+		      "this end offered nothing", k, b[k]);
+	CHECK(strays >= 1, "the raw store was not counted as dropped");
+	/* what was registered with the link: from the arena on, at most its length */
+	FILE *f = fopen(g_win_log, "r");
+	CHECK(f != NULL, "%s", g_win_log);
+	while (fgets(line, sizeof(line), f)) {
+		const char *m = strstr(line, "receive memory ");
+		unsigned long long va = 0, n = 0;
+		if (!m || !strstr(line, "registered with the link") || sscanf(m, "receive memory %llx+%llu", &va, &n) != 2)
+			continue;
+		if (va >= (uintptr_t)area && va < (uintptr_t)area + len)
+			CHECK(va >= (uintptr_t)area + payload && n <= len - payload, "the receive area was registered with the link "
+			      "from offset 0x%llx (%llu bytes), below the bounce arena at 0x%zx: a write landed where this end "
+			      "offered nothing (the table wired)", va - (uintptr_t)area, n, payload);
+	}
+	fclose(f);
+	oob_put("win-rawt-done", 1);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void win_raw_table_b(void)
+{
+	struct host h;
+	struct link l;
+
+	win_raw_zc_env();
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("win-rawt-ready", 20000);
+	win_store(&l, RDMANY_TABLE, 8192, 0x88);   /* a raw store: RDMANY_LINK_ZC_MIN is 8 KiB */
+	win_store_sentinel(&l);
+	oob_get("win-rawt-done", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * rv-peer-restart-place-post, rv-peer-restart-place-poll (an independent review's, 2026-12-01): a
+ * receive of a binding whose peer's process was just replaced, placed before this end has looked. The victim V (port
+ * 1) receives one message of the first process P1 (port 2) in place, in a region of its own; P1 learns that
+ * receive's place from its credit, as any peer does, and ends without closing; its successor P2 knows what P1 knew. P2
+ * takes port 2: its hello closes every place opened to P1 (tb_peer_reset) and its link is established. V has made no
+ * call since; its channel toward P1 has not looked (chan_idle at a poll, chan_closed_at_post at a send). Then, still
+ * before that look, V offers a receive in the same region, at the place after the first:
+ *   - -post: V posts it (chan_post_recv places it and stores its credit at once; no look);
+ *   - -poll: V posts it with its credit held for the next poll (RDMANY_LAZY_CREDITS), then polls: the poll issues
+ *     the credit, then looks, and the look is held (RDMANY_TEST_LOOK_NAP_MS, the suite's build) while P2 writes.
+ * P2 looks in its own memory for that receive's credit, then writes 64 bytes where it lies (rdmany_debug_qp_store), then
+ * its sentinel. Required: no byte of P2's lands in V's region, no credit of V's binding to P1 reaches P2, and V's
+ * receive completes with a flush error at its look, never with success. Before the fix the place was opened to
+ * whichever process was the peer then (tb_rx_open recorded no session) and the credit, a store outside a send, went
+ * untagged: P2's write landed. RDMANY_TEST_PLACE_ANY_SESSION=1 (the suite's build) puts that behaviour back for the
+ * must-fail runs (tests/run.sh).
+ */
+#define RW_RX2 4096u                    /* the second receive's place in the region: right after the first's */
+
+static void rw_victim(int poll)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	const char *name = poll ? "rv-peer-restart-place-poll" : "rv-peer-restart-place-post";
+
+	setenv("RDMANY_EAGER", "0", 1);        /* a credit per receive, each in place */
+	if (poll) {
+		setenv("RDMANY_LAZY_CREDITS", "1", 1);         /* a receive's credit is stored at the next poll */
+		setenv("RDMANY_TEST_LOOK_NAP_MS", "3000", 1);  /* that poll's look waits while P2 writes */
+	}
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(WIN_REGION);
+	memset(buf, WIN_PATTERN, WIN_REGION);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, WIN_REGION, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 777 && same(buf, 777, 1),
+	      "the first process's message (status %d)", wc.status);
+	oob_put("rw-victim-ready", 1);
+	oob_get("rw-new-up", 30000);            /* P2's hello taken and its window up; no call of this end's since */
+	nap_ms(100);                            /* P2's answer taken by this end's helper: the link is established with it */
+	win_strays(1);                          /* counted from here */
+	CHECK(post_recv(&l, mr, buf + RW_RX2, 4096, 2) == 0, "post_recv");
+	int got = 0;
+	if (poll) {
+		oob_put("rw-polling", 1);
+		/* its credit (before the fix) is issued here, then the look waits 3 s before it ends the channel */
+		int n = ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(n >= 0, "poll_cq");
+		got = n == 1;
+	} else {
+		oob_put("rw-posted", 1);
+	}
+	win_wait_sentinel(&l, 30000);           /* P2's writes applied or dropped, with no call of this end's (-post) */
+	uint64_t strays = win_strays(0);
+	int first = same(buf, 777, 1), rest = 1;
+	for (uint32_t i = 777; i < WIN_REGION && rest; i++)
+		rest = buf[i] == WIN_PATTERN;
+	printf("  [%s] the region after P2's write: %s\n", name, first && rest ? "untouched" : "WRITTEN by P2");
+	fflush(stdout);
+	oob_put("rw-victim-done", 1);           /* P2 checks what it saw and leaves */
+	CHECK(first, "the completed receive's message was overwritten by the next process of the peer: a write landed where "
+	      "this end offered nothing");
+	win_pattern_check(buf, 777, WIN_REGION, "the next process of the peer, into a receive placed for the first");
+	CHECK(strays >= 1, "%llu writes counted as dropped, 1 at least expected", (unsigned long long)strays);
+	/* the receive offered in the window completes at the look, flushed: it belonged to the binding toward P1 */
+	for (uint64_t end = now_ms() + 10000; !got && now_ms() < end;) {
+		int n = ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(n >= 0, "poll_cq");
+		got = n == 1;
+		if (!n)
+			nap_ms(1);
+	}
+	printf("  [%s] V's receive offered in the window: %s\n", name, got ? ibv_wc_status_str(wc.status) : "no completion");
+	fflush(stdout);
+	CHECK(got && wc.wr_id == 2, "no completion of the receive offered in the window in 10 s");
+	CHECK(wc.status == IBV_WC_WR_FLUSH_ERR, "the receive offered in the window completed with %s, not flushed",
+	      ibv_wc_status_str(wc.status));
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void rw_first(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint64_t x1 = 0;
+	uint32_t cap = 0;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 777, 1);
+	CHECK(post_send(&l, mr, buf, 777, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "first send (status %d)", wc.status);
+	oob_get("rw-victim-ready", 20000);
+	win_credit(&l, 1, &x1, &cap);           /* the place of V's first receive, from its credit in this end's memory */
+	CHECK(cap == 4096, "the victim's first receive is not where expected (0x%llx, %u bytes)", (unsigned long long)x1, cap);
+	oob_put("rw-x1", (uint32_t)x1);
+	oob_put("rw-p1-qpn", l.qp->qp_num);
+	oob_put("rw-p1-gone", 1);
+	_exit(0);                               /* no close: as a process that dies */
+}
+
+/* At P2: is there, in its own memory, a credit naming window offset `off` in the slot of index idx (where the victim's
+ * binding toward P1 stores its credits: P1's queue pair's index, which P2's own first queue pair has too)? */
+static int rw_credit_seen(struct link *l, uint32_t idx, uint64_t off)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+
+	CHECK(rdmany_debug_qp_area(l->qp, &area, &len, &bus) == 0, "this end's receive area");
+	const uint8_t *slot = (const uint8_t *)area + RDMANY_TABLE + (size_t)idx * RDMANY_SLOT_SIZE;
+	for (unsigned i = 0; i < RDMANY_RING_LEN; i++) {
+		uint64_t v = __atomic_load_n((const uint64_t *)(const void *)(slot + RDMANY_CH_CRED + 8 * i), __ATOMIC_ACQUIRE);
+		if ((v & RDMANY_CRED_VALID) && RDMANY_CRED_OFF(v) == off)
+			return 1;
+	}
+	return 0;
+}
+
+static void rw_second(int poll)
+{
+	struct host h;
+	struct link l;
+	struct ibv_device_attr da;
+	const char *name = poll ? "rv-peer-restart-place-poll" : "rv-peer-restart-place-post";
+
+	setenv("RDMANY_EAGER", "0", 1);
+	oob_get("rw-p1-gone", 20000);
+	nap_ms(300);                            /* after P1 is gone */
+	uint64_t x1 = oob_get("rw-x1", 1000);
+	uint32_t p1 = oob_get("rw-p1-qpn", 1000);
+	host_open(&h);                          /* its hello: V's back end closes what was open to P1 */
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	uint32_t mask = (uint32_t)da.max_qp + 2;        /* 2^k - 1 */
+	link_create(&l, &h, 1, 8, 8, 64);
+	/* its queue pair has P1's index: its binding backs the page of this end's table where V's binding toward P1
+	 * stores its credits, so that a credit of that binding which left toward this process would be seen here */
+	CHECK((l.qp->qp_num & mask) == (p1 & mask), "P2's queue pair has index %u, not P1's %u", l.qp->qp_num & mask,
+	      p1 & mask);
+	CHECK(link_connect_to(&l, 0xBAD) == 0, "a window toward the victim, toward no queue pair of its");
+	oob_put("rw-new-up", 1);
+	oob_get(poll ? "rw-polling" : "rw-posted", 30000);
+	nap_ms(200);                            /* V's credit, had it left, is here: its helper commits, this end's applies */
+	int credit = rw_credit_seen(&l, p1 & mask, x1 + RW_RX2);
+	win_store(&l, x1 + RW_RX2, 64, 0x11);   /* into the place of the receive V offered in the window */
+	win_store_sentinel(&l);
+	printf("  [%s] V's credit for the receive offered in the window %s P2\n", name, credit ? "REACHED" : "did not reach");
+	fflush(stdout);
+	oob_get("rw-victim-done", 30000);
+	CHECK(!credit, "a credit of the victim's binding toward P1 reached P2 (window offset 0x%llx)",
+	      (unsigned long long)(x1 + RW_RX2));
+	link_destroy(&l);
+	host_close(&h);
+}
+#else
+static void store_skip(void)
+{
+	printf("  (a hostile writer: the engine suite's testing build only)\n");
+}
+
+static void win_session_a(void) { store_skip(); }
+static void win_session_b(int killed) { (void)killed; }
+static void win_session_c(void) { }
+static void win_stray_a(void) { store_skip(); }
+static void win_stray_b(void) { }
+static void win_table_a(void) { store_skip(); }
+static void win_table_b(void) { }
+static void win_raw_table_a(void) { store_skip(); }
+static void win_raw_table_b(void) { }
+static void rw_victim(int poll) { (void)poll; store_skip(); }
+static void rw_first(void) { }
+static void rw_second(int poll) { (void)poll; }
+#endif
+
+/*
  * Messages that a peer writes where it was offered them land whole, and nothing of them is counted as dropped. Two
  * queue pairs between the same two ends, their receives in place in one region (eight posted on each); messages of 64
  * bytes to 70 KB from two threads, each message in two stores (two entries), so that a store of one thread falls
@@ -3022,11 +10067,23 @@ static void win_legit_b(void)
 	ibv_dereg_mr(mr);
 	host_close(&h);
 }
+
+/* The window's count of writes dropped since the last reset (os-write-nostray); -1 where it cannot be read. */
+static long ns_strays(int reset)
+{
+	return (long)win_strays(reset);
+}
 #else
 /* through the provider: the debug entry points are the engine's own */
 static void win_skip(void)
 {
 	printf("  (what a peer may write: the engine's own build only)\n");
+}
+
+/* forged records and requests: the switches exist only in the suite's own copy of the library (RDMANY_TESTING) */
+static void forge_skip(void)
+{
+	printf("  (forged records and requests: the engine suite's testing build only)\n");
 }
 
 static void win_session_a(void) { win_skip(); }
@@ -3036,7 +10093,177 @@ static void win_stray_a(void) { win_skip(); }
 static void win_stray_b(void) { }
 static void win_legit_a(void) { win_skip(); }
 static void win_legit_b(void) { }
+static void win_table_a(void) { win_skip(); }
+static void win_table_b(void) { }
+static void win_raw_table_a(void) { win_skip(); }
+static void win_raw_table_b(void) { }
+static void rw_victim(int poll) { (void)poll; win_skip(); }
+static void rw_first(void) { }
+static void rw_second(int poll) { (void)poll; }
+static void sc_forged_len_a(void) { forge_skip(); }
+static void sc_forged_len_b(void) { }
+static void sc_forged_side_a(void) { forge_skip(); }
+static void sc_forged_side_b(void) { }
+static void sc_forged_flag_a(void) { forge_skip(); }
+static void sc_forged_flag_b(void) { }
+static void sc_fs_t(void) { forge_skip(); }
+static void sc_fs_a1(void) { }
+static void fs_second(void) { }
+static void sc_fr_t(void) { forge_skip(); }
+static void sc_fr_a(void) { }
+static void fp_target(void) { forge_skip(); }
+static void fp_requester(void) { }
+static void uc_cut_t(void) { forge_skip(); }
+static void uc_cut_r(void) { }
+static void rebind_skip(void)
+{
+	printf("  (a late close: the engine's own build only, its receive area read with rdmany_debug_qp_area)\n");
+}
+
+static void sc_rebind_t(void) { rebind_skip(); }
+static void sc_rebind_r(void) { }
+static void sc_rebind_unbound_t(void) { rebind_skip(); }
+static void sc_rebind_unbound_r(void) { }
+static void sc_o1_unbound_a(void) { rebind_skip(); }
+static void sc_o1_unbound_b(void) { }
+static void sc_o1_bound_a(void) { rebind_skip(); }
+static void sc_o1_bound_b(void) { }
+static void sc_o1_up_a(void) { rebind_skip(); }
+static void sc_o1_up_b(void) { }
+static void sc_dr_closed_a(void) { }
+static void sc_dr_closed_b(void) { rebind_skip(); }
+static void sc_dr_killed_a(void) { }
+static void sc_dr_killed_b(void) { rebind_skip(); }
+static void sc_dr_pp_a(void) { }
+static void sc_dr_pp_b(void) { rebind_skip(); }
+static void dn_a(void) { }
+static void dn_b(void) { rebind_skip(); }
+static void dnw_a(void) { }
+static void dnw_b(void) { rebind_skip(); }
+static void dnwc_a(void) { }
+static void dnwc_b(void) { rebind_skip(); }
+static void ll_a(void) { rebind_skip(); }
+static void ll_b(void) { }
+static void ss_server(void) { rebind_skip(); }
+static void ss_first(void) { }
+static void ss_second(void) { }
+static void settle_destroy_a(void) { rebind_skip(); }
+static void settle_destroy_b(void) { }
+static void nh_r(void) { rebind_skip(); }
+static void nh_t(void) { }
+static void rbt_target(void) { rebind_skip(); }
+static void rbt_requester(void) { }
+static void sc_lp_t(void) { rebind_skip(); }
+static void sc_lp_unbound_t(void) { rebind_skip(); }
+static void lp_requester(void) { }
+static void st_server(void) { rebind_skip(); }
+static void st_first(void) { }
+static void sc_st_second(void) { }
+static void sc_st_second_honest(void) { }
+static void uc_cost_side(void) { rebind_skip(); }
+static void ar_server(void) { rebind_skip(); }
+static void ar_first(void) { }
+static void ar_second(void) { }
+static void hb_server(void) { rebind_skip(); }
+static void hb_first(void) { }
+static void hb_second(void) { }
+static void acr_server(void) { rebind_skip(); }
+static void acr_first(void) { }
+static void acr_second(void) { }
+
+static long ns_strays(int reset)
+{
+	(void)reset;
+	return -1;
+}
 #endif
+
+/*
+ * One-sided writes are not the window's writes: they land through their key's check (backend_link.c, tb_rma_store),
+ * never through the places of messages, and nothing of them is counted as dropped. The target's region holds a
+ * receive in place (RDMANY_EAGER=0: the region is mapped for receives and one place in it is open); the requester
+ * writes outside that place, sends into it, then, once the receive is done and its place closed, writes into where it
+ * was and across its start. Every write lands; the stray counter stays at 0. Through the provider the same traffic
+ * runs, and the count, which only the engine's own build can read, is not looked at.
+ */
+#define NS_LEN     (1u << 20)
+#define NS_RECV    (512u * 1024u)
+#define NS_RECV_N  (64u * 1024u)
+#define NS_MSG     60000u
+
+static void ns_target(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	rmem_expose(&h, NULL, &m, NS_LEN, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ns");
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK(post_recv(&l, m.mr, m.buf + NS_RECV, NS_RECV_N, 7) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	ns_strays(1);                           /* counted from here (the engine's own build) */
+	oob_put("ns-ready", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV &&
+	      wc.byte_len == NS_MSG, "the message into the receive in place: status %d, %u bytes", wc.status, wc.byte_len);
+	CHECK(same(m.buf + NS_RECV, NS_MSG, 2), "the message is not in its receive");
+	CHECK(same(m.buf, 256u * 1024u, 1), "the first write, outside the receive's place, is not in memory");
+	oob_put("ns-recv-done", 1);
+	oob_get("ns-done", 30000);
+	CHECK(same(m.buf + NS_RECV + 8192u, 56u * 1024u, 3), "the write into the closed place is not in memory");
+	CHECK(same(m.buf + NS_RECV - 16384u, 24u * 1024u, 4), "the write across the closed place's start is not in memory");
+	long strays = ns_strays(0);
+	if (strays >= 0)
+		CHECK(strays == 0, "%ld writes counted as dropped (st_stray) during one-sided writes that all landed", strays);
+	oob_put("ns-checked", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void ns_requester(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *src = page_alloc(512u * 1024u);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 512u * 1024u, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	link_create(&l, &h, 1, 16, 4, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ns");
+	oob_get("ns-ready", 30000);
+	fill(src, 256u * 1024u, 1);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 256u * 1024u, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the first write: status %d",
+	      wc.status);
+	fill(src, NS_MSG, 2);
+	CHECK(post_send(&l, mr, src, NS_MSG, 2) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2, "the send: status %d",
+	      wc.status);
+	oob_get("ns-recv-done", 30000);
+	fill(src, 56u * 1024u, 3);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 56u * 1024u, r.addr + NS_RECV + 8192u, r.rkey, 3, 0, 0) == 0, "post");
+	fill(src + 64u * 1024u, 24u * 1024u, 4);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src + 64u * 1024u, 24u * 1024u, r.addr + NS_RECV - 16384u, r.rkey, 4,
+		       IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 4, "the last write: status %d",
+	      wc.status);
+	oob_put("ns-done", 1);
+	oob_get("ns-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
 
 static void sc_win_session_a(void) { win_session_a(); }
 static void sc_win_session_b(void) { win_session_b(0); }
@@ -3046,6 +10273,15 @@ static void sc_win_stray_a(void) { win_stray_a(); }
 static void sc_win_stray_b(void) { win_stray_b(); }
 static void sc_win_legit_a(void) { win_legit_a(); }
 static void sc_win_legit_b(void) { win_legit_b(); }
+static void sc_win_table_a(void) { win_table_a(); }
+static void sc_win_table_b(void) { win_table_b(); }
+static void sc_win_raw_table_a(void) { win_raw_table_a(); }
+static void sc_win_raw_table_b(void) { win_raw_table_b(); }
+static void sc_rw_post_v(void) { rw_victim(0); }
+static void sc_rw_post_p2(void) { rw_second(0); }
+static void sc_rw_poll_v(void) { rw_victim(1); }
+static void sc_rw_poll_p2(void) { rw_second(1); }
+static void sc_rw_first(void) { rw_first(); }
 
 /* The ports of the scenario's fabric (RDMANY_SIM_GROUP), at most 3. */
 static int group_ports(uint32_t *ports)
@@ -3711,9 +10947,9 @@ static void sc_ring_kill_relay_again(void)
 #define SCALE_FAKE_NODES 40
 static uint32_t *g_fake_host_state;
 
-static int fake_open(const char *spec, struct rdmany_ep **out)
+static int fake_open(const char *spec, struct rdmany_link_ep **out)
 {
-	struct rdmany_ep *ep = calloc(1, sizeof(*ep));
+	struct rdmany_link_ep *ep = calloc(1, sizeof(*ep));
 
 	if (!ep)
 		return -ENOMEM;
@@ -3724,12 +10960,12 @@ static int fake_open(const char *spec, struct rdmany_ep **out)
 	return 0;
 }
 
-static void fake_close(struct rdmany_ep *ep)
+static void fake_close(struct rdmany_link_ep *ep)
 {
 	free(ep);
 }
 
-static int fake_ctl_read32(struct rdmany_ep *ep, uint32_t off, uint32_t *v)
+static int fake_ctl_read32(struct rdmany_link_ep *ep, uint32_t off, uint32_t *v)
 {
 	switch (off) {
 	case RDMANY_CTL_MAGIC: *v = RDMANY_CTL_MAGIC_VALUE; break;
@@ -3742,7 +10978,7 @@ static int fake_ctl_read32(struct rdmany_ep *ep, uint32_t off, uint32_t *v)
 	return 0;
 }
 
-static int fake_ctl_write32(struct rdmany_ep *ep, uint32_t off, uint32_t v)
+static int fake_ctl_write32(struct rdmany_link_ep *ep, uint32_t off, uint32_t v)
 {
 	int i = atoi(ep->info.spec);
 
@@ -3803,7 +11039,9 @@ static void sc_scale_nodes_exit(void)
  * once; unset, the engine alone, the send fails all the same). Port 1 binds first, so that port 2 finds 1's
  * header at its own binding and refuses before writing anything; 1 finds 2's header at its send. Port 2 sends
  * only once 1 is done, so that what 1 meets does not depend on 2's end. Before the readers checked the two
- * words, the send succeeded.
+ * words, the send succeeded. Under abort the process stops as soon as its queue pair is failed for the refusal, which
+ * the link's helper does within a period of the binding, the application calling or not (verbs_front.c, g_unsettled; the
+ * provider's pass does the same): the stop is expected from the binding on, and port 1 tells port 2 before it binds.
  */
 static void header_refused_side(const char *ours, const char *theirs)
 {
@@ -3830,6 +11068,11 @@ static void header_refused_side(const char *ours, const char *theirs)
 		oob_get("hdr-bound-1", 20000);
 		nap_ms(50);                     /* 1's header applied in this end's memory (a cable's helper: 1 ms) */
 	}
+	if (policy_abort()) {
+		policy_stop_expected();
+		if (g_port == 1)
+			oob_put("hdr-bound-1", 1);     /* this process may stop at its binding's next helper pass */
+	}
 	CHECK(link_connect(&l, 0) == 0, "the binding itself succeeds: the refusal is the channel's");
 	if (g_port == 1) {
 		oob_put("hdr-bound-1", 1);
@@ -3839,8 +11082,6 @@ static void header_refused_side(const char *ours, const char *theirs)
 		oob_put("hdr-bound-2", 1);
 		oob_get(policy_abort() ? "qp-failed-1" : "hdr-done-1", 20000);
 	}
-	if (policy_abort())
-		policy_stop_expected();
 	fill(buf, 100, 1);
 	CHECK(post_send(&l, mr, buf, 100, 1) == 0, "post_send");
 	CHECK(poll_one(&l, &wc, 10000) == 1, "no completion in 10 s: a send toward a peer of another release must fail");
@@ -3861,12 +11102,43 @@ static void header_refused_side(const char *ours, const char *theirs)
 
 static void sc_scale_hdr_version(void)
 {
-	header_refused_side(g_port == 1 ? "version 1" : "version 2", g_port == 1 ? "version 2" : "version 1");
+#ifndef main
+	/* port 2's library writes and accepts version 99, a release that never is this one, so that the scenario
+	 * holds on either side of a version bump */
+	char ours[32];
+	snprintf(ours, sizeof(ours), "version %u", RDMANY_HDR_VERSION_VALUE);
+	header_refused_side(g_port == 1 ? ours : "version 99", g_port == 1 ? "version 99" : ours);
+#endif
+}
+
+/* scale-header-v1: port 2 writes header version 1 and another layout word (ring 124, seven channel slots). The two
+ * ends meet at the cable's hello, whose length and bits are the same in every release, and each refuses the other
+ * with the header's line. */
+static void sc_scale_hdr_v1(void)
+{
+#ifndef main
+	char ours[32];
+	setenv("RDMANY_TEST_HDR_LAYOUT", "2:0x77c", 1);
+	snprintf(ours, sizeof(ours), "version %u", RDMANY_HDR_VERSION_VALUE);
+	header_refused_side(g_port == 1 ? ours : "version 1", g_port == 1 ? "version 1" : ours);
+#endif
+}
+
+/* scale-header-v2: port 2 writes header version 2 with this end's layout word: only the version differs, and each
+ * end refuses the other with the header's line. */
+static void sc_scale_hdr_v2(void)
+{
+#ifndef main
+	char ours[32];
+	snprintf(ours, sizeof(ours), "version %u", RDMANY_HDR_VERSION_VALUE);
+	header_refused_side(g_port == 1 ? ours : "version 2", g_port == 1 ? "version 2" : ours);
+#endif
 }
 
 static void sc_scale_hdr_layout(void)
 {
-	header_refused_side(g_port == 1 ? "0x0000077c" : "0x0000087c", g_port == 1 ? "0x0000087c" : "0x0000077c");
+	/* port 2's word is 0x0000087c at both ends; the other one, this format's, carries the endpoint's k */
+	header_refused_side("0x0000087c", "layout");
 }
 
 /* The route layer's members (RDMANY_NODES): forty nodes, this one among them, give a virtual link per cable to each
@@ -4044,6 +11316,331 @@ static void sc_scale_max_qp(void)
 	host_close(&h);
 }
 
+/* scale-fd-limit: a process whose descriptors run out (its soft RLIMIT_NOFILE lowered here) while it opens simulated
+ * devices (each holds one per peer slot: 19 here) is refused with EMFILE and one line that names it, not EIO (macOS's
+ * default soft limit of 256 was met at the 14th device of scale-peer-slots, and said "Input/output error"). */
+static void sc_scale_fd_limit(void)
+{
+	char env[256], path[256], line[512];
+	int len = snprintf(env, sizeof(env), "%s:", g_dir), n = 0, opened = 0, said = 0, err = 0, saved = dup(2);
+	struct ibv_context *ctx[19];
+	struct rlimit rl;
+
+	for (int p = 2; p <= 20; p++)
+		len += snprintf(env + len, sizeof(env) - (size_t)len, "%s%d", p > 2 ? "," : "", p);
+	setenv("RDMANY_SIM", env, 1);          /* this process owns ports 2 to 20, each with 19 peer slots */
+	struct ibv_device **list = ibv_get_device_list(&n);
+	CHECK(list && n == 19, "%d devices listed", n);
+	/* room for about two devices and a half beyond what is open now */
+	int in_use = 0;
+	for (int fd = 0; fd < 1024; fd++)
+		in_use += fcntl(fd, F_GETFD) >= 0;
+	CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0, "getrlimit");
+	rl.rlim_cur = (rlim_t)(in_use + 50);
+	CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0, "setrlimit");
+	snprintf(path, sizeof(path), "%s/stderr", g_dir);
+	CHECK(saved >= 0 && freopen(path, "w", stderr), "stderr to %s", path);
+	for (opened = 0; opened < 19; opened++) {
+		errno = 0;
+		if (!(ctx[opened] = ibv_open_device(list[opened]))) {
+			err = errno;
+			break;
+		}
+	}
+	fflush(stderr);
+	dup2(saved, 2);
+	FILE *f = fopen(path, "r");
+	CHECK(f != NULL, "%s", path);
+	while (fgets(line, sizeof(line), f))
+		said |= strstr(line, "(EMFILE): this process has no file descriptor left") != NULL;
+	fclose(f);
+	CHECK(opened > 0 && opened < 19, "%d of 19 devices opened under a limit of %d descriptors", opened, in_use + 50);
+	CHECK(err == EMFILE, "the device past the limit was refused with errno %d (%s), not EMFILE", err, strerror(err));
+	CHECK(said, "no line named the descriptors that ran out");
+	for (int i = 0; i < opened; i++)
+		ibv_close_device(ctx[i]);
+	ibv_free_device_list(list);
+}
+
+/* scale-qpn-form: the engine's queue pair numbers are generation << k | index (transport.h), k = 4 here
+ * (RDMANY_TEST_QPN_INDEX_BITS): max_qp is 2^k - 3; indices are 2 to 2^k - 2, distinct among live queue pairs, the
+ * lowest free first; a number is never 0, 1 or 0xFFFFFF; an index handed out again gets another generation, 200
+ * times over. Before, the numbers were a per-process counter from a hash of the pid. */
+static void sc_scale_qpn_form(void)
+{
+	struct host h;
+	struct ibv_device_attr da;
+	struct ibv_qp_init_attr init;
+	struct ibv_qp *qps[16];
+	unsigned seen = 0;
+
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0 && da.max_qp == 13, "max_qp %d with 4-bit indices, not 13", da.max_qp);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	memset(&init, 0, sizeof(init));
+	init.send_cq = cq;
+	init.recv_cq = cq;
+	init.cap.max_send_wr = init.cap.max_recv_wr = init.cap.max_send_sge = init.cap.max_recv_sge = 1;
+	init.qp_type = IBV_QPT_UC;
+	for (int i = 0; i < 13; i++) {
+		CHECK((qps[i] = ibv_create_qp(h.pd, &init)) != NULL, "queue pair %d: %s", i, strerror(errno));
+		uint32_t n = qps[i]->qp_num, idx = n & 15;
+		CHECK(n > 1 && n < 0xFFFFFF && idx == (uint32_t)i + 2, "queue pair %d has number 0x%06x (index %u)", i, n, idx);
+		CHECK(!(seen >> idx & 1), "index %u handed out twice", idx);
+		seen |= 1u << idx;
+	}
+	errno = 0;
+	CHECK(ibv_create_qp(h.pd, &init) == NULL && errno == ENOMEM, "a fourteenth queue pair: errno %d, not ENOMEM", errno);
+	for (int round = 0; round < 200; round++) {
+		int i = round % 13;
+		uint32_t before = qps[i]->qp_num;
+		CHECK(ibv_destroy_qp(qps[i]) == 0, "destroy");
+		CHECK((qps[i] = ibv_create_qp(h.pd, &init)) != NULL, "again: %s", strerror(errno));
+		CHECK((qps[i]->qp_num & 15) == (before & 15) && qps[i]->qp_num != before,
+		      "index %u handed out again as 0x%06x after 0x%06x", before & 15, qps[i]->qp_num, before);
+	}
+	for (int i = 0; i < 13; i++)
+		CHECK(ibv_destroy_qp(qps[i]) == 0, "destroy");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+/* scale-qpn-unique: whoever numbers them (the engine on its own devices; through the provider the module, or the
+ * glue where the system does not number them), 64 queue pairs of one device have distinct 16-bit indices, never 0
+ * or 1, and no number is 0, 1 or 0xFFFFFF; one destroyed and made again gets another number. For the provider's list
+ * (the soft cable). */
+static void sc_scale_qpn_unique(void)
+{
+	struct host h;
+	struct ibv_qp_init_attr init;
+	struct ibv_qp *qps[64];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	memset(&init, 0, sizeof(init));
+	init.send_cq = cq;
+	init.recv_cq = cq;
+	init.cap.max_send_wr = init.cap.max_recv_wr = init.cap.max_send_sge = init.cap.max_recv_sge = 1;
+	init.qp_type = IBV_QPT_UC;
+	for (int i = 0; i < 64; i++) {
+		CHECK((qps[i] = ibv_create_qp(h.pd, &init)) != NULL, "queue pair %d: %s", i, strerror(errno));
+		uint32_t n = qps[i]->qp_num;
+		CHECK(n > 1 && n < 0xFFFFFF && (n & 0xFFFF) > 1, "queue pair %d has number 0x%06x", i, n);
+		for (int j = 0; j < i; j++)
+			CHECK((qps[j]->qp_num & 0xFFFF) != (n & 0xFFFF), "queue pairs %d and %d share index 0x%04x", j, i,
+			      n & 0xFFFF);
+	}
+	uint32_t before = qps[17]->qp_num;
+	CHECK(ibv_destroy_qp(qps[17]) == 0, "destroy");
+	CHECK((qps[17] = ibv_create_qp(h.pd, &init)) != NULL && qps[17]->qp_num != before, "made again: 0x%06x after 0x%06x",
+	      qps[17] ? qps[17]->qp_num : 0, before);
+	for (int i = 0; i < 64; i++)
+		CHECK(ibv_destroy_qp(qps[i]) == 0, "destroy");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+/* scale-eager-budget: 64 queue pairs toward one peer with eager credits on (up to 8 per channel, receives of 4 KiB):
+ * the channels draw their eager credits from the pair's budget (RDMANY_EAGER_PAIR_BYTES, 64 KiB here), so the
+ * memory held ahead of the application stays within it, as the closing statistics say (RDMANY_PROF), and every
+ * channel still carries its message both ways. Without the budget the pair held up to 64 x 8 x 4 KiB = 2 MiB. */
+#define EAGER_QPS 64
+static void eager_budget_side(uint32_t peer)
+{
+	struct host h;
+	struct link l[EAGER_QPS];
+	struct ibv_wc wc;
+	char path[256], line[512];
+	unsigned long long held = ~0ull, budget = 0;
+	int saved = dup(2);
+
+	setenv("RDMANY_EAGER", "8", 1);
+	setenv("RDMANY_EAGER_PAIR_BYTES", "65536", 1);
+	setenv("RDMANY_PROF", "1", 1);
+	snprintf(path, sizeof(path), "%s/stderr-%u", g_dir, g_port);
+	CHECK(saved >= 0 && freopen(path, "w", stderr), "stderr to %s", path);
+	host_open(&h);
+	uint8_t *buf = page_alloc(EAGER_QPS * 8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, EAGER_QPS * 8192, IBV_ACCESS_LOCAL_WRITE);
+	for (int i = 0; i < EAGER_QPS; i++) {
+		link_create(&l[i], &h, peer, 4, 8, 16);
+		CHECK(post_recv(&l[i], mr, buf + 8192 * i + 4096, 4096, 2) == 0, "post_recv");
+	}
+	for (int i = 0; i < EAGER_QPS; i++)
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	for (int i = 0; i < EAGER_QPS; i++) {
+		fill(buf + 8192 * i, 4096, g_port * 100 + (uint32_t)i);
+		CHECK(post_send(&l[i], mr, buf + 8192 * i, 4096, 1) == 0, "post_send");
+	}
+	for (int i = 0; i < EAGER_QPS; i++)
+		for (int k = 0; k < 2; k++) {
+			CHECK(poll_one(&l[i], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "queue pair %d: status %d", i,
+			      wc.status);
+			if (wc.wr_id == 2)
+				CHECK(same(buf + 8192 * i + 4096, 4096, peer * 100 + (uint32_t)i), "payload of queue pair %d", i);
+		}
+	oob_put(g_port == 1 ? "eager-1" : "eager-2", 1);
+	oob_get(g_port == 1 ? "eager-2" : "eager-1", 20000);
+	for (int i = 0; i < EAGER_QPS; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	host_close(&h);                         /* the node closes: its pairs' closing statistics */
+	fflush(stderr);
+	dup2(saved, 2);
+	FILE *f = fopen(path, "r");
+	CHECK(f != NULL, "%s", path);
+	while (fgets(line, sizeof(line), f)) {
+		const char *m = strstr(line, "rdmany-pair ");
+		if (m && sscanf(strstr(m, "held_max=") ? strstr(m, "held_max=") : "", "held_max=%llu KiB budget=%llu KiB",
+				&held, &budget) == 2)
+			break;
+	}
+	fclose(f);
+	CHECK(budget == 64 && held <= budget, "the pair held %llu KiB of eager credits, its budget %llu KiB", held, budget);
+}
+
+static void sc_eager_budget_a(void) { eager_budget_side(2); }
+static void sc_eager_budget_b(void) { eager_budget_side(1); }
+
+/* scale-256-qps: 256 queue pairs between two processes, one pair of devices: every one binds and carries a message
+ * each way, all at once, payload checked. */
+#define QPS_256 256
+static void qps256_side(uint32_t peer)
+{
+	struct host h;
+	struct link *l = calloc(QPS_256, sizeof(*l));
+	struct ibv_wc wc;
+	uint8_t *buf = page_alloc(QPS_256 * 1024);
+
+	CHECK(l != NULL, "out of memory");
+	host_open(&h);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, QPS_256 * 1024, IBV_ACCESS_LOCAL_WRITE);
+	for (int i = 0; i < QPS_256; i++) {
+		link_create(&l[i], &h, peer, 2, 2, 4);
+		CHECK(post_recv(&l[i], mr, buf + 1024 * i + 512, 512, 2) == 0, "post_recv %d", i);
+	}
+	for (int i = 0; i < QPS_256; i++)
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	for (int i = 0; i < QPS_256; i++) {
+		fill(buf + 1024 * i, 100 + (uint32_t)i % 400, g_port * 1000 + (uint32_t)i);
+		CHECK(post_send(&l[i], mr, buf + 1024 * i, 100 + (uint32_t)i % 400, 1) == 0, "post_send %d", i);
+	}
+	for (int i = 0; i < QPS_256; i++)
+		for (int k = 0; k < 2; k++) {
+			CHECK(poll_one(&l[i], &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "queue pair %d: status %d", i,
+			      wc.status);
+			if (wc.wr_id == 2)
+				CHECK(wc.byte_len == 100 + (uint32_t)i % 400 && same(buf + 1024 * i + 512, wc.byte_len,
+				      peer * 1000 + (uint32_t)i), "payload of queue pair %d", i);
+		}
+	oob_put(g_port == 1 ? "q256-1" : "q256-2", 1);
+	oob_get(g_port == 1 ? "q256-2" : "q256-1", 30000);
+	for (int i = 0; i < QPS_256; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	free(l);
+}
+
+static void sc_qps256_a(void) { qps256_side(2); }
+static void sc_qps256_b(void) { qps256_side(1); }
+
+/* scale-stale-qpn: port 2 destroys its queue pair and makes another, which takes the same index with another
+ * generation; port 1 binds a new queue pair toward the old number. The stale binding never reaches the new queue
+ * pair: neither side's channel comes up, and each side's send fails at the bound of a peer that never came
+ * (RDMANY_PEER_WAIT_MS, set by the scenario), instead of a message reaching the wrong queue pair. */
+static void stale_side(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	char key[64];
+	uint32_t peer = g_port == 1 ? 2 : 1;
+	uint8_t *buf = page_alloc(8192);
+
+	host_open(&h);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	link_create(&l1, &h, peer, 4, 4, 16);
+	CHECK(post_recv(&l1, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	fill(buf, 100, g_port);
+	CHECK(post_send(&l1, mr, buf, 100, 1) == 0, "post_send");
+	for (int k = 0; k < 2; k++)
+		CHECK(poll_one(&l1, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "first exchange: status %d", wc.status);
+	uint32_t old = l1.qp->qp_num;
+	oob_put(g_port == 1 ? "stale-up-1" : "stale-up-2", 1);
+	oob_get(g_port == 1 ? "stale-up-2" : "stale-up-1", 20000);
+	link_destroy(&l1);
+	link_create(&l2, &h, peer, 4, 4, 16);
+	if (g_port == 2)
+		CHECK((l2.qp->qp_num & 0xFF) == (old & 0xFF) && l2.qp->qp_num != old, "the new queue pair 0x%06x does not "
+		      "reuse the index of 0x%06x with another generation", l2.qp->qp_num, old);
+	/* port 2 publishes its new number and binds toward port 1's new one; port 1 binds toward 2's old one */
+	key2(key, sizeof(key), "qpn", g_port, peer, 1);
+	oob_put(key, l2.qp->qp_num);
+	key2(key, sizeof(key), "qpn", peer, g_port, 1);
+	uint32_t remote = oob_get(key, 20000);
+	struct ibv_qp_attr attr;
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(l2.qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	if (g_port == 2)
+		oob_put("stale-old-2", old);
+	CHECK(link_connect_to(&l2, g_port == 1 ? (uint32_t)oob_get("stale-old-2", 20000) : remote) == 0, "RTR");
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	attr.timeout = 14;
+	attr.retry_cnt = 7;
+	attr.rnr_retry = 7;
+	attr.max_rd_atomic = 1;
+	CHECK(ibv_modify_qp(l2.qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	CHECK(post_recv(&l2, mr, buf + 4096, 4096, 4) == 0, "post_recv");
+	fill(buf, 100, g_port + 50);
+	CHECK(post_send(&l2, mr, buf, 100, 3) == 0, "post_send");
+	int failed = 0;
+	for (int k = 0; k < 2 && !failed; k++) {
+		CHECK(poll_one(&l2, &wc, 10000) == 1, "nothing completed in 10 s");
+		CHECK(wc.status != IBV_WC_SUCCESS, "a message crossed a stale binding (wr_id %llu)", (unsigned long long)wc.wr_id);
+		failed = wc.wr_id == 3;
+	}
+	CHECK(failed, "the send toward a stale binding did not fail");
+	oob_put(g_port == 1 ? "stale-done-1" : "stale-done-2", 1);
+	oob_get(g_port == 1 ? "stale-done-2" : "stale-done-1", 20000);
+	link_destroy(&l2);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* scale-index-range: a binding toward a number of no index at any width (index 1, a host-level service's, and index
+ * 0: the number's low 16 bits below 2) is refused at ready-to-receive with EINVAL and a line, instead of waiting for
+ * a slot no peer queue pair can write; and a queue pair refused so can be bound again toward a good number. */
+static void index_range_side(void)
+{
+	struct host h;
+	struct link l;
+
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK(link_connect_to(&l, 0x000001u) == EINVAL, "RTR toward 0x000001 (index 1) must be refused");
+	CHECK(link_connect_to(&l, 0x010000u) == EINVAL, "RTR toward 0x010000 (index 0) must be refused");
+	CHECK(link_connect_to(&l, 0x000000u) == EINVAL, "RTR toward 0 must be refused");
+	CHECK(link_connect_to(&l, 0x000102u) == 0, "RTR toward 0x000102 (index 2 at any width) after the refusals");
+	oob_put("index-range-done", 1);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void index_range_peer(void)
+{
+	struct host h;
+
+	host_open(&h);
+	oob_get("index-range-done", 30000);
+	host_close(&h);
+}
+
 /* scale-devices: a glue adds devices (one per cable position, one per routed peer: provider.c) far past the sixteen
  * the table held, and a full table refuses the next one (with a line) instead of handing out nothing silently. */
 static void sc_scale_devices(void)
@@ -4070,6 +11667,12006 @@ static void sc_scale_devices(void)
 #endif
 }
 
+/* Order on one queue pair: per round a write (unsignaled), a send, a write with immediate, a read back of the first
+ * write and, every tenth round, an empty write. The target finds each write in its memory when the message posted
+ * after it completes; the requester's completions come in the order posted; the read returns what the write before
+ * it wrote. */
+#define ORD_ROUNDS 200u
+static void order1_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 32, 4, 256);
+	uint8_t *src = page_alloc(3 * 4096), *dst = page_alloc(4096);
+	struct ibv_mr *smr = ibv_reg_mr(h.pd, src, 3 * 4096, 0), *dmr = ibv_reg_mr(h.pd, dst, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("od");
+	uint64_t next_id = 1;
+	for (uint32_t k = 0; k < ORD_ROUNDS; k++) {
+		uint64_t base = r.addr + (uint64_t)k * 8192;
+		struct ibv_sge s0 = { (uintptr_t)src, 4096, smr->lkey }, s1 = { (uintptr_t)(src + 4096), 32, smr->lkey },
+			       s2 = { (uintptr_t)(src + 8192), 4096, smr->lkey }, s3 = { (uintptr_t)dst, 4096, dmr->lkey };
+		struct ibv_send_wr w[5], *bad = NULL;
+		fill(src, 4096, k);
+		fill(src + 4096, 32, 1000 + k);
+		fill(src + 8192, 4096, 2000 + k);
+		memset(dst, 0, 4096);
+		memset(w, 0, sizeof(w));
+		w[0] = (struct ibv_send_wr){ .wr_id = 0, .sg_list = &s0, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE };
+		w[0].wr.rdma.remote_addr = base;
+		w[0].wr.rdma.rkey = r.rkey;
+		w[1] = (struct ibv_send_wr){ .wr_id = next_id, .sg_list = &s1, .num_sge = 1, .opcode = IBV_WR_SEND,
+					     .send_flags = IBV_SEND_SIGNALED };
+		w[2] = (struct ibv_send_wr){ .wr_id = next_id + 1, .sg_list = &s2, .num_sge = 1, .opcode = IBV_WR_RDMA_WRITE_WITH_IMM,
+					     .send_flags = IBV_SEND_SIGNALED, .imm_data = htonl(k) };
+		w[2].wr.rdma.remote_addr = base + 4096;
+		w[2].wr.rdma.rkey = r.rkey;
+		w[3] = (struct ibv_send_wr){ .wr_id = next_id + 2, .sg_list = &s3, .num_sge = 1, .opcode = IBV_WR_RDMA_READ,
+					     .send_flags = IBV_SEND_SIGNALED };
+		w[3].wr.rdma.remote_addr = base;
+		w[3].wr.rdma.rkey = r.rkey;
+		w[4] = (struct ibv_send_wr){ .wr_id = next_id + 3, .opcode = IBV_WR_RDMA_WRITE, .send_flags = IBV_SEND_SIGNALED };
+		for (int i = 0; i < 4; i++)
+			w[i].next = &w[i + 1];
+		if (k % 10)
+			w[3].next = NULL;
+		char key[32];
+		snprintf(key, sizeof(key), "od-posted-%u", k);
+		oob_get(key, 30000);
+		CHECK(ibv_post_send(l.qp, w, &bad) == 0, "post of round %u", k);
+		for (unsigned i = 0, n = k % 10 ? 3 : 4; i < n; i++) {
+			CHECK(poll_one(&l, &wc, 30000) == 1, "round %u: completion %u missing", k, i);
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == next_id + i, "round %u: completion %llu (%s), expected %llu",
+			      k, (unsigned long long)wc.wr_id, ibv_wc_status_str(wc.status), (unsigned long long)(next_id + i));
+		}
+		CHECK(same(dst, 4096, k), "round %u: the read did not see the write before it", k);
+		next_id += 4;
+	}
+	oob_get("od-end", 30000);
+	ibv_dereg_mr(smr);
+	ibv_dereg_mr(dmr);
+	link_destroy(&l);
+	free(src);
+	free(dst);
+	host_close(&h);
+}
+
+static void order1_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 8, 64);
+	rmem_expose(&h, NULL, &m, (size_t)ORD_ROUNDS * 8192, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+		    IBV_ACCESS_REMOTE_READ, "od");
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t k = 0; k < ORD_ROUNDS; k++) {
+		char key[32];
+		CHECK(post_recv(&l, rmr, rbuf, 64, 1) == 0, "post_recv");
+		struct ibv_recv_wr wr = { .wr_id = 2, .num_sge = 0 }, *bad = NULL;
+		CHECK(ibv_post_recv(l.qp, &wr, &bad) == 0, "post of a receive of no buffer");
+		snprintf(key, sizeof(key), "od-posted-%u", k);
+		oob_put(key, 1);
+		uint8_t *at = m.buf + (size_t)k * 8192;
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && wc.opcode == IBV_WC_RECV,
+		      "round %u: the send", k);
+		CHECK(same(at, 4096, k), "round %u: a send completed before the write posted ahead of it was in memory", k);
+		CHECK(same(rbuf, 32, 1000 + k), "round %u: the send's payload", k);
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 &&
+		      wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM && wc.imm_data == htonl(k), "round %u: the write with immediate", k);
+		CHECK(same(at + 4096, 4096, 2000 + k), "round %u: a write with immediate completed before its data", k);
+	}
+	oob_put("od-end", 1);
+	ibv_dereg_mr(m.mr);
+	ibv_dereg_mr(rmr);
+	link_destroy(&l);
+	free(m.buf);
+	free(rbuf);
+	host_close(&h);
+}
+
+/* A read, then a send with IBV_SEND_FENCE: the send leaves only once the read's data is here, so the target, which
+ * changes the region as soon as the send arrives, never changes what the read returns. */
+#define FN_LEN (1u << 20)
+static void fence_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 64);
+	uint8_t *dst = page_alloc(FN_LEN), *msg = page_alloc(4096);
+	struct ibv_mr *dmr = ibv_reg_mr(h.pd, dst, FN_LEN, IBV_ACCESS_LOCAL_WRITE), *mmr = ibv_reg_mr(h.pd, msg, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("fn");
+	for (uint32_t k = 1; k <= 20; k++) {
+		char key[32];
+		snprintf(key, sizeof(key), "fn-posted-%u", k);
+		oob_get(key, 30000);
+		struct ibv_sge sr = { (uintptr_t)dst, FN_LEN, dmr->lkey }, ss = { (uintptr_t)msg, 8, mmr->lkey };
+		struct ibv_send_wr rd, sd, *bad = NULL;
+		memset(&rd, 0, sizeof(rd));
+		memset(&sd, 0, sizeof(sd));
+		rd.wr_id = 1;
+		rd.sg_list = &sr;
+		rd.num_sge = 1;
+		rd.opcode = IBV_WR_RDMA_READ;
+		rd.send_flags = IBV_SEND_SIGNALED;
+		rd.wr.rdma.remote_addr = r.addr;
+		rd.wr.rdma.rkey = r.rkey;
+		rd.next = &sd;
+		sd.wr_id = 2;
+		sd.sg_list = &ss;
+		sd.num_sge = 1;
+		sd.opcode = IBV_WR_SEND;
+		sd.send_flags = IBV_SEND_SIGNALED | IBV_SEND_FENCE;
+		CHECK(ibv_post_send(l.qp, &rd, &bad) == 0, "post");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the read: %d", wc.status);
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2, "the send: %d", wc.status);
+		CHECK(same(dst, FN_LEN, k), "round %u: the read returned what the target wrote after the fenced send", k);
+	}
+	oob_get("fn-end", 30000);
+	ibv_dereg_mr(dmr);
+	ibv_dereg_mr(mmr);
+	link_destroy(&l);
+	free(dst);
+	free(msg);
+	host_close(&h);
+}
+
+static void fence_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, FN_LEN, IBV_ACCESS_REMOTE_READ, "fn");
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(m.buf, FN_LEN, 1);
+	for (uint32_t k = 1; k <= 20; k++) {
+		char key[32];
+		CHECK(post_recv(&l, rmr, rbuf, 64, k) == 0, "post_recv");
+		snprintf(key, sizeof(key), "fn-posted-%u", k);
+		oob_put(key, 1);
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the fenced send");
+		fill(m.buf, FN_LEN, k + 1);     /* at once: the read must have its data already */
+	}
+	oob_put("fn-end", 1);
+	ibv_dereg_mr(m.mr);
+	ibv_dereg_mr(rmr);
+	link_destroy(&l);
+	free(m.buf);
+	free(rbuf);
+	host_close(&h);
+}
+
+/* What is refused at the post, before anything leaves: a read on an unreliable queue pair, a read inline, a read
+ * into a region without local write, nine scatter entries; atomics not of one 8-byte entry, inline, into a region
+ * without local write, or on an unreliable queue pair. Where the back end does no one-sided
+ * operations (the card's, or RDMANY_RMA=0) every one-sided opcode is refused, and the device says so. */
+static void refusals_side(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_device_attr da;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	g_qp_type = IBV_QPT_RC;
+	link_create(&l, &h, g_port == 1 ? 2 : 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *ro = ibv_reg_mr(h.pd, buf, 4096, 0), *rw = ibv_reg_mr(h.pd, buf + 4096, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(ro && rw, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (g_port == 2) {
+		oob_get("rf-end", 30000);
+	} else if (!da.max_qp_rd_atom) {
+		CHECK(da.max_sge_rd == 0 && da.atomic_cap == IBV_ATOMIC_NONE, "a device without one-sided operations says so");
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, rw, buf + 4096, 16, 0, 0, 1, IBV_SEND_SIGNALED, 0) == EOPNOTSUPP,
+		      "RDMA write must be refused where it is not done");
+		CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, rw, buf + 4096, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) ==
+		      EOPNOTSUPP, "an atomic must be refused where it is not done");
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, rw, buf + 4096, 16, 0, 0, 1, IBV_SEND_SIGNALED, 0) == EOPNOTSUPP,
+		      "RDMA read must be refused where it is not done");
+		CHECK(post_rma(&l, IBV_WR_SEND_WITH_IMM, rw, buf + 4096, 16, 0, 0, 1, IBV_SEND_SIGNALED, 1) == EOPNOTSUPP,
+		      "a send with immediate must be refused where it is not done");
+		/* the peer's other process must have its window toward this end before this end leaves: otherwise it
+		 * waits its 30 s for a window from a process already gone (seen on a loaded Mac) */
+		oob_get("rf-up", 30000);
+		oob_put("rf-end", 1);
+	} else {
+		CHECK(da.max_qp_rd_atom >= 1 && da.max_qp_init_rd_atom >= 1 && da.max_sge_rd >= 1, "read limits: %d %d %d",
+		      da.max_qp_rd_atom, da.max_qp_init_rd_atom, da.max_sge_rd);
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, rw, buf + 4096, 16, 0, 0, 1, IBV_SEND_SIGNALED | IBV_SEND_INLINE, 0) ==
+		      EINVAL, "a read inline must be refused");
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, ro, buf, 16, 0, 0, 1, IBV_SEND_SIGNALED, 0) == EINVAL,
+		      "a read into a region without local write must be refused");
+		/* remote atomic access on a region whose iova is not congruent to its address modulo 8 is refused at
+		 * registration (its words could not be one CPU atomic; refused at the peer's request instead, after the
+		 * key, the answer would tell a guesser the key was valid: the protection review's L3). Through the
+		 * provider the kernel's verbs core refuses first any iova whose offset in the page differs from the
+		 * address's (ib_uverbs_reg_mr, EINVAL, for every device): there an iova is always congruent modulo 8, and
+		 * L3's own check can be seen in the engine's build only. A page off is taken in both. */
+		{
+			uint8_t *ab = page_alloc(8192);
+			struct ibv_mr *am;
+			errno = 0;
+			am = ibv_reg_mr_iova2(h.pd, ab, 4096, (uintptr_t)ab + 4, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_ATOMIC);
+			CHECK(!am && errno == EINVAL, "remote atomic on an iova 4 bytes off its address must be refused (EINVAL), "
+			      "errno %d", errno);
+			if (am)
+				ibv_dereg_mr(am);
+			am = ibv_reg_mr_iova2(h.pd, ab, 4096, (uintptr_t)ab + 4096,
+					      IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_ATOMIC);
+			CHECK(am, "remote atomic on an iova a page off its address must be taken: %s", strerror(errno));
+			if (am)
+				ibv_dereg_mr(am);
+#ifndef main
+			am = ibv_reg_mr_iova2(h.pd, ab, 4096, (uintptr_t)ab + 8, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_ATOMIC);
+			CHECK(am, "remote atomic on an iova 8 bytes off its address must be taken: %s", strerror(errno));
+			if (am)
+				ibv_dereg_mr(am);
+			am = ibv_reg_mr_iova2(h.pd, ab, 4096, (uintptr_t)ab + 4, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+			CHECK(am, "remote write on an iova 4 bytes off its address must be taken: %s", strerror(errno));
+			if (am)
+				ibv_dereg_mr(am);
+#endif
+			free(ab);
+		}
+		/* atomics at the post: one entry of exactly 8 bytes, into a region with local write, not inline */
+		CHECK(da.atomic_cap == IBV_ATOMIC_GLOB || da.atomic_cap == IBV_ATOMIC_NONE, "atomic_cap %d", da.atomic_cap);
+		CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, rw, buf + 4096, 4, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) == EINVAL,
+		      "an atomic of 4 bytes must be refused");
+		CHECK(post_atomic(&l, IBV_WR_ATOMIC_CMP_AND_SWP, rw, buf + 4096, 16, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) == EINVAL,
+		      "an atomic of 16 bytes must be refused");
+		CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, rw, buf + 4096, 8, 0, 0, 1, 0, 1,
+				  IBV_SEND_SIGNALED | IBV_SEND_INLINE) == EINVAL, "an atomic inline must be refused");
+		if (da.atomic_cap == IBV_ATOMIC_GLOB)
+			CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, ro, buf, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) == EINVAL,
+			      "an atomic into a region without local write must be refused");
+		else
+			CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, rw, buf + 4096, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) ==
+			      EOPNOTSUPP, "an atomic must be refused where atomics are switched off");
+		struct ibv_sge sge[9];
+		for (int i = 0; i < 9; i++)
+			sge[i] = (struct ibv_sge){ (uintptr_t)buf + 4096, 1, rw->lkey };
+		struct ibv_send_wr wr, *bad = NULL;
+		memset(&wr, 0, sizeof(wr));
+		wr.sg_list = sge;
+		wr.num_sge = 9;
+		wr.opcode = IBV_WR_RDMA_WRITE;
+		CHECK(ibv_post_send(l.qp, &wr, &bad) == EINVAL, "nine scatter entries must be refused");
+		/* an unreliable queue pair: no read */
+		struct link u;
+		g_qp_type = IBV_QPT_UC;
+		link_create(&u, &h, 2, 4, 4, 16);
+		CHECK(link_connect(&u, 1) == 0, "connect");
+		CHECK(post_rma(&u, IBV_WR_RDMA_READ, rw, buf + 4096, 16, 0, 0, 1, IBV_SEND_SIGNALED, 0) == EINVAL,
+		      "a read on an unreliable queue pair must be refused");
+		CHECK(post_atomic(&u, IBV_WR_ATOMIC_FETCH_AND_ADD, rw, buf + 4096, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) == EINVAL,
+		      "an atomic on an unreliable queue pair must be refused");
+		/* the peer's second queue pair must be bound before this process leaves: otherwise its binding finds no
+		 * window toward this end and waits its 30 s for one (os-refusals on a Mac mini M1, 2026-12-01: "no window toward
+		 * port 1 after 30000 ms"; RF_LATE_MS makes that order here) */
+		oob_get("rf-u-bound", 60000);
+		oob_put("rf-end", 1);
+		link_destroy(&u);
+	}
+	ibv_dereg_mr(ro);
+	ibv_dereg_mr(rw);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void refusals_peer_uc(void)
+{
+	/* the unreliable queue pair the requester's second link needs on the peer's side */
+	struct host h;
+	struct link l, u;
+	host_open(&h);
+	g_qp_type = IBV_QPT_RC;
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("rf-up", 1);
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	if (da.max_qp_rd_atom) {
+		g_qp_type = IBV_QPT_UC;
+		link_create(&u, &h, 1, 4, 4, 16);
+		/* RF_LATE_MS (tests): this binding comes that much after the exchange of the numbers, as on a loaded host */
+		g_bind_late_ms = getenv("RF_LATE_MS") ? atol(getenv("RF_LATE_MS")) : 0;
+		CHECK(link_connect(&u, 1) == 0, "connect");
+		g_bind_late_ms = 0;
+		oob_put("rf-u-bound", 1);
+	}
+	oob_get("rf-end", 30000);
+	if (da.max_qp_rd_atom)
+		link_destroy(&u);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/* A peer whose library takes no one-sided operation (it runs with RDMANY_RMA=0, its hello without RDMANY_WIRE_F_RMA): the
+ * write completes as a remote invalid request, the queue pair fails, the policy is told. */
+static void peer_without_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("pw");
+	if (policy_abort())
+		policy_stop_expected();
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR && wc.wr_id == 1,
+	      "a write toward a peer without one-sided operations: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state");
+	CHECK(!policy_abort(), "the policy abort did not stop the process");
+	policy_told_check(1, 0);
+	oob_put("pw-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void peer_without_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	setenv("RDMANY_RMA", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "pw");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (policy_abort()) {
+		policy_wait_stopped(1, 30000);
+	} else {
+		oob_get("pw-end", 30000);
+	}
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* Protection: each request below is refused by the target, with a NAK that says only "remote access error", and the
+ * target's queue pair applies nothing more of its peer from that moment, before the target calls any verb: the good
+ * write posted right after the bad one, in the same post, never lands. The requester's request completes
+ * IBV_WC_REM_ACCESS_ERR (a read limit beyond the target's: IBV_WC_REM_INV_REQ_ERR, whatever the key), the next one is
+ * flushed, both queue pairs fail, and both policies are told. */
+#define PRF_BIG (16u << 20)
+enum { PRF_KEY, PRF_STALE, PRF_TAG, PRF_BEFORE, PRF_AFTER, PRF_WRAP, PRF_NOFLAG_MR, PRF_NOFLAG_QP, PRF_PD, PRF_READ_NOFLAG,
+       PRF_SHAPE, PRF_AT_ALIGN, PRF_AT_NOFLAG_MR, PRF_AT_NOFLAG_QP, PRF_AT_AFTER };
+static const char *const pf_names[] = { "a key no region has", "a key of a region deregistered", "a key one tag off",
+					"one byte before the region", "one byte past the region", "an address that wraps",
+					"a region without remote write", "a queue pair without remote write",
+					"a region of another protection domain", "a read of a region without remote read",
+					"a second read beyond max_dest_rd_atomic, with a bad key",
+					"an atomic on an address 4 bytes off its word, with a bad key",
+					"an atomic on a region without remote atomic", "an atomic on a queue pair without remote atomic",
+					"an atomic on the first word past the region" };
+#define PRF_ATOMIC(f) ((f) >= PRF_AT_ALIGN)
+
+static void prot_a(int f)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 2;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 32);
+	uint8_t *buf = page_alloc(PRF_BIG + 65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, PRF_BIG + 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref good = rref_get("pg"), bad = good;
+	uint32_t len = 16;
+	enum ibv_wr_opcode op = IBV_WR_RDMA_WRITE;
+	switch (f) {
+	case PRF_KEY: bad.rkey = 0x5A5A5A5Au; break;
+	case PRF_STALE: bad = rref_get("pstale"); break;
+	case PRF_TAG: bad.rkey ^= 1; break;
+	case PRF_BEFORE: bad.addr -= 1; break;
+	case PRF_AFTER: bad.addr += 65536 - len + 1; break;
+	case PRF_WRAP: bad.addr = UINT64_MAX - 3; break;
+	case PRF_NOFLAG_MR: bad = rref_get("pnoflag"); break;
+	case PRF_PD: bad = rref_get("ppd"); break;
+	case PRF_READ_NOFLAG: op = IBV_WR_RDMA_READ; break;
+	case PRF_AT_ALIGN: bad.addr += 4; bad.rkey = 0x5A5A5A5Au; break;     /* the shape before the key: INV_REQ */
+	case PRF_AT_AFTER: bad.addr += 65536; break;
+	default: break;
+	}
+	if (PRF_ATOMIC(f)) {
+		op = f == PRF_AT_NOFLAG_MR ? IBV_WR_ATOMIC_CMP_AND_SWP : IBV_WR_ATOMIC_FETCH_AND_ADD;
+		len = 8;
+	}
+	if (policy_abort())
+		policy_stop_expected();
+	struct ibv_sge sb = { (uintptr_t)buf, len, mr->lkey }, sg = { (uintptr_t)buf + 4096, 64, mr->lkey };
+	struct ibv_send_wr wb, wg, *badwr = NULL;
+	memset(&wb, 0, sizeof(wb));
+	memset(&wg, 0, sizeof(wg));
+	wb.wr_id = 1;
+	wb.sg_list = &sb;
+	wb.num_sge = 1;
+	wb.opcode = op;
+	wb.send_flags = IBV_SEND_SIGNALED;
+	if (PRF_ATOMIC(f)) {
+		wb.wr.atomic.remote_addr = bad.addr;
+		wb.wr.atomic.rkey = bad.rkey;
+		wb.wr.atomic.compare_add = 1;
+		wb.wr.atomic.swap = 2;
+	} else {
+		wb.wr.rdma.remote_addr = bad.addr;
+		wb.wr.rdma.rkey = bad.rkey;
+	}
+	wb.next = &wg;
+	wg.wr_id = 2;
+	wg.sg_list = &sg;
+	wg.num_sge = 1;
+	wg.opcode = IBV_WR_RDMA_WRITE;
+	wg.send_flags = IBV_SEND_SIGNALED;
+	wg.wr.rdma.remote_addr = good.addr;
+	wg.wr.rdma.rkey = good.rkey;
+	fill(buf + 4096, 64, 9);
+	enum ibv_wc_status expect = f == PRF_AT_ALIGN ? IBV_WC_REM_INV_REQ_ERR : IBV_WC_REM_ACCESS_ERR;
+	if (f == PRF_SHAPE) {
+		/* a read the target takes (long enough that its data takes many passes to leave: it is still being served
+		 * when the next request is applied), then one beyond its max_dest_rd_atomic (1), with a bad key: the limit is
+		 * looked at first. The first read was taken before the refusal: all its data comes, before the refusal, and
+		 * it completes with success (N1). With RDMANY_TEST_RMA_DROP_ANSWERS at the target (a test build's switch:
+		 * the target sends no answer of a queue pair that has refused, as a peer that is not this library might),
+		 * its data never comes and it must never complete as a success. */
+		int dropped = getenv("RDMANY_TEST_RMA_DROP_ANSWERS") != NULL;
+		memset(buf + 65536, 0xEE, PRF_BIG);
+		struct ibv_sge s1 = { (uintptr_t)buf + 65536, PRF_BIG, mr->lkey };
+		struct ibv_send_wr w1;
+		memset(&w1, 0, sizeof(w1));
+		w1.wr_id = 0;
+		w1.sg_list = &s1;
+		w1.num_sge = 1;
+		w1.opcode = IBV_WR_RDMA_READ;
+		w1.send_flags = IBV_SEND_SIGNALED;
+		w1.wr.rdma.remote_addr = good.addr;
+		w1.wr.rdma.rkey = good.rkey;
+		w1.next = &wb;
+		wb.opcode = IBV_WR_RDMA_READ;
+		wb.wr.rdma.rkey = 0x5A5A5A5Au;
+		expect = IBV_WC_REM_INV_REQ_ERR;
+		CHECK(ibv_post_send(l.qp, &w1, &badwr) == 0, "post");
+		if (dropped) {
+			CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 0 && wc.status == IBV_WC_WR_FLUSH_ERR, "the first read, "
+			      "whose data the target never sent before refusing the next request: %s (IBV_WC_WR_FLUSH_ERR "
+			      "expected)", ibv_wc_status_str(wc.status));
+		} else {
+			CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 0 && wc.status == IBV_WC_SUCCESS, "the first read: %s",
+			      ibv_wc_status_str(wc.status));
+			for (uint32_t i = 0; i < 65536; i++)
+				CHECK(buf[65536 + i] == 0, "the first read, taken before the refusal: its data differs at byte %u",
+				      i);
+			CHECK(same(buf + 2 * 65536, PRF_BIG - 65536, 12), "the first read, taken before the refusal, completed "
+			      "with success without all its data");
+		}
+	} else {
+		CHECK(ibv_post_send(l.qp, &wb, &badwr) == 0, "post");
+	}
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == expect, "%s: status %d (%s)", pf_names[f],
+	      wc.status, ibv_wc_status_str(wc.status));
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_WR_FLUSH_ERR, "%s: the write after "
+	      "it: status %d (%s)", pf_names[f], wc.status, ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_ERR, "the requester's queue pair must be in the error state");
+	CHECK(!policy_abort(), "the policy abort did not stop the process");
+	policy_told_check(1, 0);
+	oob_put("pf-done", 1);
+	oob_get("pf-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void prot_b(int f)
+{
+	struct host h;
+	struct link l;
+	struct rmem m, x;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = f == PRF_NOFLAG_QP ? 0 : IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		      (f == PRF_AT_NOFLAG_QP ? 0 : IBV_ACCESS_REMOTE_ATOMIC);
+	g_max_dest_rd = 1;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, f == PRF_SHAPE ? PRF_BIG : 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
+		    (f == PRF_READ_NOFLAG ? 0 : IBV_ACCESS_REMOTE_READ) | (f == PRF_AT_NOFLAG_MR ? 0 : IBV_ACCESS_REMOTE_ATOMIC),
+		    "pg");
+	if (f == PRF_SHAPE)
+		fill(m.buf + 65536, PRF_BIG - 65536, 12);       /* what the first read must bring, after 64 KiB of zeros */
+	struct ibv_pd *pd2 = NULL;
+	memset(&x, 0, sizeof(x));
+	if (f == PRF_STALE) {
+		rmem_expose(&h, NULL, &x, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "pstale");
+		CHECK(ibv_dereg_mr(x.mr) == 0, "dereg_mr");
+		x.mr = ibv_reg_mr(h.pd, x.buf, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+		CHECK(x.mr, "reg_mr again");
+	} else if (f == PRF_NOFLAG_MR) {
+		rmem_expose(&h, NULL, &x, 4096, IBV_ACCESS_LOCAL_WRITE, "pnoflag");
+	} else if (f == PRF_PD) {
+		pd2 = ibv_alloc_pd(h.ctx);
+		rmem_expose(&h, pd2, &x, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ppd");
+	}
+	if (policy_abort())
+		policy_stop_expected();         /* its back end refuses the request, and its policy stops it there */
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	/* no verb from here until the requester has its answers */
+	oob_get("pf-done", 30000);
+	CHECK(!policy_abort(), "the policy abort did not stop the target");
+	for (uint32_t i = 0; i < 65536; i++)
+		CHECK(m.buf[i] == 0, "%s: the good write after the refused request landed (byte %u)", pf_names[f], i);
+	if (x.buf)
+		for (uint32_t i = 0; i < 4096; i++)
+			CHECK(x.buf[i] == 0, "%s: the refused request landed", pf_names[f]);
+	policy_told_check(1, 0);
+	CHECK(ibv_poll_cq(l.cq, 1, &wc) >= 0 && l.qp->state == IBV_QPS_ERR, "the target's queue pair must be in the error "
+	      "state at its next call");
+	oob_put("pf-end", 1);
+	ibv_dereg_mr(m.mr);
+	if (x.mr)
+		ibv_dereg_mr(x.mr);
+	if (pd2)
+		ibv_dealloc_pd(pd2);
+	link_destroy(&l);
+	free(m.buf);
+	free(x.buf);
+	host_close(&h);
+}
+
+#define PROT_SIDES(n, f) \
+	static void sc_prot_##n##_a(void) { prot_a(f); } \
+	static void sc_prot_##n##_b(void) { prot_b(f); }
+PROT_SIDES(key, PRF_KEY)
+PROT_SIDES(stale, PRF_STALE)
+PROT_SIDES(tag, PRF_TAG)
+PROT_SIDES(before, PRF_BEFORE)
+PROT_SIDES(after, PRF_AFTER)
+PROT_SIDES(wrap, PRF_WRAP)
+PROT_SIDES(noflag_mr, PRF_NOFLAG_MR)
+PROT_SIDES(noflag_qp, PRF_NOFLAG_QP)
+PROT_SIDES(pd, PRF_PD)
+PROT_SIDES(read_noflag, PRF_READ_NOFLAG)
+PROT_SIDES(shape, PRF_SHAPE)
+PROT_SIDES(at_align, PRF_AT_ALIGN)
+PROT_SIDES(at_noflag_mr, PRF_AT_NOFLAG_MR)
+PROT_SIDES(at_noflag_qp, PRF_AT_NOFLAG_QP)
+PROT_SIDES(at_after, PRF_AT_AFTER)
+
+/* ---- atomics (prefix atom-) ---------------------------------------------------------------------------------------
+ *
+ * Fetch-and-add and compare-and-swap on a reliable queue pair, executed by the target's applier as one CPU atomic on
+ * the word, the value found coming back into the requester's 8 bytes; the target calls no verb meanwhile. */
+
+/* atom-basic: the values found, compare-and-swap that stores and one that does not, order with writes and reads on
+ * the queue pair, sixty-four at once (more than max_rd_atomic: they wait their turn), an unsignaled one before a
+ * signaled one, and what the device says. What it says of atomics is checked after the first ones: with atomics off
+ * (RDMANY_ATOMIC=0, the run that must fail) the device says IBV_ATOMIC_NONE, and the scenario goes on to the post of
+ * the first fetch-and-add, whose refusal is what that run exists to see. */
+static void atom_basic_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_device_attr da;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	CHECK(da.max_qp_rd_atom == 16 && da.max_qp_init_rd_atom == 16, "max_qp_rd_atom %d, max_qp_init_rd_atom %d",
+	      da.max_qp_rd_atom, da.max_qp_init_rd_atom);
+	link_create(&l, &h, 2, 128, 4, 256);
+	uint64_t *res = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, res, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("at");
+	/* fetch-and-add: each returns the sum before it */
+	uint64_t expect = 1000;
+	for (uint32_t i = 0; i < 100; i++) {
+		res[0] = 0x5A5A5A5A5A5A5A5Aull;
+		int rc = post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &res[0], 8, r.addr, r.rkey, i + 1, 0, i,
+				     IBV_SEND_SIGNALED);
+		CHECK(rc == 0, "post of fetch-and-add %u: %s (the device says atomic_cap %d)", i, strerror(rc),
+		      da.atomic_cap);
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_FETCH_ADD &&
+		      wc.wr_id == i && wc.byte_len == 8, "fetch-and-add %u: status %d (%s), opcode %d, %u bytes", i, wc.status,
+		      ibv_wc_status_str(wc.status), wc.opcode, wc.byte_len);
+		CHECK(res[0] == expect, "fetch-and-add %u found %llu, %llu expected", i, (unsigned long long)res[0],
+		      (unsigned long long)expect);
+		expect += i + 1;
+	}
+	CHECK(da.atomic_cap == IBV_ATOMIC_GLOB, "atomic_cap %d, IBV_ATOMIC_GLOB (2) expected", da.atomic_cap);
+	/* compare-and-swap: equal (stores), then not equal (stores nothing); both return what was there */
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_CMP_AND_SWP, mr, &res[1], 8, r.addr, r.rkey, expect, 0xFEEDFACECAFEBEEFull, 200,
+			  IBV_SEND_SIGNALED) == 0, "post of compare-and-swap");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_COMP_SWAP &&
+	      wc.byte_len == 8 && res[1] == expect, "compare-and-swap (equal): status %d, found %llu, %llu expected", wc.status,
+	      (unsigned long long)res[1], (unsigned long long)expect);
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_CMP_AND_SWP, mr, &res[2], 8, r.addr, r.rkey, expect, 7, 201, IBV_SEND_SIGNALED) ==
+	      0, "post of compare-and-swap");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && res[2] == 0xFEEDFACECAFEBEEFull,
+	      "compare-and-swap (not equal): status %d, found 0x%llx", wc.status, (unsigned long long)res[2]);
+	/* order on the queue pair: a write (unsignaled), an add that sees it, a read that sees the add */
+	uint64_t *wv = &res[8];
+	*wv = 77;
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, wv, 8, r.addr + 8, r.rkey, 300, 0, 0) == 0, "post of the write");
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &res[3], 8, r.addr + 8, r.rkey, 1, 0, 301, IBV_SEND_SIGNALED) ==
+	      0, "post of the add after the write");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, &res[4], 8, r.addr + 8, r.rkey, 302, IBV_SEND_SIGNALED, 0) == 0,
+	      "post of the read after the add");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 301 && wc.status == IBV_WC_SUCCESS && res[3] == 77,
+	      "the add after the write found %llu (77 expected): status %d", (unsigned long long)res[3], wc.status);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 302 && wc.status == IBV_WC_SUCCESS && res[4] == 78,
+	      "the read after the add found %llu (78 expected): status %d", (unsigned long long)res[4], wc.status);
+	/* sixty-four at once on another word, in order, each finding the one before's sum */
+	for (uint32_t k = 0; k < 64; k++)
+		CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &res[64 + k], 8, r.addr + 16, r.rkey, 1, 0, 400 + k,
+				  IBV_SEND_SIGNALED) == 0, "post of add %u of 64", k);
+	for (uint32_t k = 0; k < 64; k++) {
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 400 + k,
+		      "add %u of 64: status %d, wr_id %llu", k, wc.status, (unsigned long long)wc.wr_id);
+		CHECK(res[64 + k] == k, "add %u of 64 found %llu", k, (unsigned long long)res[64 + k]);
+	}
+	/* an unsignaled one before a signaled one: its value is in place when the later one completes */
+	res[5] = res[6] = 0;
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &res[5], 8, r.addr + 16, r.rkey, 1, 0, 500, 0) == 0, "post");
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &res[6], 8, r.addr + 16, r.rkey, 1, 0, 501, IBV_SEND_SIGNALED) ==
+	      0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 501 && wc.status == IBV_WC_SUCCESS, "the signaled add: status %d",
+	      wc.status);
+	CHECK(res[5] == 64 && res[6] == 65, "the unsignaled add found %llu (64), the signaled %llu (65)",
+	      (unsigned long long)res[5], (unsigned long long)res[6]);
+	CHECK(poll_one(&l, &wc, 100) == 0, "the unsignaled add completed");
+	oob_put64("at-sum", expect);
+	oob_put("at-end", 1);
+	oob_get("at-checked", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(res);
+	host_close(&h);
+}
+
+static void atom_basic_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "at");
+	uint64_t *w = (uint64_t *)(void *)m.buf;
+	w[0] = 1000;
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("at-end", 120000);              /* no verb meanwhile */
+	(void)oob_get64("at-sum", 1000);
+	CHECK(w[0] == 0xFEEDFACECAFEBEEFull, "the word swapped holds 0x%llx", (unsigned long long)w[0]);
+	CHECK(w[1] == 78 && w[2] == 66, "the other words hold %llu (78) and %llu (66)", (unsigned long long)w[1],
+	      (unsigned long long)w[2]);
+	for (uint32_t i = 3; i < 512; i++)
+		CHECK(w[i] == 0, "word %u of the region changed", i);
+	oob_put("at-checked", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* atom-concurrent: atomicity against everything else that is atomic on the word (IBV_ATOMIC_GLOB). Two queue pairs,
+ * each from a thread of its own, add 1 to one word AC_N times while a thread of the target adds 1 to it AC_N times with
+ * its own CPU atomic: the word ends at 3 * AC_N, and the values the requester's adds found are all different. */
+#define AC_N 2000u
+struct ac_thread {
+	struct link *l;
+	struct ibv_mr *mr;
+	uint64_t *found;
+	struct rref r;
+};
+
+static void *ac_adds(void *arg)
+{
+	struct ac_thread *a = arg;
+	struct ibv_wc wc;
+
+	for (uint32_t i = 0; i < AC_N; i++) {
+		CHECK(post_atomic(a->l, IBV_WR_ATOMIC_FETCH_AND_ADD, a->mr, &a->found[i], 8, a->r.addr, a->r.rkey, 1, 0, i,
+				  IBV_SEND_SIGNALED) == 0, "post of add %u", i);
+		CHECK(poll_one(a->l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "add %u: status %d", i,
+		      wc.status);
+	}
+	return NULL;
+}
+
+static int cmp_u64(const void *x, const void *y)
+{
+	uint64_t a = *(const uint64_t *)x, b = *(const uint64_t *)y;
+	return a < b ? -1 : a > b;
+}
+
+static void atom_concurrent_a(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ac_thread t[2];
+	pthread_t tid[2];
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint64_t *found = page_alloc(2 * AC_N * 8);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, found, 2 * AC_N * 8, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (int k = 0; k < 2; k++) {
+		link_create(&l[k], &h, 2, 4, 4, 16);
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	}
+	struct rref r = rref_get("ac");
+	oob_put("ac-go", 1);
+	for (int k = 0; k < 2; k++) {
+		t[k] = (struct ac_thread){ &l[k], mr, found + (size_t)k * AC_N, r };
+		pthread_create(&tid[k], NULL, ac_adds, &t[k]);
+	}
+	for (int k = 0; k < 2; k++)
+		pthread_join(tid[k], NULL);
+	qsort(found, 2 * AC_N, 8, cmp_u64);
+	for (uint32_t i = 1; i < 2 * AC_N; i++)
+		CHECK(found[i] != found[i - 1], "two adds found the same value %llu", (unsigned long long)found[i]);
+	CHECK(found[2 * AC_N - 1] < 3 * AC_N, "an add found %llu, beyond every add", (unsigned long long)found[2 * AC_N - 1]);
+	oob_put("ac-done", 1);
+	oob_get("ac-checked", 60000);
+	ibv_dereg_mr(mr);
+	for (int k = 0; k < 2; k++)
+		link_destroy(&l[k]);
+	free(found);
+	host_close(&h);
+}
+
+static void atom_concurrent_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_ATOMIC;
+	host_open(&h);
+	for (int k = 0; k < 2; k++)
+		link_create(&l[k], &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_ATOMIC, "ac");
+	for (int k = 0; k < 2; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	uint64_t *w = (uint64_t *)(void *)m.buf;
+	oob_get("ac-go", 30000);
+	/* this host's own CPU atomics on the same word, each after one of the requester's at least (while they come):
+	 * the two kinds interleave */
+	int waiting = 1;
+	for (uint32_t i = 0; i < AC_N; i++) {
+		uint64_t seen = __atomic_add_fetch(w, 1, __ATOMIC_SEQ_CST);
+		uint64_t until = now_ns_t() + 500000;
+		while (waiting && __atomic_load_n(w, __ATOMIC_SEQ_CST) == seen)
+			if (now_ns_t() > until)
+				waiting = 0;    /* the requester's adds are over: the rest at once */
+	}
+	oob_get("ac-done", 120000);
+	CHECK(__atomic_load_n(w, __ATOMIC_SEQ_CST) == 3 * AC_N, "the word holds %llu, %u expected",
+	      (unsigned long long)__atomic_load_n(w, __ATOMIC_SEQ_CST), 3 * AC_N);
+	oob_put("ac-checked", 1);
+	ibv_dereg_mr(m.mr);
+	for (int k = 0; k < 2; k++)
+		link_destroy(&l[k]);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-many-qps: one-sided operations on many queue pairs of one link (RDMANY_TEST_MANY_QPS, 300 by default): each
+ * queue pair writes its own 8 bytes of the target's region, adds to the next 8 and reads both back, the target
+ * calling no verb meanwhile. The back end's entries are indexed by the queue pair number's low 16 bits, made on
+ * demand (backend_link.c, tb_rqp_new): before, the seventeenth queue pair of a link had none, and its peer's requests
+ * were refused. Needs a link that takes that many queue pairs toward one peer (M1's indexed slots). */
+static unsigned many_qps(void)
+{
+	const char *v = getenv("RDMANY_TEST_MANY_QPS");
+	unsigned n = v && *v ? (unsigned)strtoul(v, NULL, 0) : 300;
+	return n ? n : 1;
+}
+
+static void many_qps_a(void)
+{
+	unsigned n = many_qps();
+	struct host h;
+	struct link *l = calloc(n, sizeof(*l));
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint64_t *res = page_alloc((size_t)n * 32);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, res, (size_t)n * 32, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(l && mr, "reg_mr");
+	for (unsigned i = 0; i < n; i++) {
+		link_create(&l[i], &h, 2, 4, 4, 8);
+		CHECK(link_connect(&l[i], (int)i) == 0, "connect %u of %u", i, n);
+	}
+	struct rref r = rref_get("mq");
+	for (unsigned i = 0; i < n; i++) {
+		uint64_t *w = &res[4 * i];
+		w[0] = 1000000u + i;
+		CHECK(post_rma(&l[i], IBV_WR_RDMA_WRITE, mr, &w[0], 8, r.addr + 64ull * i, r.rkey, 1, 0, 0) == 0,
+		      "write of queue pair %u", i);
+		CHECK(post_atomic(&l[i], IBV_WR_ATOMIC_FETCH_AND_ADD, mr, &w[1], 8, r.addr + 64ull * i + 8, r.rkey, i + 1, 0, 2,
+				  IBV_SEND_SIGNALED) == 0, "add of queue pair %u", i);
+		CHECK(post_rma(&l[i], IBV_WR_RDMA_READ, mr, &w[2], 16, r.addr + 64ull * i, r.rkey, 3, IBV_SEND_SIGNALED, 0) == 0,
+		      "read of queue pair %u", i);
+	}
+	for (unsigned i = 0; i < n; i++) {
+		uint64_t *w = &res[4 * i];
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS, "the add of queue pair "
+		      "%u of %u: status %d (%s)", i, n, wc.status, ibv_wc_status_str(wc.status));
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == 3 && wc.status == IBV_WC_SUCCESS, "the read of queue pair "
+		      "%u: status %d (%s)", i, wc.status, ibv_wc_status_str(wc.status));
+		CHECK(w[1] == 0 && w[2] == 1000000u + i && w[3] == i + 1, "queue pair %u: the add found %llu, the read %llu and "
+		      "%llu", i, (unsigned long long)w[1], (unsigned long long)w[2], (unsigned long long)w[3]);
+	}
+	oob_put("mq-end", 1);
+	oob_get("mq-checked", 60000);
+	for (unsigned i = 0; i < n; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	free(res);
+	free(l);
+	host_close(&h);
+}
+
+static void many_qps_b(void)
+{
+	unsigned n = many_qps();
+	struct host h;
+	struct link *l = calloc(n, sizeof(*l));
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	CHECK(l, "calloc");
+	host_open(&h);
+	for (unsigned i = 0; i < n; i++)
+		link_create(&l[i], &h, 1, 4, 4, 8);
+	rmem_expose(&h, NULL, &m, (size_t)n * 64, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "mq");
+	for (unsigned i = 0; i < n; i++)
+		CHECK(link_connect(&l[i], (int)i) == 0, "connect %u of %u", i, n);
+	oob_get("mq-end", 120000);              /* no verb meanwhile */
+	for (unsigned i = 0; i < n; i++) {
+		uint64_t *w = (uint64_t *)(void *)(m.buf + 64ull * i);
+		CHECK(w[0] == 1000000u + i && w[1] == i + 1, "queue pair %u: the target's words hold %llu and %llu", i,
+		      (unsigned long long)w[0], (unsigned long long)w[1]);
+	}
+	oob_put("mq-checked", 1);
+	for (unsigned i = 0; i < n; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(m.mr);
+	free(m.buf);
+	free(l);
+	host_close(&h);
+}
+
+/* os-qp-index-clash: two queue pairs of one link whose numbers share their low 16 bits (a glue that numbers its queue
+ * pairs itself could make them; the engine's and the module's allocators do not): the second one's ready-to-receive
+ * is refused with EEXIST and a line, never left without a one-sided entry; the first one works on. Engine only (a
+ * queue pair of a chosen number: rdmany_verbs_create_qp_num). */
+#ifndef main
+static void clash_a(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr;
+	struct ibv_qp_init_attr ia;
+	g_qp_type = IBV_QPT_RC;
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);
+	host_open(&h);
+	link_create(&l1, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	l2 = (struct link){ &h, ibv_create_cq(h.ctx, 16, NULL, NULL, 0), NULL, 2 };
+	memset(&ia, 0, sizeof(ia));
+	ia.send_cq = ia.recv_cq = l2.cq;
+	ia.qp_type = IBV_QPT_RC;
+	ia.cap.max_send_wr = ia.cap.max_recv_wr = 4;
+	ia.cap.max_send_sge = ia.cap.max_recv_sge = 1;
+	l2.qp = rdmany_verbs_create_qp_num(h.pd, &ia, (l1.qp->qp_num ^ 0x10000u) & 0xFFFFFFu);
+	CHECK(l2.cq && l2.qp, "a queue pair of number 0x%x", (l1.qp->qp_num ^ 0x10000u) & 0xFFFFFFu);
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	attr.qp_access_flags = IBV_ACCESS_REMOTE_WRITE;
+	CHECK(ibv_modify_qp(l2.qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	int rc = link_connect_to(&l2, 0x777777);
+	CHECK(rc == EEXIST, "ready-to-receive of a queue pair whose number shares its low 16 bits with another of the link: "
+	      "%d (%s), EEXIST expected", rc, strerror(rc));
+	CHECK(l2.qp->state == IBV_QPS_INIT, "the refused queue pair stays in INIT (state %d)", l2.qp->state);
+	/* the first one works on */
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	struct rref r = rref_get("qc");
+	fill(buf, 64, 5);
+	CHECK(post_rma(&l1, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l1, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the first queue pair's write: status %d",
+	      wc.status);
+	oob_put("qc-end", 1);
+	CHECK(ibv_destroy_qp(l2.qp) == 0 && ibv_destroy_cq(l2.cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	link_destroy(&l1);
+	free(buf);
+	host_close(&h);
+}
+
+static void clash_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "qc");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("qc-end", 30000);
+	CHECK(same(m.buf, 64, 5), "the first queue pair's write is not in memory");
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+#else
+static void clash_a(void) { printf("  (a queue pair of a chosen number: the engine's own build only)\n"); }
+static void clash_b(void) { }
+#endif
+
+/* atom-peer-without: a peer whose library takes one-sided operations but no atomics (RDMANY_ATOMIC=0): the atomic
+ * completes as a remote invalid request, the queue pair fails and the policy is told; at that peer the device says
+ * IBV_ATOMIC_NONE and refuses an atomic at the post. */
+static void atom_without_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint64_t *res = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, res, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("aw");
+	if (policy_abort())
+		policy_stop_expected();
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, res, 8, r.addr, r.rkey, 1, 0, 1, IBV_SEND_SIGNALED) == 0,
+	      "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR && wc.wr_id == 1 &&
+	      wc.opcode == IBV_WC_FETCH_ADD, "an atomic toward a peer without atomics: status %d (%s)", wc.status,
+	      ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state");
+	CHECK(!policy_abort(), "the policy abort did not stop the process");
+	policy_told_check(1, 0);
+	oob_put("aw-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(res);
+	host_close(&h);
+}
+
+static void atom_without_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_device_attr da;
+	setenv("RDMANY_ATOMIC", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_ATOMIC;
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0 && da.atomic_cap == IBV_ATOMIC_NONE && da.max_qp_rd_atom == 16,
+	      "with RDMANY_ATOMIC=0: atomic_cap %d (IBV_ATOMIC_NONE), reads still %d", da.atomic_cap, da.max_qp_rd_atom);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_ATOMIC, "aw");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, m.mr, m.buf + 64, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) ==
+	      EOPNOTSUPP, "an atomic must be refused at the post with RDMANY_ATOMIC=0");
+	if (policy_abort())
+		policy_wait_stopped(1, 30000);
+	else
+		oob_get("aw-end", 30000);
+	for (uint32_t i = 0; i < 4096; i++)
+		CHECK(m.buf[i] == 0, "the refused atomic changed the region");
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-dereg-bind-race (the protection review of A2, MEDIUM): regions registered with remote write and deregistered
+ * in a loop on one thread while another thread takes the context's first queue pair to ready-to-receive (where the
+ * provider makes the engine's twins of every region of the context, rdmany_twins): no region deregistered meanwhile
+ * may keep a twin. Each round opens a new context; the keys deregistered while the bind ran are given to the peer,
+ * which writes to each through an unreliable queue pair: nothing may land. A stress loop (DB_ROUNDS rounds): the
+ * race it guards against sits in the provider (rdmany_dereg_mr), so it means most through the provider. */
+#define DB_ROUNDS 20u
+#define DB_KEYS   64u
+struct db_loop {
+	struct ibv_pd *pd;
+	uint8_t *buf;
+	int stop;                       /* atomic builtins */
+	uint32_t n;             /* regions deregistered so far */
+	uint32_t keys[1024];            /* the key of region i, at i % 1024 */
+};
+
+static void *db_regs(void *arg)
+{
+	struct db_loop *d = arg;
+
+	while (!__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE)) {
+		struct ibv_mr *mr = ibv_reg_mr(d->pd, d->buf, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+		if (!mr)
+			continue;
+		uint32_t i = __atomic_load_n(&d->n, __ATOMIC_ACQUIRE);
+		d->keys[i % 1024] = mr->rkey;
+		CHECK(ibv_dereg_mr(mr) == 0, "dereg_mr");
+		__atomic_store_n(&d->n, i + 1, __ATOMIC_RELEASE);
+	}
+	return NULL;
+}
+
+static void db_race_a(void)
+{
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	for (uint32_t round = 0; round < DB_ROUNDS; round++) {
+		struct host h;
+		struct link l;
+		struct db_loop *d = calloc(1, sizeof(*d));
+		pthread_t tid;
+		char key[48];
+		host_open(&h);
+		link_create(&l, &h, 2, 4, 4, 16);
+		d->pd = h.pd;
+		d->buf = page_alloc(4096);
+		pthread_create(&tid, NULL, db_regs, d);
+		uint32_t before = __atomic_load_n(&d->n, __ATOMIC_ACQUIRE);
+		CHECK(link_connect(&l, (int)round) == 0, "connect, round %u", round);
+		uint32_t after = __atomic_load_n(&d->n, __ATOMIC_ACQUIRE) + 1;        /* the one deregistered as the bind returned too */
+		__atomic_store_n(&d->stop, 1, __ATOMIC_RELEASE);
+		pthread_join(tid, NULL);
+		if (after > __atomic_load_n(&d->n, __ATOMIC_ACQUIRE))
+			after = __atomic_load_n(&d->n, __ATOMIC_ACQUIRE);
+		uint32_t first = after - before > DB_KEYS ? after - DB_KEYS : before, nk = after - first;
+		snprintf(key, sizeof(key), "db-%u-addr", round);
+		oob_put64(key, (uintptr_t)d->buf);
+		for (uint32_t k = 0; k < nk; k++) {
+			snprintf(key, sizeof(key), "db-%u-k%u", round, k);
+			oob_put(key, d->keys[(first + k) % 1024]);
+		}
+		snprintf(key, sizeof(key), "db-%u-n", round);
+		oob_put(key, nk + 1);           /* + 1: never 0 */
+		snprintf(key, sizeof(key), "db-%u-done", round);
+		oob_get(key, 30000);
+		struct ibv_wc wc;
+		for (int i = 0; i < 20; i++) {
+			ibv_poll_cq(l.cq, 1, &wc);      /* what may still arrive is applied */
+			nap_ms(1);
+		}
+		for (uint32_t i = 0; i < 4096; i++)
+			CHECK(d->buf[i] == 0, "round %u: a write with a key deregistered while the first queue pair was bound "
+			      "landed (byte %u)", round, i);
+		link_destroy(&l);
+		free(d->buf);
+		free(d);
+		host_close(&h);
+		snprintf(key, sizeof(key), "db-%u-closed", round);
+		oob_put(key, 1);
+	}
+}
+
+static void db_race_b(void)
+{
+	struct host h;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	uint8_t *src = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 4096, IBV_ACCESS_LOCAL_WRITE);
+	uint32_t tried = 0;
+	fill(src, 64, 9);
+	for (uint32_t round = 0; round < DB_ROUNDS; round++) {
+		struct link l;
+		struct ibv_wc wc;
+		char key[48];
+		link_create(&l, &h, 1, DB_KEYS + 4, 4, DB_KEYS + 8);
+		CHECK(link_connect(&l, (int)round) == 0, "connect, round %u", round);
+		snprintf(key, sizeof(key), "db-%u-n", round);
+		uint32_t nk = oob_get(key, 30000) - 1;
+		tried += nk;
+		snprintf(key, sizeof(key), "db-%u-addr", round);
+		uint64_t addr = oob_get64(key, 30000);
+		for (uint32_t k = 0; k < nk; k++) {
+			snprintf(key, sizeof(key), "db-%u-k%u", round, k);
+			uint32_t rkey = oob_get(key, 30000);
+			CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 64, addr, rkey, k, IBV_SEND_SIGNALED, 0) == 0, "post");
+			CHECK(poll_one(&l, &wc, 30000) == 1, "the write with key %u", k);
+		}
+		snprintf(key, sizeof(key), "db-%u-done", round);
+		oob_put(key, 1);
+		snprintf(key, sizeof(key), "db-%u-closed", round);
+		oob_get(key, 30000);
+		link_destroy(&l);
+	}
+	printf("  [port %u] %u keys deregistered while a first queue pair was bound were tried: none landed\n", g_port,
+	       tried);
+	fflush(stdout);
+	CHECK(tried > 0, "no region was deregistered while a first queue pair was bound: the race was not exercised");
+	ibv_dereg_mr(mr);
+	free(src);
+	host_close(&h);
+}
+
+/* os-read-budget (the protection review of A2, M5): a peer's reads are served in passes of a bounded size, so that
+ * this end's own calls keep their pace while it serves them. B reads 16 x 16 MiB from A at once; meanwhile A sends
+ * small messages to B on another queue pair and times each ibv_post_send (which runs the back end's progress, and
+ * with it the answer pass). Before the budget one pass served everything the window took, and on a link with the
+ * hardware's flow control (the striped cable) that is all of it.
+ * What the code guarantees is checked: the most read data one answer pass sent (the engine's own build, at most
+ * RB_PASS_MAX), and the processor time of the longest ibv_post_send in this thread, which holds the work of the
+ * passes it ran and nothing of the time the thread waited for a processor: under RB_MAX_MS. The wall-clock time of
+ * the longest post is a figure, printed: it depends on the host's load, not on the code (it was 20.058 ms once at a
+ * load average of 18.6 on 32 threads, the budget in force; a fraction of a millisecond on a quiet host). */
+#define RB_READS  16u
+#define RB_LEN    (16u << 20)
+#define RB_MAX_MS 20u
+#define RB_PASS_MAX (256u * 1024u)       /* backend_link.c, TB_RMA_SERVE_BUDGET */
+#ifndef main
+static long rb_pass_max(void)
+{
+	struct rdmany_helper_stats st;
+	rdmany_debug_helper_stats(&st, 0);
+	return (long)st.rma_pass_max;
+}
+#else
+static long rb_pass_max(void)
+{
+	return -1;
+}
+#endif
+static uint64_t thread_cpu_ns(void)
+{
+	struct timespec ts;
+
+	CHECK(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) == 0, "this thread's processor time");
+	return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+static void read_budget_a(void)
+{
+	struct host h;
+	struct link lr, ls;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&lr, &h, 2, 4, 4, 16);
+	link_create(&ls, &h, 2, 16, 4, 32);
+	rmem_expose(&h, NULL, &m, (size_t)RB_READS * RB_LEN, IBV_ACCESS_REMOTE_READ, "rb");
+	memset(m.buf, 0x3C, (size_t)RB_READS * RB_LEN);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&lr, 0) == 0 && link_connect(&ls, 1) == 0, "connect");
+	(void)rb_pass_max();
+	oob_put("rb-go", 1);
+	uint64_t worst = 0, worst_cpu = 0, sends = 0;
+	while (!oob_exists("rb-done")) {
+		uint64_t t0 = now_ns_t(), c0 = thread_cpu_ns();
+		CHECK(post_send(&ls, mr, buf, 64, sends) == 0, "post_send");
+		uint64_t dc = thread_cpu_ns() - c0, dt = now_ns_t() - t0;
+		if (dt > worst)
+			worst = dt;
+		if (dc > worst_cpu)
+			worst_cpu = dc;
+		CHECK(poll_one(&ls, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "send %llu: status %d",
+		      (unsigned long long)sends, wc.status);
+		sends++;
+	}
+	long pass = rb_pass_max();
+	double load = -1;
+	if (getloadavg(&load, 1) != 1)
+		load = -1;
+	printf("  [port %u] %llu sends while %u reads of %u MiB were served: the longest ibv_post_send %.3f ms of processor "
+	       "time, %.3f ms of wall-clock time (a figure: load average %.1f), the most read data in one answer pass %ld "
+	       "bytes\n", g_port, (unsigned long long)sends, RB_READS, RB_LEN >> 20, worst_cpu / 1e6, worst / 1e6, load,
+	       pass);
+	fflush(stdout);
+	if (pass >= 0)
+		CHECK(pass <= (long)RB_PASS_MAX, "one answer pass sent %ld bytes of read data, %u at most", pass, RB_PASS_MAX);
+	CHECK(worst_cpu < (uint64_t)RB_MAX_MS * 1000000u, "an ibv_post_send took %.3f ms of processor time while the "
+	      "peer's reads were served (%u ms at most)", worst_cpu / 1e6, RB_MAX_MS);
+	oob_put("rb-checked", 1);
+	ibv_dereg_mr(mr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&lr);
+	link_destroy(&ls);
+	free(buf);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void read_budget_b(void)
+{
+	struct host h;
+	struct link lr, ls;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	link_create(&lr, &h, 1, RB_READS + 4, 4, RB_READS + 8);
+	link_create(&ls, &h, 1, 4, 16, 32);
+	uint8_t *dst = page_alloc((size_t)RB_READS * RB_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, dst, (size_t)RB_READS * RB_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	for (uint32_t i = 0; i < 16; i++)
+		CHECK(post_recv(&ls, mr, dst + 64ull * i, 64, 100 + i) == 0, "post_recv");
+	CHECK(link_connect(&lr, 0) == 0 && link_connect(&ls, 1) == 0, "connect");
+	struct rref r = rref_get("rb");
+	oob_get("rb-go", 30000);
+	for (uint32_t i = 0; i < RB_READS; i++)
+		CHECK(post_rma(&lr, IBV_WR_RDMA_READ, mr, dst + (size_t)i * RB_LEN, RB_LEN, r.addr + (size_t)i * RB_LEN, r.rkey, i,
+			       IBV_SEND_SIGNALED, 0) == 0, "post of read %u", i);
+	uint32_t done = 0;
+	uint64_t end = now_ms() + 120000;
+	while (done < RB_READS) {
+		if (ibv_poll_cq(lr.cq, 1, &wc) == 1) {
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == done, "read %u: status %d", done, wc.status);
+			done++;
+		}
+		if (ibv_poll_cq(ls.cq, 1, &wc) == 1) {
+			CHECK(wc.status == IBV_WC_SUCCESS, "receive: status %d", wc.status);
+			CHECK(post_recv(&ls, mr, dst + 64ull * (wc.wr_id - 100), 64, wc.wr_id) == 0, "post_recv");
+		}
+		CHECK(now_ms() < end, "%u reads of %u after 120 s", done, RB_READS);
+	}
+	oob_put("rb-done", 1);
+	/* the sender's last send may wait for this end's take */
+	uint64_t until = now_ms() + 30000;
+	while (!oob_exists("rb-checked") && now_ms() < until) {
+		if (ibv_poll_cq(ls.cq, 1, &wc) == 1 && wc.status == IBV_WC_SUCCESS)
+			post_recv(&ls, mr, dst + 64ull * (wc.wr_id - 100), 64, wc.wr_id);
+	}
+	for (uint32_t i = 0; i < RB_READS; i++)
+		CHECK(dst[(size_t)i * RB_LEN + 4096] == 0x3C && dst[(size_t)(i + 1) * RB_LEN - 1] == 0x3C, "read %u's data", i);
+	ibv_dereg_mr(mr);
+	link_destroy(&lr);
+	link_destroy(&ls);
+	free(dst);
+	host_close(&h);
+}
+
+/* os-read-budget-edge (the second review of M5, HIGH): the budget cut must never grow a piece. B reads 262,138
+ * bytes (the pass's 256 KiB budget less 6), then 10 bytes that end at the end of A's region, in one go, so that one
+ * pass serves the second read with 6 bytes of budget left. A's region is followed by a canary page. Every byte B
+ * gets is the region's, the canary never travels, and the link survives (a later read completes). Before the fix the
+ * piece was raised to 16 bytes: 6 past the region, and the requester gave the link up at read data longer than its
+ * read. */
+#define RE_REGION (1u << 20)
+static void read_edge_a(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(RE_REGION + 4096);
+	fill(buf, RE_REGION, 6);
+	memset(buf + RE_REGION, 0xCC, 4096);    /* the canary: not registered, never to be read */
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, RE_REGION, IBV_ACCESS_REMOTE_READ);
+	CHECK(mr, "reg_mr");
+	oob_put64("re-addr", (uintptr_t)buf);
+	oob_put("re-key", mr->rkey);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("re-end", 60000);               /* no verb meanwhile */
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void read_edge_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 4, 16);
+	uint8_t *dst = page_alloc(RE_REGION + 8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, dst, RE_REGION + 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint64_t addr = oob_get64("re-addr", 30000);
+	uint32_t rkey = oob_get("re-key", 30000);
+	const uint32_t first = 256u * 1024u - 6u, last = 10u;
+	memset(dst, 0x77, RE_REGION + 8192);
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst, first, addr, rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst + RE_REGION, last, addr + RE_REGION - last, rkey, 2, IBV_SEND_SIGNALED, 0) ==
+	      0, "post");
+	for (uint64_t id = 1; id <= 2; id++)
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == id, "read %llu: status %d (%s)",
+		      (unsigned long long)id, wc.status, ibv_wc_status_str(wc.status));
+	CHECK(same(dst, first, 6), "the first read's data is not the region's");
+	/* the second read: the region's last 10 bytes, and nothing after them in this end's memory */
+	uint8_t ref[16];
+	uint8_t *whole = page_alloc(RE_REGION);
+	fill(whole, RE_REGION, 6);
+	memcpy(ref, whole + RE_REGION - last, last);
+	CHECK(!memcmp(dst + RE_REGION, ref, last), "the second read's data is not the region's last bytes");
+	for (uint32_t i = last; i < 64; i++)
+		CHECK(dst[RE_REGION + i] == 0x77, "byte %u after the second read's buffer was written (0x%02x: the canary's is "
+		      "0xcc)", i, dst[RE_REGION + i]);
+	free(whole);
+	/* the link survived */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, dst + RE_REGION + 4096, 64, addr, rkey, 3, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 3, "a read after them: status %d (%s)",
+	      wc.status, ibv_wc_status_str(wc.status));
+	oob_put("re-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(dst);
+	host_close(&h);
+}
+
+/* os-rseq-2g, os-rseq-4g (the third protection review, N6): request numbers near 2^31 and 2^32. Both ends start
+ * their one-sided request numbers at RDMANY_TEST_RSEQ_START (the suite's build only), the target holds its read data
+ * back RS_DELAY_MS (RDMANY_TEST_RMA_DELAY_READS_MS). The requester posts RS writes, then a read: the read must not
+ * complete before its data (with 32-bit serial comparisons it completed at once, the requester's "done" of 0 then
+ * reading as ahead of it: case A, 2^31), and a read numbered 0 on the wire (2^32 in 64 bits: case B) must wait too
+ * (a 32-bit number wrapped to 0 read as "not one-sided"). Then more requests across the boundary complete in order
+ * and right. */
+#define RS_DELAY_MS 300u
+static void rseq_a(uint32_t writes)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 4;
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 128);
+	uint8_t *buf = page_alloc(65536);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 65536, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("rs");
+	for (uint32_t i = 0; i < writes; i++) {
+		fill(buf, 64, i);
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr + 64ull * i, r.rkey, i,
+			       i + 1 == writes ? IBV_SEND_SIGNALED : 0, 0) == 0, "post of write %u", i);
+	}
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == writes - 1, "the writes: status %d",
+	      wc.status);
+	memset(buf + 32768, 0x5A, 4096);
+	uint64_t t0 = now_ms();
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf + 32768, 4096, r.addr + 16384, r.rkey, 100, IBV_SEND_SIGNALED, 0) == 0,
+	      "post of the read");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 100, "the read: status %d (%s)",
+	      wc.status, ibv_wc_status_str(wc.status));
+	uint64_t took = now_ms() - t0;
+	CHECK(took >= RS_DELAY_MS - 50, "the read completed after %llu ms, before its data (held back %u ms)",
+	      (unsigned long long)took, RS_DELAY_MS);
+	CHECK(same(buf + 32768, 4096, 77), "the read's data is not the target's");
+	/* more across the boundary: writes, an atomic, a read, in order */
+	for (uint32_t i = 0; i < 40; i++)
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr + 64ull * (i % 64), r.rkey, 200 + i, 0, 0) == 0, "post");
+	uint64_t *res = (uint64_t *)(void *)(buf + 40960);
+	*res = 99;
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, res, 8, r.addr + 20480, r.rkey, 1, 0, 300, IBV_SEND_SIGNALED) == 0,
+	      "post of the add");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf + 49152, 4096, r.addr + 16384, r.rkey, 301, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 300 && wc.status == IBV_WC_SUCCESS && *res == 0, "the add: status %d, "
+	      "found %llu", wc.status, (unsigned long long)*res);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 301 && wc.status == IBV_WC_SUCCESS && same(buf + 49152, 4096, 77),
+	      "the last read: status %d", wc.status);
+	oob_put("rs-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void rseq_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 4;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "rs");
+	fill(m.buf + 16384, 4096, 77);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("rs-end", 60000);               /* no verb meanwhile */
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_rseq_2g_a(void) { rseq_a(32); }      /* from 0x7FFFFFF0: the read is 0x80000010 */
+static void sc_rseq_4g_a(void) { rseq_a(16); }      /* from 0xFFFFFFF0: the read is 2^32, 0 on the wire */
+/* reg-memlock: a registration the kernel refuses for the locked-memory limit says so (the provider's Linux seam,
+ * memlock_say): the soft limit lowered to 64 KiB, a region of 4 MiB is refused with ENOMEM, and one line names the
+ * limit and the way to raise it. Through the provider only: the engine's own build pins nothing at registration. As
+ * root (CAP_IPC_LOCK lifts the limit) the registration succeeds and the scenario says so. */
+#ifdef main
+static void reg_memlock(void)
+{
+	struct host h;
+	struct rlimit rl, low;
+	char path[256], text[4096] = "";
+	host_open(&h);
+	CHECK(getrlimit(RLIMIT_MEMLOCK, &rl) == 0, "getrlimit");
+	low.rlim_cur = 64u << 10;
+	low.rlim_max = rl.rlim_max;
+	CHECK(setrlimit(RLIMIT_MEMLOCK, &low) == 0, "setrlimit: %s", strerror(errno));
+	snprintf(path, sizeof(path), "%s/memlock-stderr", g_dir);
+	int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0600), saved = dup(2);
+	CHECK(fd >= 0 && saved >= 0, "open %s", path);
+	fflush(stderr);
+	dup2(fd, 2);
+	uint8_t *buf = page_alloc(4u << 20);
+	errno = 0;
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4u << 20, IBV_ACCESS_LOCAL_WRITE);
+	int e = errno;
+	fflush(stderr);
+	dup2(saved, 2);
+	close(saved);
+	CHECK(setrlimit(RLIMIT_MEMLOCK, &rl) == 0, "setrlimit back");
+	if (mr && geteuid() == 0) {
+		printf("  [port %u] as root the locked-memory limit does not apply (CAP_IPC_LOCK): nothing to see\n", g_port);
+		ibv_dereg_mr(mr);
+	} else {
+		CHECK(!mr && e == ENOMEM, "a region of 4 MiB under a 64 KiB locked-memory limit: %s, errno %d (ENOMEM expected)",
+		      mr ? "registered" : "refused", e);
+		ssize_t n = pread(fd, text, sizeof(text) - 1, 0);
+		text[n > 0 ? n : 0] = '\0';
+		CHECK(strstr(text, "RLIMIT_MEMLOCK") && strstr(text, "memlock unlimited") && strstr(text, "ulimit -l"),
+		      "no line on the locked-memory limit; stderr held: %s", text);
+		if (mr)
+			ibv_dereg_mr(mr);
+	}
+	close(fd);
+	free(buf);
+	host_close(&h);
+}
+#else
+static void reg_memlock(void)
+{
+	printf("  [port %u] the engine's own build pins nothing at registration: through the provider only\n", g_port);
+}
+#endif
+
+/* os-prot-qp-err (the protection review of A2, HIGH): a target whose application moved its reliable queue pair to the
+ * error state, and keeps it there, answers its peer's one-sided request with a refusal and goes on: the request
+ * completes IBV_WC_RETRY_EXC_ERR at the requester, nothing lands, and the target's policy is never told (under the
+ * policy abort it is not stopped; under error its hook is called 0 times). Its failure is its own application's, not
+ * the peer's request's: a peer racing a normal teardown, or a hostile one, must not stop it. The requester runs with
+ * no policy (its own queue pair fails for its peer's sake, which is told as usual). */
+static void qp_err_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("qe");
+	/* a first write lands (its completion says so) before the target moves to the error state: the channel is up
+	 * then. Through the provider, where the link opens at ready-to-receive, the target's transition could come
+	 * before, and that order is a limit (docs 22.5): the write waits for a channel that never comes, until the
+	 * peer-wait bound */
+	uint32_t one = 1;
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, &one, 4, r.addr + 4096, r.rkey, 2, IBV_SEND_SIGNALED | IBV_SEND_INLINE,
+		       0) == 0, "post of the first write");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS, "the first write: status %d "
+	      "(%s)", wc.status, ibv_wc_status_str(wc.status));
+	oob_get("qe-err", 30000);
+	fill(buf, 64, 3);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_RETRY_EXC_ERR, "a write toward a queue "
+	      "pair in the error state: status %d (%s), IBV_WC_RETRY_EXC_ERR expected", wc.status, ibv_wc_status_str(wc.status));
+	oob_put("qe-done", 1);
+	oob_get("qe-alive", 30000);             /* the target was not stopped */
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void qp_err_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr = { .qp_state = IBV_QPS_ERR };
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 8192, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "qe");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	volatile uint32_t *first = (volatile uint32_t *)(m.buf + 4096);
+	uint64_t up = now_ms() + 10000;
+	for (unsigned spins = 0; *first != 1; spins++)
+		CHECK((spins & 0xFFF) || now_ms() < up, "the requester's first write never landed");
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE) == 0, "to the error state");
+	oob_put("qe-err", 1);
+	uint64_t end = now_ms() + 30000;
+	while (!oob_exists("qe-done")) {
+		ibv_poll_cq(l.cq, 1, &wc);      /* this end calls the library meanwhile, as an application draining would */
+		CHECK(now_ms() < end, "the requester never finished");
+		nap_ms(1);
+	}
+	for (uint32_t i = 0; i < 4096; i++)
+		CHECK(m.buf[i] == 0, "a write landed in the region of a queue pair in the error state");
+	policy_told_check(0, 0);
+	oob_put("qe-alive", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-post-before-up: a write posted right after the transition to ready-to-send, before the queue pair's channel is
+ * up (its peer's transition to ready-to-receive comes later), by a requester that then calls nothing and waits on
+ * memory for its peer's word: it leaves when the channel comes up, from the link's helper (rdmany_verbs_qp_settle, the
+ * provider's pass), and lands in a target that calls nothing either. Through the provider os-fastreduce met this
+ * order: the first row and flag of each rank waited in its send queue for a call that never came. Without the send
+ * in rdmany_verbs_qp_settle it fails. */
+static void post_before_up_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint32_t *src = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	struct rref r = rref_get("pbu");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	settle_watch(l.qp);
+	src[0] = 0x5a5a5a5a;
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, 4, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	oob_put("pbu-posted", 1);
+	oob_get("pbu-landed", 10000);           /* no verb: the target's word only */
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "the write: status %d (%s)",
+	      wc.status, ibv_wc_status_str(wc.status));
+	oob_put("pbu-done", 1);
+	settle_unwatch();
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(src);
+	host_close(&h);
+}
+
+static void post_before_up_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	char key[64];
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "pbu");
+	key2(key, sizeof(key), "qpn", g_port, l.peer, 0);
+	oob_put(key, l.qp->qp_num);             /* for the requester's connect, before this end's own */
+	oob_get("pbu-posted", 10000);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	settle_watch(l.qp);
+	volatile uint32_t *word = (volatile uint32_t *)m.buf;
+	uint64_t end = now_ms() + 10000;
+	for (unsigned spins = 0; *word != 0x5a5a5a5a; spins++)
+		CHECK((spins & 0xFFF) || now_ms() < end, "the write posted before the channel was up never landed (the "
+		      "requester called nothing after its post)");
+	oob_put("pbu-landed", 1);
+	oob_get("pbu-done", 10000);
+	settle_unwatch();
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* A new process at the far end never inherits an earlier one's remote access, even toward a target that calls no
+ * verb (protection review, B1). The first process connects and leaves in order, having sent nothing, so that the
+ * target expects request number 1 next. The second, with test
+ * switches that let it send as a peer that is not this library would (RDMANY_TEST_RMA_BYPASS, RDMANY_TEST_RMA_SRC),
+ * names the target's old queue pair, claims the first process's queue pair as its source and uses the key it was told:
+ * nothing lands. Through a queue pair of its own session the second process does reach the target. */
+static void session_t(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l1, &h, 2, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ss");
+	oob_put("ss-tqpn", l1.qp->qp_num);
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	oob_put("ss-t-ready", 1);
+	oob_get("ss-a1-closed", 30000);
+	link_create(&l2, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l2, 1) == 0, "connect to the second process");
+	oob_put("ss-t2-ready", 1);
+	oob_get("ss-a2-done", 30000);
+	CHECK(wait_same(m.buf + 8192, 4096, 3, 10000), "the second process's write through its own queue pair");
+	nap_ms(300);
+	for (uint32_t i = 0; i < 4096; i++)
+		CHECK(m.buf[i] == 0, "a new process at the far end wrote through the earlier process's queue pair");
+	oob_put("ss-end", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l2);
+	CHECK(ibv_destroy_qp(l1.qp) == 0 && ibv_destroy_cq(l1.cq) == 0, "destroy");
+	free(m.buf);
+	host_close(&h);
+}
+
+static void session_a1(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	(void)wc;
+	(void)buf;
+	oob_get("ss-t-ready", 30000);           /* the target's queue pair serves this session: and nothing was sent */
+	oob_put("ss-a1-qpn", l.qp->qp_num);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+	oob_put("ss-a1-closed", 1);
+}
+
+static void session_a2(void)
+{
+	struct host h;
+	struct link f, l;
+	struct ibv_wc wc;
+	char spec[64];
+	oob_get("ss-a1-closed", 30000);
+	g_qp_type = IBV_QPT_RC;
+	setenv("RDMANY_TEST_RMA_BYPASS", "1", 1);
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, 0);
+	struct rref r = rref_get("ss");
+	/* the forged one: toward the target's old queue pair, claiming the first process's */
+	link_create(&f, &h, 1, 4, 4, 16);
+	snprintf(spec, sizeof(spec), "%u:%u", f.qp->qp_num, oob_get("ss-a1-qpn", 30000));
+	setenv("RDMANY_TEST_RMA_SRC", spec, 1);
+	CHECK(link_connect_to(&f, oob_get("ss-tqpn", 30000)) == 0, "ready to receive toward the old queue pair");
+	struct ibv_qp_attr a = { .qp_state = IBV_QPS_RTS, .timeout = 14, .retry_cnt = 7, .rnr_retry = 7, .max_rd_atomic = 1 };
+	CHECK(ibv_modify_qp(f.qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	fill(buf, 4096, 2);
+	CHECK(post_rma(&f, IBV_WR_RDMA_WRITE, mr, buf, 4096, r.addr, r.rkey, 1, 0, 0) == 0, "the forged write's post");
+	/* its own: through a queue pair of this session */
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 1) == 0, "connect");
+	oob_get("ss-t2-ready", 30000);          /* (RDMANY_TEST_RMA_BYPASS sends before the target's queue pair is ready) */
+	fill(buf + 4096, 4096, 3);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf + 4096, 4096, r.addr + 8192, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2, "the write of this session: %s",
+	      ibv_wc_status_str(wc.status));
+	oob_put("ss-a2-done", 1);
+	oob_get("ss-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	ibv_destroy_qp(f.qp);
+	ibv_destroy_cq(f.cq);
+	free(buf);
+	host_close(&h);
+}
+
+/* A short write ends on an 8-byte boundary right after the region's start: only its own bytes are stored, never the
+ * bytes before the region (protection review, B5); its last bytes after the rest, as one store when aligned. */
+static void tail_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("tl");
+	static const uint32_t lens[] = { 5, 1, 4, 8, 13, 16, 17 };
+	for (uint32_t i = 0; i < 7; i++) {
+		char key[32];
+		fill(buf, lens[i], 40 + i);
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, lens[i], r.addr, r.rkey, i, IBV_SEND_SIGNALED, 0) == 0, "post");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "write of %u bytes: %s", lens[i],
+		      ibv_wc_status_str(wc.status));
+		snprintf(key, sizeof(key), "tl-done-%u", i);
+		oob_put(key, 1);
+		snprintf(key, sizeof(key), "tl-seen-%u", i);
+		oob_get(key, 30000);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void tail_b(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	/* the region starts 3 bytes into a page, 5 bytes before an 8-byte boundary; the 3 bytes before it are a guard */
+	uint8_t *page = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, page + 3, 4093, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE);
+	CHECK(mr, "reg_mr");
+	oob_put64("tl-addr", (uintptr_t)(page + 3));
+	oob_put("tl-key", mr->rkey);
+	memset(page, 0xEE, 3);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	static const uint32_t lens[] = { 5, 1, 4, 8, 13, 16, 17 };
+	for (uint32_t i = 0; i < 7; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "tl-done-%u", i);
+		oob_get(key, 30000);
+		CHECK(same(page + 3, lens[i], 40 + i), "a write of %u bytes is not in memory", lens[i]);
+		CHECK(page[0] == 0xEE && page[1] == 0xEE && page[2] == 0xEE, "a write of %u bytes at the region's start "
+		      "stored bytes before it", lens[i]);
+		snprintf(key, sizeof(key), "tl-seen-%u", i);
+		oob_put(key, 1);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(page);
+	host_close(&h);
+}
+
+/* The target deregisters its region while large writes stream into it: once ibv_dereg_mr has returned nothing lands
+ * there any more. The requester's writes complete with success (done before) or a remote access error (cut). */
+#define DR_LEN (16u << 20)
+static void dereg_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 32);
+	uint8_t *buf = page_alloc(DR_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, DR_LEN, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("dr");
+	fill(buf, DR_LEN, 5);
+	int refused = 0;
+	for (uint32_t i = 0; i < 200 && !refused; i++) {
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, DR_LEN, r.addr, r.rkey, i, IBV_SEND_SIGNALED, 0) == 0, "post");
+		if (i == 2)
+			oob_put("dr-started", 1);
+		CHECK(poll_one(&l, &wc, 30000) == 1, "write %u never completed", i);
+		CHECK(wc.status == IBV_WC_SUCCESS || wc.status == IBV_WC_REM_ACCESS_ERR, "write %u: %s", i,
+		      ibv_wc_status_str(wc.status));
+		refused = wc.status != IBV_WC_SUCCESS;
+	}
+	CHECK(refused, "200 writes of 16 MiB and none was cut by the deregistration");
+	oob_put("dr-done", 1);
+	oob_get("dr-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void dereg_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, DR_LEN, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "dr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("dr-started", 30000);
+	CHECK(ibv_dereg_mr(m.mr) == 0, "dereg_mr");
+	memset(m.buf, 0xC3, DR_LEN);            /* from now on nothing of the peer's may land here */
+	uint64_t end = now_ms() + 300;
+	while (now_ms() < end)
+		for (uint32_t i = 0; i < DR_LEN; i += 4096)
+			CHECK(m.buf[i] == 0xC3 && m.buf[i + 4095] == 0xC3, "a write landed after ibv_dereg_mr returned "
+			      "(offset %u)", i);
+	oob_get("dr-done", 60000);
+	oob_put("dr-end", 1);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* Two threads, each on its own queue pair toward the target: one writes, one reads, at once, while the target's
+ * progress thread applies and answers. */
+struct tt_arg {
+	struct link l;
+	struct ibv_mr *mr;
+	uint8_t *buf;
+	struct rref r;
+	int reads;
+};
+
+static void *tt_run(void *p)
+{
+	struct tt_arg *a = p;
+	struct ibv_wc wc;
+	for (uint32_t i = 0; i < 500; i++) {
+		uint32_t n = 1 + (i * 7919u) % 60000;
+		if (a->reads) {
+			CHECK(post_rma(&a->l, IBV_WR_RDMA_READ, a->mr, a->buf, n, a->r.addr, a->r.rkey, i, IBV_SEND_SIGNALED, 0) == 0,
+			      "post read");
+		} else {
+			fill(a->buf, n, i);
+			CHECK(post_rma(&a->l, IBV_WR_RDMA_WRITE, a->mr, a->buf, n, a->r.addr + 65536, a->r.rkey, i,
+				       IBV_SEND_SIGNALED, 0) == 0, "post write");
+		}
+		CHECK(poll_one(&a->l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "%s %u: %s",
+		      a->reads ? "read" : "write", i, ibv_wc_status_str(wc.status));
+		if (a->reads)
+			CHECK(same(a->buf, n, 11), "read %u differs", i);
+	}
+	return NULL;
+}
+
+static void threads_a(void)
+{
+	struct host h;
+	struct tt_arg a[2];
+	pthread_t th[2];
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 4;
+	host_open(&h);
+	for (int k = 0; k < 2; k++) {
+		link_create(&a[k].l, &h, 2, 8, 4, 32);
+		a[k].buf = page_alloc(65536);
+		a[k].mr = ibv_reg_mr(h.pd, a[k].buf, 65536, IBV_ACCESS_LOCAL_WRITE);
+		a[k].reads = k;
+		CHECK(link_connect(&a[k].l, k) == 0, "connect");
+	}
+	a[0].r = a[1].r = rref_get("tt");
+	for (int k = 0; k < 2; k++)
+		pthread_create(&th[k], NULL, tt_run, &a[k]);
+	for (int k = 0; k < 2; k++)
+		pthread_join(th[k], NULL);
+	oob_put("tt-done", 1);
+	for (int k = 0; k < 2; k++) {
+		ibv_dereg_mr(a[k].mr);
+		link_destroy(&a[k].l);
+		free(a[k].buf);
+	}
+	host_close(&h);
+}
+
+static void threads_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 4;
+	host_open(&h);
+	rmem_expose(&h, NULL, &m, 2 * 65536, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ, "tt");
+	fill(m.buf, 65536, 11);
+	for (int k = 0; k < 2; k++) {
+		link_create(&l[k], &h, 1, 4, 4, 16);
+		CHECK(link_connect(&l[k], k) == 0, "connect");
+	}
+	oob_get("tt-done", 120000);
+	ibv_dereg_mr(m.mr);
+	for (int k = 0; k < 2; k++)
+		link_destroy(&l[k]);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* A message larger than its receive on a reliable queue pair: both queue pairs fail, as InfiniBand's do. The sender's
+ * request completes as a remote invalid request and its next one is flushed; the receiver's receive completes with a
+ * local length error and its next one is flushed; each policy is told (under abort both processes stop). An
+ * unreliable queue pair goes on (limits, os-recv-zero-sge). */
+static void lenerr_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("le-posted", 30000);
+	if (policy_abort())
+		policy_stop_expected();
+	CHECK(post_send(&l, mr, buf, 100, 1) == 0 && post_send(&l, mr, buf, 10, 2) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR,
+	      "a message larger than its receive: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(!policy_abort(), "the policy abort did not stop the sender");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_WR_FLUSH_ERR, "the next send: status %d",
+	      wc.status);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the sender's queue pair must be in the error state");
+	policy_told_check(1, 0);
+	oob_put("le-a", 1);
+	oob_get("le-b", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void lenerr_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(post_recv(&l, mr, buf, 64, 1) == 0 && post_recv(&l, mr, buf + 2048, 64, 2) == 0, "post_recv");
+	if (policy_abort())
+		policy_stop_expected();
+	oob_put("le-posted", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_LOC_LEN_ERR && wc.byte_len == 100,
+	      "a message larger than its receive: status %d (%s) len %u", wc.status, ibv_wc_status_str(wc.status), wc.byte_len);
+	CHECK(!policy_abort(), "the policy abort did not stop the receiver");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_WR_FLUSH_ERR, "the next receive: status "
+	      "%d", wc.status);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the receiver's queue pair must be in the error state");
+	policy_told_check(1, 0);
+	oob_get("le-a", 30000);
+	oob_put("le-b", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* A requester leaves (in order) with large reads still being answered: the target drops what it owed that session
+ * and serves the next process at the far end as if nothing had happened. */
+#define PL_LEN (16u << 20)
+static void leave_t(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct rmem m;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l1, &h, 2, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, PL_LEN, IBV_ACCESS_REMOTE_READ, "pl");
+	fill(m.buf, PL_LEN, 3);
+	CHECK(link_connect(&l1, 0) == 0, "connect");
+	oob_get("pl-a1-closed", 30000);
+#ifndef main
+	/* The first process's departure seen before this end binds again: the engine's own build numbers a process's
+	 * queue pairs itself, the lowest index with a generation drawn at random (1 - k bits: 8 at k = 16), and cannot
+	 * know an earlier process's, so the next process's queue pair has the first one's number about once in 256. A
+	 * binding toward it while the channel toward that number is still alive is refused (one slot cannot serve two).
+	 * Under the engine's own rule for an orderly close the first queue pair fails once its close is seen, its channel
+	 * dead. Through the provider this cannot happen: the module numbers queue pairs per device across processes, so
+	 * the next process never draws the first one's number while that is held. */
+	if (!quiet_rule()) {
+		struct ibv_wc wc;
+		uint64_t end = now_ms() + 10000;
+		while (l1.qp->state != IBV_QPS_ERR) {
+			(void)ibv_poll_cq(l1.cq, 1, &wc);
+			CHECK(now_ms() < end, "the first process's close was never seen");
+			nap_ms(1);
+		}
+	}
+#endif
+	link_create(&l2, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l2, 1) == 0, "connect to the next process");
+	oob_get("pl-a2-done", 60000);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l2);
+	CHECK(ibv_destroy_qp(l1.qp) == 0 && ibv_destroy_cq(l1.cq) == 0, "destroy");
+	free(m.buf);
+	host_close(&h);
+}
+
+static void leave_a1(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 32, 4, 64);
+	uint8_t *buf = page_alloc(PL_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, PL_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("pl");
+	for (uint32_t k = 0; k < 16; k++)
+		CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf, PL_LEN, r.addr, r.rkey, k, IBV_SEND_SIGNALED, 0) == 0, "post");
+	nap_ms(2);                              /* the target is answering them */
+	ibv_dereg_mr(mr);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(l.cq) == 0, "destroy");
+	free(buf);
+	host_close(&h);
+	oob_put("pl-a1-closed", 1);
+}
+
+static void leave_a2(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	oob_get("pl-a1-closed", 30000);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(PL_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, PL_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 1) == 0, "connect");
+	struct rref r = rref_get("pl");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf, PL_LEN, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 60000) == 1 && wc.status == IBV_WC_SUCCESS, "the next process's read: %s",
+	      ibv_wc_status_str(wc.status));
+	CHECK(same(buf, PL_LEN, 3), "the next process's read differs");
+	oob_put("pl-a2-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+/* On an unreliable queue pair a refused request is dropped (one line at the target) and the queue pair goes on, as
+ * InfiniBand's do: the bad write, posted between two good ones of several segments, leaves no trace, the good ones
+ * land, and neither queue pair fails. */
+static void uc_drop_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 32);
+	uint8_t *buf = page_alloc(3u << 20);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 3u << 20, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ud");
+	fill(buf, 1u << 20, 21);
+	fill(buf + (2u << 20), 1u << 20, 23);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 1u << 20, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf + (1u << 20), 1u << 20, r.addr + (1u << 20), r.rkey ^ 1, 2,
+		       IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf + (2u << 20), 1u << 20, r.addr + (2u << 20), r.rkey, 3,
+		       IBV_SEND_SIGNALED, 0) == 0, "post");
+	for (uint64_t i = 1; i <= 3; i++)
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "write %llu: %s",
+		      (unsigned long long)i, ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_RTS, "an unreliable queue pair goes on");
+	oob_put("ud-sent", 1);
+	oob_get("ud-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void uc_drop_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 3u << 20, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ud");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("ud-sent", 30000);
+	CHECK(wait_same(m.buf, 1u << 20, 21, 10000) && wait_same(m.buf + (2u << 20), 1u << 20, 23, 10000),
+	      "the good writes around the dropped one");
+	for (uint32_t i = 0; i < (1u << 20); i++)
+		CHECK(m.buf[(1u << 20) + i] == 0, "the refused write landed");
+	CHECK(ibv_poll_cq(l.cq, 1, &wc) >= 0 && l.qp->state == IBV_QPS_RTS, "an unreliable queue pair goes on");
+	oob_put("ud-end", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+/* ---- datagrams (docs, section 1) ----------------------------------------------------------------- */
+
+/* the engine's counts of datagrams (rdmany_debug_dgram_stats), through the provider too: its programs link the engine,
+ * which keeps the name */
+#include "rdmany/glue.h"
+
+static struct ibv_ah *ah_make(struct host *h, int global, int sgid_index, const union ibv_gid *dgid, uint16_t dlid,
+			      uint8_t port)
+{
+	struct ibv_ah_attr a;
+
+	memset(&a, 0, sizeof(a));
+	a.port_num = port;
+	a.dlid = dlid;
+	a.is_global = (uint8_t)global;
+	if (global) {
+		a.grh.dgid = *dgid;
+		a.grh.sgid_index = (uint8_t)sgid_index;
+		a.grh.hop_limit = 255;
+		a.grh.flow_label = 1;
+	}
+	return ibv_create_ah(h->pd, &a);
+}
+
+/* A GID through the out-of-band files: four words. */
+/* A GID as 32 hexadecimal digits in groups of four (a failure's line). */
+static void gid_hex(const uint8_t *g, char out[40])
+{
+	for (int i = 0, o = 0; i < 16; i += 2)
+		o += sprintf(out + o, "%s%02x%02x", i ? ":" : "", g[i], g[i + 1]);
+}
+
+static void oob_put_gid(const char *what, uint32_t from, const union ibv_gid *g)
+{
+	char key[64];
+
+	for (int i = 0; i < 4; i++) {
+		uint32_t w;
+		memcpy(&w, g->raw + 4 * i, 4);
+		key2(key, sizeof(key), what, from, 0, i);
+		oob_put(key, w);
+	}
+}
+
+static void oob_get_gid(const char *what, uint32_t from, union ibv_gid *g)
+{
+	char key[64];
+
+	for (int i = 0; i < 4; i++) {
+		key2(key, sizeof(key), what, from, 0, i);
+		uint32_t w = oob_get(key, 20000);
+		memcpy(g->raw + 4 * i, &w, 4);
+	}
+}
+
+/*
+ * Address handles alone (no datagram is sent). UCX's GID choice makes a handle toward each of its own GIDs, with
+ * the LID 0xC000 it puts on its Ethernet path, and destroys it: each must be made, and nothing else is asked of the
+ * device. The source GID beyond the table, an empty one, a port other than 1 and an empty destination are refused
+ * with EINVAL; a handle toward the peer, by its GID or by its LID, is made; and the device makes as many handles as
+ * its max_ah says, the next one refused with ENOMEM.
+ */
+static void ud_ah_side(uint32_t peer)
+{
+	struct ibv_device_attr da;
+	struct ibv_port_attr pa;
+	union ibv_gid g, peer_gid, zero;
+	struct ibv_ah *ah, **many;
+	struct host h;
+	char key[64];
+	int n;
+
+	memset(&zero, 0, sizeof(zero));
+	host_open(&h);
+	for (int i = 0; i < 2; i++) {
+		CHECK(ibv_query_gid(h.ctx, 1, i, &g) == 0, "GID %d", i);
+		ah = ah_make(&h, 1, i, &g, 0xC000, 1);
+		CHECK(ah != NULL, "a handle toward this host's own GID %d (UCX's probe): %s", i, strerror(errno));
+		CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	}
+	ibv_query_gid(h.ctx, 1, 1, &g);
+	errno = 0;
+	CHECK(!ah_make(&h, 1, 4, &g, 0, 1) && errno == EINVAL, "a source GID beyond the table: %s", strerror(errno));
+	errno = 0;
+	CHECK(!ah_make(&h, 1, 2, &g, 0, 1) && errno == EINVAL, "a source GID that does not exist: %s", strerror(errno));
+	errno = 0;
+	CHECK(!ah_make(&h, 1, 1, &g, 0, 2) && errno == EINVAL, "port 2: %s", strerror(errno));
+	errno = 0;
+	CHECK(!ah_make(&h, 1, 1, &zero, 0, 1) && errno == EINVAL, "an empty destination GID: %s", strerror(errno));
+
+	oob_put_gid("ahgid", g_port, &g);
+	key2(key, sizeof(key), "ahlid", g_port, peer, 0);
+	oob_put(key, h.lid);
+	oob_get_gid("ahgid", peer, &peer_gid);
+	key2(key, sizeof(key), "ahlid", peer, g_port, 0);
+	uint16_t peer_lid = (uint16_t)oob_get(key, 20000);
+	ah = ah_make(&h, 1, 1, &peer_gid, 0, 1);
+	CHECK(ah != NULL, "a handle toward the peer's GID: %s", strerror(errno));
+	CHECK(ah->pd == h.pd && ah->context == h.ctx, "the handle's PD and context");
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	ah = ah_make(&h, 0, 0, NULL, peer_lid, 1);
+	CHECK(ah != NULL, "a handle toward the peer's LID %u: %s", peer_lid, strerror(errno));
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	CHECK(da.max_ah == 16384, "max_ah %d", da.max_ah);
+	CHECK(ibv_query_port(h.ctx, 1, &pa) == 0 && pa.active_mtu == IBV_MTU_4096, "active_mtu");
+	many = calloc((size_t)da.max_ah + 1, sizeof(*many));
+	CHECK(many != NULL, "calloc");
+	for (n = 0; n <= da.max_ah && (many[n] = ah_make(&h, 1, 1, &peer_gid, 0, 1)); n++)
+		;
+	CHECK(n == da.max_ah && errno == ENOMEM, "%d handles made, then %s; max_ah %d", n, strerror(errno), da.max_ah);
+	while (n--)
+		CHECK(ibv_destroy_ah(many[n]) == 0, "destroy_ah");
+	free(many);
+	ah = ah_make(&h, 1, 1, &peer_gid, 0, 1);
+	CHECK(ah != NULL && ibv_destroy_ah(ah) == 0, "a handle once the others are gone: %s", strerror(errno));
+	oob_put(g_port == 1 ? "ah-done-1" : "ah-done-2", 1);
+	oob_get(g_port == 1 ? "ah-done-2" : "ah-done-1", 20000);
+	host_close(&h);
+}
+
+static void sc_ud_ah_a(void) { ud_ah_side(2); }
+static void sc_ud_ah_b(void) { ud_ah_side(1); }
+
+/* os-prot-uc-budget (protection review M2): an unreliable queue pair drops its peer's refused requests and goes on, but
+ * not without end. Its 16th refusal fails it as a reliable queue pair's first does (a line, the policy told once, the
+ * error state at its next call, nothing more of its peer applied), so that a peer guesses keys at most 16 times per
+ * unreliable queue pair the target made toward it, never silently and at the applier's rate. The requester sends 40
+ * writes with wrong keys, then a good one: the target's queue pair is in the error state, the good write never lands,
+ * and the target's policy is told once (under abort it stops). */
+#define UB_BAD 40u
+static void uc_budget_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ub");
+	fill(buf, 64, 31);
+	for (uint32_t i = 0; i < UB_BAD; i++)
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey ^ (i + 1), 100 + i, 0, 0) == 0, "post %u", i);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr + 4096, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "the good write: %s",
+	      ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_RTS, "an unreliable requester learns nothing of its target's refusals");
+	oob_put("ub-sent", 1);
+	if (policy_abort())
+		policy_wait_stopped(2, 30000);
+	else
+		oob_get("ub-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void uc_budget_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_UC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 8192, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ub");
+	if (policy_abort())
+		policy_stop_expected();         /* its 16th refusal is told to its policy, which stops it there */
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("ub-sent", 30000);
+	uint64_t end = now_ms() + 10000;
+	while (ibv_poll_cq(l.cq, 1, &wc) >= 0 && l.qp->state != IBV_QPS_ERR) {
+		CHECK(now_ms() < end, "an unreliable queue pair whose peer sent %u requests with wrong keys still applies its "
+		      "requests (state %d): a peer may guess keys without end", UB_BAD, (int)l.qp->state);
+		nap_ms(1);
+	}
+	CHECK(!policy_abort(), "the policy abort did not stop the target");
+	for (uint32_t i = 0; i < 8192; i++)
+		CHECK(m.buf[i] == 0, "a write landed in the region of an unreliable queue pair failed by its refusals (byte %u)", i);
+	policy_told_check(1, 0);
+	oob_put("ub-end", 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-prot-late-read (protection review M3): a read whose queue pair failed before its data came completes in error,
+ * and its buffer is the application's again: data its peer sends for it afterwards never lands there. The target's
+ * progress is off (no progress thread, no helper: it serves only while it calls the library), so the requests wait
+ * there. On queue pair 1 the requester posts a read, moves the queue pair to the error state, takes the read's error
+ * completion and fills the buffer with a pattern of its own; on queue pair 3 it posts a send (which the target takes
+ * a credit for and never takes: it never polls that queue pair) and a read, and moves the queue pair to the error state
+ * without polling. The target then calls the library, which serves both reads, and sends a message on queue pair 2,
+ * which reaches the requester after both reads' data (one link, in order). The first pattern must survive, and the
+ * second read must complete in error: its data came after its queue pair's error state and was not stored, so it
+ * cannot be a success. Whatever was under way when the application moved its queue pair to the error state, a read or
+ * a send not taken, completes IBV_WC_WR_FLUSH_ERR, as verbs says. */
+#define LR_LEN 4096u
+static void late_read_a(void)
+{
+	struct host h;
+	struct link l, l2, l3;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr = { .qp_state = IBV_QPS_ERR };
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	link_create(&l2, &h, 2, 4, 4, 16);
+	link_create(&l3, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4 * LR_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * LR_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0 && link_connect(&l2, 1) == 0 && link_connect(&l3, 2) == 0, "connect");
+	CHECK(post_recv(&l2, mr, buf + 3 * LR_LEN, LR_LEN, 9) == 0, "post_recv");
+	struct rref r = rref_get("lr");
+	/* a first read, served while the target calls the library: the queue pairs are up at both ends */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf + LR_LEN, LR_LEN, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "the first read: %s",
+	      ibv_wc_status_str(wc.status));
+	CHECK(same(buf + LR_LEN, LR_LEN, 5), "the first read's data");
+	oob_put("lr-warm", 1);
+	oob_get("lr-still", 30000);             /* the target calls nothing from here until lr-go */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf, LR_LEN, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE) == 0, "queue pair 1 to the error state");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_WR_FLUSH_ERR, "a read under way when its "
+	      "application moved its queue pair to the error state: status %s (IBV_WC_WR_FLUSH_ERR expected)",
+	      ibv_wc_status_str(wc.status));
+	fill(buf, LR_LEN, 77);                  /* the buffer is the application's again */
+	fill(buf + 2 * LR_LEN, LR_LEN, 78);
+	CHECK(post_send(&l3, mr, buf + LR_LEN, 64, 4) == 0, "post_send");
+	CHECK(post_rma(&l3, IBV_WR_RDMA_READ, mr, buf + 2 * LR_LEN, LR_LEN, r.addr, r.rkey, 3, IBV_SEND_SIGNALED, 0) == 0,
+	      "post");
+	CHECK(ibv_modify_qp(l3.qp, &attr, IBV_QP_STATE) == 0, "queue pair 3 to the error state");
+	oob_put("lr-go", 1);
+	CHECK(poll_one(&l2, &wc, 30000) == 1 && wc.wr_id == 9 && wc.status == IBV_WC_SUCCESS, "the target's message after "
+	      "the reads' data: %s", ibv_wc_status_str(wc.status));
+	CHECK(same(buf, LR_LEN, 77), "data of a read that had completed in error landed in its buffer afterwards");
+	CHECK(poll_one(&l3, &wc, 30000) == 1 && wc.wr_id == 4 && wc.status == IBV_WC_WR_FLUSH_ERR, "a send not taken when its "
+	      "application moved its queue pair to the error state: status %s (IBV_WC_WR_FLUSH_ERR expected)",
+	      ibv_wc_status_str(wc.status));
+	CHECK(poll_one(&l3, &wc, 30000) == 1 && wc.wr_id == 3 && wc.status == IBV_WC_WR_FLUSH_ERR, "a read whose data came "
+	      "after its queue pair's error state completed %s (IBV_WC_WR_FLUSH_ERR expected)", ibv_wc_status_str(wc.status));
+	CHECK(same(buf + 2 * LR_LEN, LR_LEN, 78), "data that came after its queue pair's error state was stored");
+	oob_put("lr-end", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l3);
+	link_destroy(&l2);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void late_read_b(void)
+{
+	struct host h;
+	struct link l, l2, l3;
+	struct rmem m;
+	struct ibv_wc wc;
+	setenv("RDMANY_RMA_PROGRESS", "off", 1);
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	link_create(&l2, &h, 1, 4, 4, 16);
+	link_create(&l3, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, LR_LEN, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ, "lr");
+	fill(m.buf, LR_LEN, 5);
+	uint8_t *msg = page_alloc(LR_LEN);
+	struct ibv_mr *mm = ibv_reg_mr(h.pd, msg, LR_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0 && link_connect(&l2, 1) == 0 && link_connect(&l3, 2) == 0, "connect");
+	CHECK(post_recv(&l3, mm, msg + 2048, 1024, 7) == 0, "post_recv");     /* a credit, for a message never taken */
+	uint64_t end = now_ms() + 30000;
+	while (!oob_exists("lr-warm")) {        /* serves the first read */
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first read never finished");
+		nap_ms(1);
+	}
+	oob_put("lr-still", 1);
+	oob_get("lr-go", 30000);                /* nothing called meanwhile: the next reads wait here */
+	for (int i = 0; i < 50; i++) {          /* serves them */
+		ibv_poll_cq(l.cq, 1, &wc);
+		nap_ms(1);
+	}
+	fill(msg, 64, 6);
+	CHECK(post_send(&l2, mm, msg, 64, 9) == 0, "post");
+	CHECK(poll_one(&l2, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "the message: %s", ibv_wc_status_str(wc.status));
+	oob_get("lr-end", 30000);
+	ibv_dereg_mr(mm);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l3);
+	link_destroy(&l2);
+	link_destroy(&l);
+	free(msg);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-prot-engine-err (protection review L2): a queue pair the engine fails by itself is closed to its peer's one-sided
+ * requests as one its application moves to the error state is (os-prot-qp-err). The target posts an atomic toward a
+ * peer whose library takes none (RDMANY_ATOMIC=0 there): its engine fails the queue pair at the post (verbs_front.c,
+ * rma_peer_without), and nothing else happens on the cable. The peer, whose own queue pair is fine, then writes into
+ * the target's region with a valid key: the write must complete IBV_WC_RETRY_EXC_ERR (the target's queue pair is in
+ * the error state) and nothing may land. The other failures the engine makes by itself (a refusal heard, a length
+ * error, a lost channel, a peer never heard) close the entry by the same path (verbs_front.c, qp_set_state). Under the
+ * policy abort the target stops at its own failure, and nothing is left to write into; under error its policy is told
+ * once, for that failure, never for the refused write. */
+static void engine_err_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	setenv("RDMANY_ATOMIC", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ee");
+	if (policy_abort()) {
+		policy_wait_stopped(2, 30000);
+	} else {
+		oob_get("ee-failed", 30000);
+		fill(buf, 64, 3);
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_RETRY_EXC_ERR, "a write toward a "
+		      "queue pair its engine failed: status %d (%s), IBV_WC_RETRY_EXC_ERR expected", wc.status,
+		      ibv_wc_status_str(wc.status));
+		oob_put("ee-done", 1);
+		oob_get("ee-end", 30000);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void engine_err_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ee");
+	uint64_t *res = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, res, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (policy_abort())
+		policy_stop_expected();         /* its own failure stops it there */
+	CHECK(post_atomic(&l, IBV_WR_ATOMIC_FETCH_AND_ADD, rmr, res, 8, 0, 0, 1, 0, 1, IBV_SEND_SIGNALED) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR, "an atomic toward a peer "
+	      "without atomics: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair its engine failed must be in the error state");
+	oob_put("ee-failed", 1);
+	uint64_t end = now_ms() + 30000;
+	while (!oob_exists("ee-done")) {
+		ibv_poll_cq(l.cq, 1, &wc);      /* this end calls the library meanwhile, as an application draining would */
+		CHECK(now_ms() < end, "the peer never finished");
+		nap_ms(1);
+	}
+	for (uint32_t i = 0; i < 4096; i++)
+		CHECK(m.buf[i] == 0, "a write landed in the region of a queue pair its engine had failed (byte %u)", i);
+	policy_told_check(1, 0);
+	oob_put("ee-end", 1);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(res);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-prot-dereg-queued (protection review L1): a read waiting in its queue pair's send queue when its destination's
+ * region is deregistered fails (IBV_WC_LOC_PROT_ERR) and is never written into, as one already sent to the peer does
+ * (backend_link.c, tb_rma_forget; design 5.5). With max_rd_atomic 1 and the target's progress off (no progress thread,
+ * no helper), a first read waits at the target and a second, into a region of its own, waits in the requester's send
+ * queue. The requester fills that region with a pattern and deregisters it (the memory stays allocated); the target
+ * then serves. The first read completes with its data, the second with IBV_WC_LOC_PROT_ERR, the queue pair fails and
+ * its policy is told once (under abort it stops there), and the pattern survives. The target serves whatever comes
+ * until the end, so a second read that went out would be answered and land. */
+#define DQ_LEN 4096u
+static void dereg_queued_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 1;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *b1 = page_alloc(2 * DQ_LEN), *b2 = page_alloc(DQ_LEN);
+	struct ibv_mr *m1 = ibv_reg_mr(h.pd, b1, 2 * DQ_LEN, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *m2 = ibv_reg_mr(h.pd, b2, DQ_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m1 && m2, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("dq");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m1, b1 + DQ_LEN, DQ_LEN, r.addr, r.rkey, 9, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 9 && wc.status == IBV_WC_SUCCESS, "the first read: %s",
+	      ibv_wc_status_str(wc.status));
+	oob_put("dq-warm", 1);
+	oob_get("dq-still", 30000);             /* the target calls nothing from here until dq-go */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m1, b1, DQ_LEN, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m2, b2, DQ_LEN, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post");
+	fill(b2, DQ_LEN, 77);
+	CHECK(ibv_dereg_mr(m2) == 0, "dereg_mr of the waiting read's region");
+	if (policy_abort())
+		policy_stop_expected();         /* the second read's failure stops it there */
+	oob_put("dq-go", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "the read sent: %s",
+	      ibv_wc_status_str(wc.status));
+	CHECK(same(b1, DQ_LEN, 5), "the read sent: its data");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_LOC_PROT_ERR, "a read that waited in the "
+	      "send queue while its region was deregistered: status %d (%s), IBV_WC_LOC_PROT_ERR expected", wc.status,
+	      ibv_wc_status_str(wc.status));
+	CHECK(!policy_abort(), "the policy abort did not stop the process");
+	nap_ms(100);
+	CHECK(same(b2, DQ_LEN, 77), "a read whose region was deregistered while it waited wrote into that memory");
+	policy_told_check(1, 0);
+	oob_put("dq-end", 1);
+	ibv_dereg_mr(m1);
+	link_destroy(&l);
+	free(b1);
+	free(b2);
+	host_close(&h);
+}
+
+static void dereg_queued_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	setenv("RDMANY_RMA_PROGRESS", "off", 1);
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, DQ_LEN, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ, "dq");
+	fill(m.buf, DQ_LEN, 5);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint64_t end = now_ms() + 30000;
+	while (!oob_exists("dq-warm")) {        /* serves the first read */
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first read never finished");
+		nap_ms(1);
+	}
+	oob_put("dq-still", 1);
+	oob_get("dq-go", 30000);                /* nothing called meanwhile: the next read waits here */
+	end = now_ms() + 30000;
+	while (!oob_exists("dq-end")) {         /* serves whatever comes, until the requester ends or its policy stops it */
+		if (policy_abort() && oob_exists("stop-armed-1") && kill((pid_t)oob_get("stop-armed-1", 1000), 0) != 0)
+			break;
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the requester never finished");
+		nap_ms(1);
+	}
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+/* os-prot-recv-noflag (protection review L4): every entry of a receive must lie in a region that allows local writes
+ * (IBV_ACCESS_LOCAL_WRITE), as verbs requires and SECURITY.md says: the peer's message is written there, and a region
+ * registered without the flag (read-only pages, perhaps) would let the peer fault this process. Refused at the post
+ * (EINVAL, bad_wr naming that receive, nothing queued), on reliable and unreliable queue pairs, kept for their peer (in
+ * INIT) or given it: a region without the flag, one with remote read only, as a receive's second entry after a good
+ * one. A receive of no entry, and one in a region with the flag, are taken. On every back end (the check is the verbs
+ * layer's). */
+static void recv_noflag_check(struct link *l, const struct ibv_mr *ro, const struct ibv_mr *rr, const struct ibv_mr *rw,
+			      const char *which)
+{
+	struct ibv_sge sg[2] = { { (uintptr_t)rw->addr, 64, rw->lkey }, { 0, 64, 0 } };
+	struct ibv_recv_wr w1 = { .wr_id = 1, .sg_list = sg, .num_sge = 2 }, w0 = { .wr_id = 2 }, *bad;
+	const struct ibv_mr *no[2] = { ro, rr };
+	static const char *const what[2] = { "a region registered without any access flag",
+					     "a region registered with remote read only" };
+	for (int c = 0; c < 2; c++) {
+		sg[1].addr = (uintptr_t)no[c]->addr;
+		sg[1].lkey = no[c]->lkey;
+		bad = NULL;
+		int rc = ibv_post_recv(l->qp, &w1, &bad);
+		CHECK(rc == EINVAL && bad == &w1, "%s: a receive whose second entry lies in %s was %s (%d)", which, what[c],
+		      rc ? "refused, but not as it should be" : "taken", rc);
+	}
+	w1.next = &w0;
+	w1.num_sge = 1;
+	CHECK(ibv_post_recv(l->qp, &w1, &bad) == 0, "%s: a receive in a region with local write, then one of no entry",
+	      which);
+}
+
+static void recv_noflag_a(void)
+{
+	struct host h;
+	struct link l;
+	host_open(&h);
+	uint8_t *buf = page_alloc(3 * 4096);
+	struct ibv_mr *ro = ibv_reg_mr(h.pd, buf, 4096, 0);
+	struct ibv_mr *rr = ibv_reg_mr(h.pd, buf + 4096, 4096, IBV_ACCESS_REMOTE_READ);
+	struct ibv_mr *rw = ibv_reg_mr(h.pd, buf + 2 * 4096, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(ro && rr && rw, "reg_mr: %s", strerror(errno));
+	g_qp_type = IBV_QPT_RC;
+	link_create(&l, &h, 2, 4, 4, 16);
+	recv_noflag_check(&l, ro, rr, rw, "reliable, in INIT");
+	link_destroy(&l);
+	g_qp_type = IBV_QPT_UC;
+	link_create(&l, &h, 2, 4, 4, 16);
+	recv_noflag_check(&l, ro, rr, rw, "unreliable, in INIT");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	recv_noflag_check(&l, ro, rr, rw, "unreliable, given its peer");
+	oob_put("rn-done", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(ro);
+	ibv_dereg_mr(rr);
+	ibv_dereg_mr(rw);
+	free(buf);
+	host_close(&h);
+}
+
+static void recv_noflag_b(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("rn-done", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/* os-prot-sge-wrap: an entry whose address lies near the top of the address space, with a valid key, so that its end
+ * wraps past zero and back inside the region, names no byte of the region: the post fails EINVAL (bad_wr naming it)
+ * and nothing is queued, never copied there later. A receive on reliable and unreliable queue pairs in INIT and once
+ * given their peer, and a send. Before the bound was overflow-safe (verbs_front.c, sges_to_iov) the receive was taken and
+ * the engine would have copied its message to the wrapped address. On every back end. */
+static void sge_wrap_check(struct link *l, const struct ibv_mr *mr, int send, const char *which)
+{
+	struct ibv_sge sg = { UINT64_MAX - 15, 32, mr->lkey };
+	int rc;
+	if (send) {
+		struct ibv_send_wr w = { .wr_id = 1, .sg_list = &sg, .num_sge = 1, .opcode = IBV_WR_SEND }, *bad = NULL;
+		rc = ibv_post_send(l->qp, &w, &bad);
+		CHECK(rc == EINVAL && bad == &w, "%s: a send whose entry wraps past the address space's end was %s (%d)", which,
+		      rc ? "refused, but not as it should be" : "taken", rc);
+	} else {
+		struct ibv_recv_wr w = { .wr_id = 1, .sg_list = &sg, .num_sge = 1 }, *bad = NULL;
+		rc = ibv_post_recv(l->qp, &w, &bad);
+		CHECK(rc == EINVAL && bad == &w, "%s: a receive whose entry wraps past the address space's end was %s (%d)",
+		      which, rc ? "refused, but not as it should be" : "taken", rc);
+	}
+}
+
+static void sge_wrap_a(void)
+{
+	struct host h;
+	struct link l;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr: %s", strerror(errno));
+	g_qp_type = IBV_QPT_RC;
+	link_create(&l, &h, 2, 4, 4, 16);
+	sge_wrap_check(&l, mr, 0, "reliable, in INIT");
+	link_destroy(&l);
+	g_qp_type = IBV_QPT_UC;
+	link_create(&l, &h, 2, 4, 4, 16);
+	sge_wrap_check(&l, mr, 0, "unreliable, in INIT");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	sge_wrap_check(&l, mr, 0, "unreliable, given its peer");
+	sge_wrap_check(&l, mr, 1, "unreliable, given its peer");
+	oob_put("sw-done", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+static void sge_wrap_b(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_UC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("sw-done", 30000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/* os-prot-recv-dereg (protection review, addendum: N3): a posted receive dies with its region. The application
+ * deregisters the region of a receive it posted (the memory stays allocated and is filled with a canary), then the
+ * peer sends: nothing of the message is written there, the receive completes IBV_WC_LOC_PROT_ERR, and its queue pair
+ * goes to the error state, reliable or not, as on InfiniBand. Four queue pairs, one dead receive each: posted before
+ * the queue pair had its peer (kept in the verbs layer's early list, posted to the channel at ready-to-receive), posted
+ * after into a bounce placement (an address off the credit unit), posted after where it may be placed in the region
+ * itself (page-aligned, 4 KiB), and the last on an unreliable queue pair. The failure is the application's own, as its
+ * own move to the error state is: no policy is told at either end (under abort neither process stops), and the
+ * sender's sends complete with success (its messages reached the peer, which failed them locally). */
+#define RD_N 4
+static void recv_dereg_a(void)
+{
+	struct host h;
+	struct link l[RD_N];
+	struct ibv_wc wc;
+	policy_install();
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	fill(buf, 4096, 7);
+	for (int i = 0; i < RD_N; i++) {
+		g_qp_type = i == RD_N - 1 ? IBV_QPT_UC : IBV_QPT_RC;
+		link_create(&l[i], &h, 2, 4, 4, 16);
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	}
+	oob_get("rd-ready", 30000);
+	for (int i = 0; i < RD_N; i++)
+		CHECK(post_send(&l[i], mr, buf, i == 2 ? 4096 : 64, 10 + i) == 0, "post_send %d", i);
+	oob_put("rd-sent", 1);
+	for (int i = 0; i < RD_N; i++) {
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == (uint64_t)(10 + i) && wc.status == IBV_WC_SUCCESS,
+		      "queue pair %d: the send toward a receive its peer deregistered: status %d (%s)", i, wc.status,
+		      ibv_wc_status_str(wc.status));
+	}
+	oob_get("rd-end", 30000);
+	policy_told_check(0, 0);
+	ibv_dereg_mr(mr);
+	for (int i = 0; i < RD_N; i++)
+		link_destroy(&l[i]);
+	free(buf);
+	host_close(&h);
+}
+
+static void recv_dereg_b(void)
+{
+	struct host h;
+	struct link l[RD_N];
+	struct ibv_mr *mr[RD_N];
+	struct ibv_wc wc;
+	uint8_t *buf[RD_N];
+	policy_install();
+	host_open(&h);
+	for (int i = 0; i < RD_N; i++) {
+		g_qp_type = i == RD_N - 1 ? IBV_QPT_UC : IBV_QPT_RC;
+		link_create(&l[i], &h, 1, 4, 4, 16);
+		buf[i] = page_alloc(8192);
+		mr[i] = ibv_reg_mr(h.pd, buf[i], 8192, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(mr[i], "reg_mr");
+	}
+	/* queue pair 0: its receive posted before it has its peer */
+	CHECK(post_recv(&l[0], mr[0], buf[0] + 8, 4096, 100) == 0, "post_recv 0");
+	CHECK(ibv_dereg_mr(mr[0]) == 0, "dereg_mr 0");
+	fill(buf[0], 8192, 99);
+	for (int i = 0; i < RD_N; i++) {
+		g_qp_type = i == RD_N - 1 ? IBV_QPT_UC : IBV_QPT_RC;
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	}
+	/* the others: posted with their peer, a bounce placement, one in the region itself if the back end places so, and
+	 * the unreliable one */
+	CHECK(post_recv(&l[1], mr[1], buf[1] + 8, 4096, 101) == 0, "post_recv 1");
+	CHECK(post_recv(&l[2], mr[2], buf[2], 4096, 102) == 0, "post_recv 2");
+	CHECK(post_recv(&l[3], mr[3], buf[3] + 8, 4096, 103) == 0, "post_recv 3");
+	for (int i = 0; i < RD_N; i++)
+		ibv_poll_cq(l[i].cq, 1, &wc);   /* their credits leave, as in any program that polls */
+	for (int i = 1; i < RD_N; i++) {
+		CHECK(ibv_dereg_mr(mr[i]) == 0, "dereg_mr %d", i);
+		fill(buf[i], 8192, 99);
+	}
+	oob_put("rd-ready", 1);
+	oob_get("rd-sent", 30000);
+	for (int i = 0; i < RD_N; i++) {
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == (uint64_t)(100 + i) && wc.status == IBV_WC_LOC_PROT_ERR,
+		      "queue pair %d: a receive whose region was deregistered, its peer's message come: status %d (%s), "
+		      "IBV_WC_LOC_PROT_ERR expected", i, wc.status, ibv_wc_status_str(wc.status));
+		CHECK(l[i].qp->state == IBV_QPS_ERR, "queue pair %d: in the error state after its receive failed", i);
+	}
+	nap_ms(100);
+	for (int i = 0; i < RD_N; i++)
+		CHECK(same(buf[i], 8192, 99), "queue pair %d: the peer's message landed in memory deregistered under its "
+		      "receive", i);
+	policy_told_check(0, 0);
+	oob_put("rd-end", 1);
+	for (int i = 0; i < RD_N; i++) {
+		link_destroy(&l[i]);
+		free(buf[i]);
+	}
+	host_close(&h);
+}
+
+
+/* os-prot-mr-wrap: a region whose end wraps past the address space's, by its address or by its iova, is refused at
+ * registration (EINVAL), so that every bound checked against a region holds (a kernel refuses such a region in its own
+ * pinning; the engine alone did not). One process. */
+static void sc_mr_wrap(void)
+{
+	struct host h;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	errno = 0;
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, (void *)(uintptr_t)(UINT64_MAX - 4095), 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(!mr, "a region whose end wraps past the address space's was registered");
+#ifndef main
+	CHECK(errno == EINVAL, "a region whose end wraps: errno %d (%s), EINVAL expected", errno, strerror(errno));
+#endif
+	errno = 0;
+	mr = ibv_reg_mr_iova2(h.pd, buf, 4096, UINT64_MAX - 2047, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(!mr, "a region whose iova's end wraps past the address space's was registered");
+#ifndef main
+	CHECK(errno == EINVAL, "a region whose iova's end wraps: errno %d (%s), EINVAL expected", errno, strerror(errno));
+#endif
+	mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "an ordinary region: %s", strerror(errno));
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+/* os-prot-recv-dereg-reuse (N3, the coach's item a): the window range of a receive placed in its region stays the dead
+ * receive's until it completes. Receive 1, page-aligned in region 1, is placed there and its credit is out; region 1 is
+ * deregistered (receive 1 dies); region 2, as long, is registered, and receive 2, on another queue pair of the same
+ * peer, is placed in it: before the fix region 2 took the range region 1 had just given back. The peer then sends on
+ * receive 1's old credit: nothing of it may land in region 2 (whose receive waits for its own message), receive 1
+ * completes IBV_WC_LOC_PROT_ERR, and receive 2 then gets its own message whole. Eager credits off, so that both
+ * receives are placed in their regions. */
+#define DRU_LEN 4096u
+static void recv_reuse_a(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(2 * DRU_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * DRU_LEN, IBV_ACCESS_LOCAL_WRITE);
+	fill(buf, DRU_LEN, 41);
+	fill(buf + DRU_LEN, DRU_LEN, 42);
+	link_create(&l1, &h, 2, 4, 4, 16);
+	link_create(&l2, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l1, 0) == 0 && link_connect(&l2, 1) == 0, "connect");
+	oob_get("dru-go1", 30000);
+	CHECK(post_send(&l1, mr, buf, DRU_LEN, 1) == 0, "post_send 1");
+	CHECK(poll_one(&l1, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "send 1: %s",
+	      ibv_wc_status_str(wc.status));
+	oob_get("dru-go2", 30000);
+	CHECK(post_send(&l2, mr, buf + DRU_LEN, DRU_LEN, 2) == 0, "post_send 2");
+	CHECK(poll_one(&l2, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS, "send 2: %s",
+	      ibv_wc_status_str(wc.status));
+	oob_get("dru-end", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	free(buf);
+	host_close(&h);
+}
+
+static void recv_reuse_b(void)
+{
+	struct host h;
+	struct link l1, l2;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l1, &h, 1, 4, 4, 16);
+	link_create(&l2, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l1, 0) == 0 && link_connect(&l2, 1) == 0, "connect");
+	uint8_t *r1 = page_alloc(16 * DRU_LEN), *r2 = page_alloc(16 * DRU_LEN);
+	struct ibv_mr *m1 = ibv_reg_mr(h.pd, r1, 16 * DRU_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m1, "reg_mr 1");
+	CHECK(post_recv(&l1, m1, r1, DRU_LEN, 11) == 0, "post_recv 1");
+	for (int i = 0; i < 20; i++) {          /* its credit leaves */
+		ibv_poll_cq(l1.cq, 1, &wc);
+		nap_ms(1);
+	}
+	CHECK(ibv_dereg_mr(m1) == 0, "dereg_mr 1");
+	struct ibv_mr *m2 = ibv_reg_mr(h.pd, r2, 16 * DRU_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m2, "reg_mr 2");
+	fill(r2, 16 * DRU_LEN, 99);
+	CHECK(post_recv(&l2, m2, r2, DRU_LEN, 12) == 0, "post_recv 2");
+	for (int i = 0; i < 20; i++) {
+		ibv_poll_cq(l2.cq, 1, &wc);
+		nap_ms(1);
+	}
+	oob_put("dru-go1", 1);
+	CHECK(poll_one(&l1, &wc, 30000) == 1 && wc.wr_id == 11 && wc.status == IBV_WC_LOC_PROT_ERR, "receive 1, its region "
+	      "deregistered: status %d (%s), IBV_WC_LOC_PROT_ERR expected", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(same(r2, 16 * DRU_LEN, 99), "the message sent on the dead receive's credit landed in another receive's region");
+	oob_put("dru-go2", 1);
+	CHECK(poll_one(&l2, &wc, 30000) == 1 && wc.wr_id == 12 && wc.status == IBV_WC_SUCCESS && wc.byte_len == DRU_LEN,
+	      "receive 2: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(same(r2, DRU_LEN, 42), "receive 2's own message");
+	oob_put("dru-end", 1);
+	ibv_dereg_mr(m2);
+	link_destroy(&l2);
+	link_destroy(&l1);
+	free(r1);
+	free(r2);
+	host_close(&h);
+}
+/*
+ * Datagram queue pairs. Addresses are by GID 0, which the provider's wrapper of these scenarios
+ * (tests/rdmany/verbs/scenarios.c) passes untranslated, so that the stock library's ibv_create_ah_from_wc finds
+ * it in the device's real table; the LID a datagram carries is the sender's real one there, not the scenario's port
+ * plus one (UD_EXACT_LID).
+ */
+#ifdef main
+#define UD_EXACT_LID 0
+#else
+#define UD_EXACT_LID 1
+#endif
+#define UD_QKEY   0x11111111u
+#define UD_SLOT   8192u                 /* a receive's buffer: 40 bytes of GRH and up to 4096 of payload, and room */
+#define UD_SLOTS  64                    /* receives in the first half, sends in the second */
+
+struct udq {
+	struct host h;
+	struct ibv_cq *cq;
+	struct ibv_qp *qp;
+	struct ibv_mr *mr;
+	uint8_t *buf;
+	union ibv_gid gid0;
+};
+
+static struct ibv_qp *udq_make_qp(struct udq *q, uint32_t qkey, int rq, enum ibv_qp_state to)
+{
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+	struct ibv_qp *qp;
+
+	memset(&init, 0, sizeof(init));
+	init.send_cq = q->cq;
+	init.recv_cq = q->cq;
+	init.cap.max_send_wr = 64;
+	init.cap.max_recv_wr = (uint32_t)rq;
+	init.cap.max_send_sge = 4;
+	init.cap.max_recv_sge = 4;
+	init.qp_type = IBV_QPT_UD;
+	qp = ibv_create_qp(q->h.pd, &init);
+	CHECK(qp != NULL, "create_qp(UD): %s", strerror(errno));
+	if (to == IBV_QPS_RESET)
+		return qp;
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	attr.qkey = qkey;
+	CHECK(ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY) == 0, "UD INIT");
+	if (to == IBV_QPS_INIT)
+		return qp;
+	attr.qp_state = IBV_QPS_RTR;
+	CHECK(ibv_modify_qp(qp, &attr, IBV_QP_STATE) == 0, "UD RTR");
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	CHECK(ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN) == 0, "UD RTS");
+	return qp;
+}
+
+static void udq_finish(struct udq *q, int rq);
+
+static void udq_open(struct udq *q, int rq)
+{
+	host_open(&q->h);
+	udq_finish(q, rq);
+}
+
+#ifndef main
+/* udq_open on the process's device `index` of `expect` (as RDMANY_SIM lists them), which is port `port`: the
+ * engine's scenarios of two cables only. */
+static void udq_open_index(struct udq *q, int index, int expect, uint32_t port, int rq)
+{
+	struct ibv_port_attr pa;
+
+	host_open_index(&q->h, index, expect, port);
+	CHECK(ibv_query_port(q->h.ctx, 1, &pa) == 0, "query_port");
+	q->h.lid = pa.lid;
+	udq_finish(q, rq);
+}
+#endif
+
+static void udq_finish(struct udq *q, int rq)
+{
+	CHECK(ibv_query_gid(q->h.ctx, 1, 0, &q->gid0) == 0, "GID 0");
+	q->cq = ibv_create_cq(q->h.ctx, 1024, NULL, NULL, 0);
+	CHECK(q->cq != NULL, "create_cq");
+	q->buf = page_alloc((size_t)UD_SLOT * UD_SLOTS);
+	q->mr = ibv_reg_mr(q->h.pd, q->buf, (size_t)UD_SLOT * UD_SLOTS, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(q->mr != NULL, "reg_mr");
+	q->qp = udq_make_qp(q, UD_QKEY, rq, IBV_QPS_RTS);
+}
+
+static void udq_close(struct udq *q)
+{
+	CHECK(ibv_destroy_qp(q->qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(q->cq) == 0, "destroy_cq");
+	ibv_dereg_mr(q->mr);
+	free(q->buf);
+	host_close(&q->h);
+}
+
+static uint8_t *udq_slot(struct udq *q, int slot)
+{
+	return q->buf + (size_t)slot * UD_SLOT;
+}
+
+/* A receive into slot `slot` of `len` bytes (its 40 of GRH space included), filled first with 0x7b. */
+static int udq_recv(struct udq *q, struct ibv_qp *qp, int slot, uint32_t len)
+{
+	struct ibv_sge sge = { .addr = (uintptr_t)udq_slot(q, slot), .length = len, .lkey = q->mr->lkey };
+	struct ibv_recv_wr wr = { .wr_id = (uint64_t)slot, .sg_list = &sge, .num_sge = 1 }, *bad = NULL;
+
+	memset(udq_slot(q, slot), 0x7b, len);
+	return ibv_post_recv(qp, &wr, &bad);
+}
+
+/* A datagram of `len` bytes from slot `slot` (filled with `number`'s pattern), in two pieces when it has a second
+ * half, inline when asked. */
+static int udq_send(struct udq *q, struct ibv_qp *qp, struct ibv_ah *ah, uint32_t qpn, uint32_t qkey, int slot,
+		    uint32_t len, uint32_t number, unsigned flags, int imm)
+{
+	uint8_t *p = udq_slot(q, slot);
+	uint32_t half = len > 1 ? len / 2 : 0;
+	struct ibv_sge sge[2] = { { .addr = (uintptr_t)p, .length = half ? half : len, .lkey = q->mr->lkey },
+				  { .addr = (uintptr_t)p + half, .length = len - half, .lkey = q->mr->lkey } };
+	struct ibv_send_wr wr, *bad = NULL;
+
+	fill(p, len, number);
+	memset(&wr, 0, sizeof(wr));
+	wr.wr_id = number;
+	wr.sg_list = sge;
+	wr.num_sge = half ? 2 : 1;
+	wr.opcode = imm ? IBV_WR_SEND_WITH_IMM : IBV_WR_SEND;
+	wr.imm_data = __builtin_bswap32(number);
+	wr.send_flags = IBV_SEND_SIGNALED | flags;
+	wr.wr.ud.ah = ah;
+	wr.wr.ud.remote_qpn = qpn;
+	wr.wr.ud.remote_qkey = qkey;
+	return ibv_post_send(qp, &wr, &bad);
+}
+
+static int udq_poll(struct udq *q, struct ibv_wc *wc, int timeout_ms)
+{
+	uint64_t end = now_ms() + (uint64_t)timeout_ms;
+
+	for (unsigned spins = 0;; spins++) {
+		int n = ibv_poll_cq(q->cq, 1, wc);
+		CHECK(n >= 0, "poll_cq");
+		if (n)
+			return 1;
+		if ((spins & 0xFFF) == 0 && now_ms() >= end)
+			return 0;
+	}
+}
+
+/* The next completion of a send (wr_id `id`): it must be a success. Receive completions met on the way are not
+ * expected here. */
+static void udq_sent(struct udq *q, uint64_t id)
+{
+	struct ibv_wc wc;
+
+	CHECK(udq_poll(q, &wc, 10000) == 1, "the completion of datagram %llu", (unsigned long long)id);
+	CHECK(wc.opcode == IBV_WC_SEND && wc.wr_id == id && wc.status == IBV_WC_SUCCESS,
+	      "datagram %llu's send: opcode %d, wr_id %llu, status %d", (unsigned long long)id, wc.opcode,
+	      (unsigned long long)wc.wr_id, wc.status);
+}
+
+/* The peer's queue pair number, GID 0 and LID, through the out-of-band files, after this end's. */
+static void udq_exchange(struct udq *q, uint32_t peer, const char *what, uint32_t *qpn, union ibv_gid *gid, uint16_t *lid)
+{
+	char key[64];
+
+	key2(key, sizeof(key), what, g_port, peer, 0);
+	oob_put(key, q->qp->qp_num);
+	key2(key, sizeof(key), what, g_port, peer, 1);
+	oob_put(key, q->h.lid);
+	oob_put_gid(what, g_port, &q->gid0);
+	key2(key, sizeof(key), what, peer, g_port, 0);
+	*qpn = oob_get(key, 20000);
+	key2(key, sizeof(key), what, peer, g_port, 1);
+	*lid = (uint16_t)oob_get(key, 20000);
+	oob_get_gid(what, peer, gid);
+}
+
+/* A port's LID: the port plus one, in the engine as through the provider (the scenarios name no LID by number). */
+static uint16_t port_lid(uint32_t port)
+{
+	return (uint16_t)(port + 1);
+}
+
+static struct ibv_ah *udq_ah(struct udq *q, const union ibv_gid *gid, uint16_t lid, int global)
+{
+	struct ibv_ah *ah = ah_make(&q->h, global, 0, gid, lid, 1);
+
+	CHECK(ah != NULL, "create_ah toward the peer (%s): %s", global ? "GID" : "LID", strerror(errno));
+	return ah;
+}
+
+/* A datagram was received into `slot`: its length, its GRH (the peer's GID 0 as sgid, this end's as dgid, an
+ * InfiniBand GRH) or, without one, the 40 bytes untouched, its payload, and the completion's other fields. */
+static void ud_check_rx(struct udq *q, const struct ibv_wc *wc, uint32_t len, uint32_t number, int grh, int imm,
+			uint32_t src_qp, uint16_t slid, const union ibv_gid *sgid)
+{
+	const uint8_t *p = udq_slot(q, (int)wc->wr_id);
+
+	CHECK(wc->status == IBV_WC_SUCCESS && wc->opcode == IBV_WC_RECV, "datagram %u: status %d, opcode %d", number,
+	      wc->status, wc->opcode);
+	CHECK(wc->byte_len == len + 40, "datagram %u: byte_len %u for %u bytes (40 of GRH space included)", number,
+	      wc->byte_len, len);
+	CHECK(wc->qp_num == q->qp->qp_num && wc->src_qp == src_qp, "datagram %u: qp_num %u, src_qp %u (sender %u)", number,
+	      wc->qp_num, wc->src_qp, src_qp);
+	CHECK(!UD_EXACT_LID || wc->slid == slid, "datagram %u: slid %u, the sender's LID %u", number, wc->slid, slid);
+	CHECK(wc->slid != 0, "datagram %u: slid 0", number);
+	CHECK(!!(wc->wc_flags & IBV_WC_GRH) == !!grh, "datagram %u: wc_flags 0x%x, a GRH %s", number, wc->wc_flags,
+	      grh ? "expected" : "not expected");
+	CHECK(!!(wc->wc_flags & IBV_WC_WITH_IMM) == !!imm && (!imm || wc->imm_data == __builtin_bswap32(number)),
+	      "datagram %u: immediate data (flags 0x%x, 0x%08x)", number, wc->wc_flags, wc->imm_data);
+	if (grh) {
+		struct ibv_grh g;
+		memcpy(&g, p, sizeof(g));
+		CHECK((__builtin_bswap32(g.version_tclass_flow) >> 28) == 6 && g.next_hdr == 0x1B,
+		      "datagram %u: the GRH's version %u and next header 0x%x", number,
+		      __builtin_bswap32(g.version_tclass_flow) >> 28, g.next_hdr);
+		char gs[40], gd[40], gw[40], g0[40];
+		gid_hex(g.sgid.raw, gs);
+		gid_hex(g.dgid.raw, gd);
+		gid_hex(sgid->raw, gw);
+		gid_hex(q->gid0.raw, g0);
+#ifdef main
+		/* through the provider the GIDs are the module's, which this host cannot derive for the far end: the source
+		 * GID is the far end's as the engine derives it from the link, ::ffff:10.<RDMANY_GID_V4_B>.<fabric>.<port>,
+		 * its port the LID's less one; the destination, this end's GID 0, also when the sender addressed this end's
+		 * link form (an answer made from a received GRH: docs, section 1.6) */
+		static const uint8_t link_form[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, RDMANY_GID_V4_B };
+		int src_ok = !memcmp(g.sgid.raw, link_form, sizeof(link_form)), lid_ok = g.sgid.raw[15] == (uint8_t)(wc->slid - 1);
+		CHECK(src_ok && lid_ok && !memcmp(&g.dgid, &q->gid0, 16), "datagram %u: the GRH's GIDs: source %s (%s), its last "
+		      "byte against the LID %u less one (%s), destination %s against this end's GID 0 %s", number, gs,
+		      src_ok ? "a link form" : "not a link form", wc->slid, lid_ok ? "agrees" : "differs", gd, g0);
+#else
+		CHECK(!memcmp(&g.sgid, sgid, 16) && !memcmp(&g.dgid, &q->gid0, 16), "datagram %u: the GRH's GIDs: source %s "
+		      "(expected %s), destination %s (expected this end's GID 0 %s)", number, gs, gw, gd, g0);
+#endif
+		CHECK(g.hop_limit == 255, "datagram %u: the GRH's hop limit %u (the handle's 255)", number, g.hop_limit);
+	} else {
+		for (int i = 0; i < 40; i++)
+			CHECK(p[i] == 0x7b, "datagram %u: without a GRH the first 40 bytes must stay as they were", number);
+	}
+	CHECK(same(p + 40, len, number), "datagram %u: payload", number);
+}
+
+static struct rdmany_dgram_stats ud_stats(uint32_t qpn)
+{
+	struct rdmany_dgram_stats st;
+
+	CHECK(rdmany_debug_dgram_stats(&st, qpn) == 0, "the datagram counts of queue pair %u", qpn);
+	return st;
+}
+
+/*
+ * The device's port counter `name` (hw_counters: the module's sums of what its processes report, every 100 ms at
+ * most; docs, section 1), or -1 where there is none to read (the engine alone, a system without them). The device's
+ * own name, not the one the provider's wrapper gives the scenarios.
+ */
+static long long ud_hw_counter(struct host *h, const char *name)
+{
+#if defined(main) && defined(__linux__)
+	char path[256];
+	long long v = -1;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "/sys/class/infiniband/%s/ports/1/hw_counters/%s", h->ctx->device->name, name);
+	if (!(f = fopen(path, "r")))
+		return -1;
+	if (fscanf(f, "%lld", &v) != 1)
+		v = -1;
+	fclose(f);
+	return v;
+#else
+	(void)h;
+	(void)name;
+	return -1;
+#endif
+}
+
+/* qkey_viol_cntr of the port, as ibv_query_port gives it. */
+static unsigned int ud_qkey_viol(struct host *h)
+{
+	struct ibv_port_attr pa;
+
+	CHECK(ibv_query_port(h->ctx, 1, &pa) == 0, "query_port");
+	return pa.qkey_viol_cntr;
+}
+
+/* Poll (which applies what arrived) until the queue pair's count `field` reaches `want`. */
+#define UD_WAIT_COUNT(q, qpn, field, want) do { \
+	struct ibv_wc wc_; uint64_t end_ = now_ms() + 10000; \
+	while (ud_stats(qpn).field < (uint64_t)(want)) { \
+		CHECK(ibv_poll_cq((q)->cq, 1, &wc_) == 0, "an unexpected completion (status %d, wr_id %llu)", wc_.status, \
+		      (unsigned long long)wc_.wr_id); \
+		CHECK(now_ms() < end_, "%s reached %llu, not %llu", #field, (unsigned long long)ud_stats(qpn).field, \
+		      (unsigned long long)(want)); \
+	} \
+} while (0)
+
+/*
+ * Unicast both ways: port 1 sends 1,200 datagrams of random sizes, 0 to 4096 bytes, by windows of 16, over the GID
+ * path (a GRH), then 200 over the LID path (none); every third window with immediate data, the small ones inline.
+ * Port 2 keeps 32 receives posted, checks each datagram (length, GRH, payload, fields), and after each window
+ * answers with a datagram of its own whose payload says how many it had, which port 1 checks. With receives ahead of
+ * every window nothing may be lost: what the links give (docs, section 1), not what UD promises.
+ */
+#define UDU_WIN 16
+static void ud_unicast_side(uint32_t peer)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid pgid;
+	uint32_t pqpn, s = 12345;
+	uint16_t plid;
+
+	udq_open(&q, 64);
+	for (int slot = 0; slot < 32; slot++)
+		CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, peer, "udu", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah_g = udq_ah(&q, &pgid, plid, 1), *ah_l = udq_ah(&q, &pgid, plid, 0);
+	if (g_port == 1) {
+		for (uint32_t n = 0, win = 0; n < 1400; win++) {
+			int global = n < 1200, imm = win % 3 == 2;
+			for (int k = 0; k < UDU_WIN; k++, n++) {
+				uint32_t len = lcg(&s) % 4097;
+				unsigned flags = len <= 256 && (n & 1) ? IBV_SEND_INLINE : 0;
+				CHECK(udq_send(&q, q.qp, global ? ah_g : ah_l, pqpn, UD_QKEY, 32 + k, len, n, flags, imm) == 0,
+				      "post_send %u: %s", n, strerror(errno));
+				udq_sent(&q, n);
+			}
+			CHECK(udq_poll(&q, &wc, 10000) == 1, "the answer to window %u", win);
+			ud_check_rx(&q, &wc, 4, 100000 + win, 1, 0, pqpn, plid, &pgid);
+			CHECK(udq_recv(&q, q.qp, (int)wc.wr_id, UD_SLOT) == 0, "post_recv");
+		}
+	} else {
+		for (uint32_t n = 0, win = 0; n < 1400; win++) {
+			int global = n < 1200, imm = win % 3 == 2;
+			for (int k = 0; k < UDU_WIN; k++, n++) {
+				uint32_t len = lcg(&s) % 4097;
+				CHECK(udq_poll(&q, &wc, 10000) == 1, "datagram %u", n);
+				ud_check_rx(&q, &wc, len, n, global, imm, pqpn, plid, &pgid);
+				CHECK(udq_recv(&q, q.qp, (int)wc.wr_id, UD_SLOT) == 0, "post_recv");
+			}
+			CHECK(udq_send(&q, q.qp, ah_g, pqpn, UD_QKEY, 40, 4, 100000 + win, 0, 0) == 0, "the answer");
+			udq_sent(&q, 100000 + win);
+		}
+		struct rdmany_dgram_stats st = ud_stats(q.qp->qp_num);
+		CHECK(st.rx == 1408 && !st.rx_drop_norecv && !st.rx_drop_qkey && !st.rx_drop_len,
+		      "counts: %llu received, %llu dropped for no receive", (unsigned long long)st.rx,
+		      (unsigned long long)st.rx_drop_norecv);
+	}
+	oob_put(g_port == 1 ? "udu-done-1" : "udu-done-2", 1);
+	oob_get(g_port == 1 ? "udu-done-2" : "udu-done-1", 20000);
+	CHECK(ibv_destroy_ah(ah_g) == 0 && ibv_destroy_ah(ah_l) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_unicast_a(void) { ud_unicast_side(2); }
+static void sc_ud_unicast_b(void) { ud_unicast_side(1); }
+
+/*
+ * A ping-pong in which port 2 answers each datagram through an address handle made from its completion and GRH
+ * (ibv_create_ah_from_wc), as udaddy's server does: 200 rounds on the GID path, then 200 on the LID path.
+ */
+static void ud_pingpong_side(uint32_t peer)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+
+	udq_open(&q, 64);
+	for (int slot = 0; slot < 8; slot++)
+		CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, peer, "udp", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah_g = udq_ah(&q, &pgid, plid, 1), *ah_l = udq_ah(&q, &pgid, plid, 0);
+	for (uint32_t n = 0; n < 400; n++) {
+		int global = n < 200;
+		uint32_t len = 1 + (n * 37) % 4096;
+		if (g_port == 1) {
+			CHECK(udq_send(&q, q.qp, global ? ah_g : ah_l, pqpn, UD_QKEY, 32, len, n, 0, 0) == 0, "ping %u", n);
+			udq_sent(&q, n);
+			CHECK(udq_poll(&q, &wc, 10000) == 1, "pong %u", n);
+			ud_check_rx(&q, &wc, len, n + 1000, global, 1, pqpn, plid, &pgid);
+		} else {
+			CHECK(udq_poll(&q, &wc, 10000) == 1, "ping %u", n);
+			ud_check_rx(&q, &wc, len, n, global, 0, pqpn, plid, &pgid);
+			struct ibv_ah *back = ibv_create_ah_from_wc(q.h.pd, &wc, (struct ibv_grh *)(void *)udq_slot(&q, (int)wc.wr_id), 1);
+			CHECK(back != NULL, "ibv_create_ah_from_wc, ping %u (%s path): %s", n, global ? "GID" : "LID", strerror(errno));
+			CHECK(udq_send(&q, q.qp, back, wc.src_qp, UD_QKEY, 32, len, n + 1000, 0, 1) == 0, "pong %u", n);
+			udq_sent(&q, n + 1000);
+			CHECK(ibv_destroy_ah(back) == 0, "destroy_ah");
+		}
+		CHECK(udq_recv(&q, q.qp, (int)wc.wr_id, UD_SLOT) == 0, "post_recv");
+	}
+	oob_put(g_port == 1 ? "udp-done-1" : "udp-done-2", 1);
+	oob_get(g_port == 1 ? "udp-done-2" : "udp-done-1", 20000);
+	CHECK(ibv_destroy_ah(ah_g) == 0 && ibv_destroy_ah(ah_l) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_pingpong_a(void) { ud_pingpong_side(2); }
+static void sc_ud_pingpong_b(void) { ud_pingpong_side(1); }
+
+/*
+ * What a datagram may meet at its receiver, each dropped and counted, never a completion: no receive posted (as
+ * InfiniBand: the user's decision), a queue pair number nobody has, another QKey, a receive too short (it stays, and
+ * takes the next datagram that fits), a queue pair not ready to receive (INIT). A send whose QKey has bit 31 set
+ * carries the sender's own. Two queue pairs of the sender sending to one of the receiver at once, with fewer receives
+ * than datagrams: what arrived and what was dropped make up what was sent. A datagram longer than the MTU is not sent,
+ * its send a success (IBA C10-93.1.1). The lower port sends, the higher counts; each step's end is agreed through the
+ * files.
+ */
+static void ud_drops_side(uint32_t peer)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	char key[64];
+
+	udq_open(&q, 64);
+	struct ibv_qp *idle = udq_make_qp(&q, UD_QKEY, 8, IBV_QPS_INIT);     /* the receiver's: never ready to receive */
+	/* where the counts are shown, before the peer can send anything (it learns this end's number below) */
+	unsigned int qkey0 = ud_qkey_viol(&q.h);
+	long long hw_norecv0 = ud_hw_counter(&q.h, "ud_rx_drop_no_recv"), hw_qkey0 = ud_hw_counter(&q.h, "ud_rx_drop_qkey");
+	long long hw_noqp0 = ud_hw_counter(&q.h, "ud_rx_drop_no_qp");
+	udq_exchange(&q, peer, "udd", &pqpn, &pgid, &plid);
+	key2(key, sizeof(key), "udd-idle", g_port, peer, 0);
+	oob_put(key, idle->qp_num);
+	key2(key, sizeof(key), "udd-idle", peer, g_port, 0);
+	uint32_t pidle = oob_get(key, 20000);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	uint32_t me = q.qp->qp_num;
+
+	if (g_port < peer) {
+		struct ibv_qp *second = udq_make_qp(&q, UD_QKEY, 8, IBV_QPS_RTS);
+		/* 1: one receive at the peer, then none: the first datagram fills it, the next five are dropped */
+		oob_get("udd-0r", 20000);
+		for (uint32_t n = 0; n < 6; n++) {
+			CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 100, n, 0, 0) == 0, "post_send");
+			udq_sent(&q, n);
+		}
+		oob_put("udd-1", 1);
+		/* 2: a queue pair number nobody has; 3: another QKey, then the QP's own through bit 31 */
+		for (uint32_t n = 10; n < 13; n++) {
+			CHECK(udq_send(&q, q.qp, ah, pqpn ^ 0x5A5A5Au, UD_QKEY, 32, 100, n, 0, 0) == 0, "post_send");
+			udq_sent(&q, n);
+		}
+		for (uint32_t n = 20; n < 20 + 4; n++) {
+			CHECK(udq_send(&q, q.qp, ah, pqpn, 0x22222222u, 32, 100, n, 0, 0) == 0, "post_send");
+			udq_sent(&q, n);
+		}
+		oob_get("udd-2r", 20000);               /* the peer posted one receive */
+		CHECK(udq_send(&q, q.qp, ah, pqpn, 0x80000000u, 32, 100, 30, 0, 0) == 0, "post_send");
+		udq_sent(&q, 30);
+		/* 4: too long for the receive, then one that fits; 5: a queue pair in INIT */
+		oob_get("udd-4r", 20000);
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 101, 40, 0, 0) == 0, "post_send");
+		udq_sent(&q, 40);
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 100, 41, 0, 0) == 0, "post_send");
+		udq_sent(&q, 41);
+		for (uint32_t n = 50; n < 52; n++) {
+			CHECK(udq_send(&q, q.qp, ah, pidle, UD_QKEY, 32, 100, n, 0, 0) == 0, "post_send");
+			udq_sent(&q, n);
+		}
+		/* 6: longer than the MTU: a success, and nothing sent */
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 4097, 60, 0, 0) == 0, "post_send of 4097 bytes");
+		udq_sent(&q, 60);
+		struct rdmany_dgram_stats st = ud_stats(me);
+		CHECK(st.tx_drop_mtu == 1, "tx_drop_mtu %llu", (unsigned long long)st.tx_drop_mtu);
+		oob_put("udd-6", 1);
+		/* 7: two queue pairs at once toward one, 300 datagrams each, sent as fast as they go */
+		oob_get("udd-7r", 20000);
+		for (uint32_t n = 0; n < 300; n++)
+			for (int k = 0; k < 2; k++) {
+				CHECK(udq_send(&q, k ? second : q.qp, ah, pqpn, UD_QKEY, 32 + k, 64, 1000 + 2 * n + (uint32_t)k, 0,
+					       0) == 0, "post_send");
+				udq_sent(&q, 1000 + 2 * n + (uint32_t)k);
+			}
+		oob_put("udd-7", 1);
+		oob_get("udd-done", 20000);
+		CHECK(ibv_destroy_qp(second) == 0, "destroy_qp");
+	} else {
+		/* a receive posted: through the provider, the queue pair's first need of the cable, which binds this end (a
+		 * datagram queue pair that has posted nothing and sent nothing holds no lane, and receives nothing) */
+		CHECK(udq_recv(&q, q.qp, 2, UD_SLOT) == 0, "post_recv");
+		oob_put("udd-0r", 1);
+		CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.wr_id == 2, "the first datagram, into the one receive");
+		ud_check_rx(&q, &wc, 100, 0, 1, 0, pqpn, plid, &pgid);
+		oob_get("udd-1", 20000);
+		UD_WAIT_COUNT(&q, me, rx_drop_norecv, 5);
+		UD_WAIT_COUNT(&q, 0, rx_drop_noqp, 3);
+		UD_WAIT_COUNT(&q, me, rx_drop_qkey, 4);
+		/* where the counts are shown: qkey_viol_cntr (the port's sum over its processes through the provider, at
+		 * least this process's), the port's hw_counters (the provider on Linux, within the 100 ms of a report) */
+		{
+			uint64_t end = now_ms() + 3000;
+			while (ud_qkey_viol(&q.h) < qkey0 + 4 || (hw_norecv0 >= 0 && ud_hw_counter(&q.h, "ud_rx_drop_no_recv") < hw_norecv0 + 5) ||
+			       (hw_qkey0 >= 0 && ud_hw_counter(&q.h, "ud_rx_drop_qkey") < hw_qkey0 + 4) ||
+			       (hw_noqp0 >= 0 && ud_hw_counter(&q.h, "ud_rx_drop_no_qp") < hw_noqp0 + 3)) {
+				CHECK(now_ms() < end, "the counts where they are shown: qkey_viol_cntr %u (was %u), ud_rx_drop_no_recv "
+				      "%lld (was %lld), ud_rx_drop_qkey %lld (was %lld), ud_rx_drop_no_qp %lld (was %lld)",
+				      ud_qkey_viol(&q.h), qkey0, ud_hw_counter(&q.h, "ud_rx_drop_no_recv"), hw_norecv0,
+				      ud_hw_counter(&q.h, "ud_rx_drop_qkey"), hw_qkey0, ud_hw_counter(&q.h, "ud_rx_drop_no_qp"), hw_noqp0);
+				struct ibv_wc w;
+				CHECK(ibv_poll_cq(q.cq, 1, &w) == 0, "an unexpected completion");
+				nap_ms(5);
+			}
+		}
+#ifndef main
+		/* the engine's own device: the same counts as the process's (one device here) */
+		struct rdmany_dgram_stats ds, ps = ud_stats(0);
+		CHECK(rdmany_verbs_dgram_stats_dev(q.h.ctx->device, &ds) == 0 && ds.rx_drop_noqp == ps.rx_drop_noqp &&
+		      ds.rx_drop_norecv == ps.rx_drop_norecv && ds.rx_drop_qkey == ps.rx_drop_qkey,
+		      "the device's counts: %llu, %llu, %llu (the process's %llu, %llu, %llu)", (unsigned long long)ds.rx_drop_noqp,
+		      (unsigned long long)ds.rx_drop_norecv, (unsigned long long)ds.rx_drop_qkey,
+		      (unsigned long long)ps.rx_drop_noqp, (unsigned long long)ps.rx_drop_norecv, (unsigned long long)ps.rx_drop_qkey);
+#endif
+		CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0, "post_recv");
+		oob_put("udd-2r", 1);
+		CHECK(udq_poll(&q, &wc, 10000) == 1, "the datagram that carried the sender's own QKey");
+		ud_check_rx(&q, &wc, 100, 30, 1, 0, pqpn, plid, &pgid);
+		CHECK(udq_recv(&q, q.qp, 1, 40 + 100) == 0, "post_recv");
+		oob_put("udd-4r", 1);
+		CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.wr_id == 1, "the receive that was too short takes the next datagram");
+		ud_check_rx(&q, &wc, 100, 41, 1, 0, pqpn, plid, &pgid);
+		CHECK(ud_stats(me).rx_drop_len == 1, "rx_drop_len %llu", (unsigned long long)ud_stats(me).rx_drop_len);
+		UD_WAIT_COUNT(&q, idle->qp_num, rx_drop_state, 2);
+		oob_get("udd-6", 20000);
+		struct rdmany_dgram_stats st = ud_stats(me);
+		CHECK(st.rx == 3 && st.rx_drop_len == 1, "after the oversized datagram: %llu received",
+		      (unsigned long long)st.rx);
+		for (int slot = 0; slot < 16; slot++)
+			CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+		oob_put("udd-7r", 1);
+		oob_get("udd-7", 20000);
+		uint32_t got = 0;
+		uint64_t end = now_ms() + 3000;
+		while (now_ms() < end && got + ud_stats(me).rx_drop_norecv - 5 < 600)
+			if (ibv_poll_cq(q.cq, 1, &wc) == 1) {
+				CHECK(wc.status == IBV_WC_SUCCESS, "status %d", wc.status);
+				got++;
+			}
+		st = ud_stats(me);
+		CHECK(got <= 16 && got + st.rx_drop_norecv - 5 == 600, "two senders: %u received (16 receives posted), %llu "
+		      "dropped for no receive; 600 sent", got, (unsigned long long)(st.rx_drop_norecv - 5));
+		oob_put("udd-done", 1);
+	}
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	CHECK(ibv_destroy_qp(idle) == 0, "destroy_qp");
+	udq_close(&q);
+}
+
+static void sc_ud_drops_a(void) { ud_drops_side(2); }
+static void sc_ud_drops_b(void) { ud_drops_side(1); }
+
+/*
+ * The peer's process ends in order: datagrams toward it afterwards complete with success and are counted as
+ * dropped, the policy is not told (none of this stops a process under abort), and the queue pair goes on.
+ */
+static void ud_left_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+
+	policy_install();
+	udq_open(&q, 8);
+	udq_exchange(&q, peer, "udl", &pqpn, &pgid, &plid);
+	if (g_port == 2) {
+		/* a receive posted binds this end through the provider (its first need of the cable), and takes the
+		 * first datagram */
+		struct ibv_wc wc;
+		CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0, "post_recv");
+		oob_put("udl-ready", 1);
+		CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the first datagram");
+		oob_get("udl-go", 20000);
+		udq_close(&q);
+		oob_put("udl-gone", 1);
+		return;
+	}
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	oob_get("udl-ready", 20000);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 10, 1, 0, 0) == 0, "post_send");
+	udq_sent(&q, 1);
+	oob_put("udl-go", 1);
+	oob_get("udl-gone", 20000);
+	struct ibv_wc wc;
+	uint64_t end = now_ms() + 300;
+	while (now_ms() < end)
+		CHECK(ibv_poll_cq(q.cq, 1, &wc) == 0, "an unexpected completion");       /* the goodbye is taken */
+	for (uint32_t n = 2; n < 5; n++) {
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 10, n, 0, 0) == 0, "post_send after the peer left");
+		udq_sent(&q, n);
+	}
+	struct rdmany_dgram_stats st = ud_stats(q.qp->qp_num);
+	CHECK(st.tx == 1 && st.tx_drop_departed == 3, "after the peer left: %llu sent, %llu dropped (departed)",
+	      (unsigned long long)st.tx, (unsigned long long)st.tx_drop_departed);
+	policy_told_check(0, 0);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_left_a(void) { ud_left_side(2); }
+static void sc_ud_left_b(void) { ud_left_side(1); }
+
+/*
+ * Toward a peer that never comes (port 2 runs no process): the datagrams wait RDMANY_UD_WAIT_MS (the scenario sets
+ * 300) for the link to come up, then they are dropped with a line, their sends successes, and the next one is dropped
+ * at once. No policy is told.
+ */
+static void ud_never_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	policy_install();
+	udq_open(&q, 8);
+	struct ibv_ah *ah = udq_ah(&q, &zero, port_lid(peer), 0);
+	uint64_t t0 = now_ms();
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 32, 10, 1, 0, 0) == 0, "post_send");
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 33, 10, 2, 0, 0) == 0, "post_send");
+	udq_sent(&q, 1);
+	uint64_t waited = now_ms() - t0;
+	udq_sent(&q, 2);
+	CHECK(waited >= 250 && waited < 3000, "the first datagram waited %llu ms for a bound of 300", (unsigned long long)waited);
+	t0 = now_ms();
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 32, 10, 3, 0, 0) == 0, "post_send");
+	udq_sent(&q, 3);
+	CHECK(now_ms() - t0 < 200, "the next datagram waited %llu ms", (unsigned long long)(now_ms() - t0));
+	struct rdmany_dgram_stats st = ud_stats(q.qp->qp_num);
+	CHECK(st.tx_drop_never == 3 && st.tx == 0, "%llu dropped (never came), %llu sent", (unsigned long long)st.tx_drop_never,
+	      (unsigned long long)st.tx);
+	policy_told_check(0, 0);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_never_a(void) { ud_never_side(2); }
+
+/*
+ * A process closes its device with its datagram queue pair still alive and a datagram waiting in it (port 2 has not
+ * come: the link is coming up, and the wait has no bound), as verbs allows (what is left leaks). That close is the
+ * device's last, so its link closes there: port 2, which comes afterwards, finds nobody, and its datagram toward
+ * port 1 does not leave. Without the close's destroy of the queue pair, which drops the waiting datagram (verbs_front.c,
+ * close_destroy_qps; RDMANY_TEST_CLOSE_KEEPS_QPS=1, the must-fail run), the datagram holds its address handle and the handle the
+ * device: the link outlives the context, nothing ends the wait (no poll reaches a closed context's queue pair), port
+ * 2's link comes up toward it and the datagram leaves; through the provider the link's cable is closed under it
+ * (provider.c, rdmany_free_context).
+ */
+static void sc_ud_close_waiting_a(void)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	setenv("RDMANY_UD_WAIT_MS", "0", 1);           /* no bound: only the close can end the wait */
+	udq_open(&q, 8);
+	struct ibv_ah *ah = udq_ah(&q, &zero, port_lid(2), 0);
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 32, 10, 1, 0, 0) == 0, "post_send");
+	CHECK(udq_poll(&q, &wc, 300) == 0, "the datagram completed (status %d) with nobody at port 2: it must wait",
+	      wc.status);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	/* the queue pair, its completion queue, its region and the protection domain are left, as by a program that ends
+	 * without destroying them */
+	CHECK(ibv_close_device(q.h.ctx) == 0, "close_device");
+	oob_put("ucw-closed", 1);
+	oob_get("ucw-done", 30000);
+}
+
+static void sc_ud_close_waiting_b(void)
+{
+	struct udq q;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	oob_get("ucw-closed", 30000);
+	setenv("RDMANY_UD_WAIT_MS", "1500", 1);        /* ample for a link that comes up (it takes milliseconds) */
+	udq_open(&q, 8);
+	struct ibv_ah *ah = udq_ah(&q, &zero, port_lid(1), 0);
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 32, 10, 1, 0, 0) == 0, "post_send");
+	udq_sent(&q, 1);
+	struct rdmany_dgram_stats st = ud_stats(q.qp->qp_num);
+	CHECK(st.tx == 0 && st.tx_drop_never + st.tx_drop_departed == 1, "a datagram left toward port 1 after its process "
+	      "closed its device: the link there outlived its last context (%llu sent; dropped: %llu never came, %llu "
+	      "departed)", (unsigned long long)st.tx, (unsigned long long)st.tx_drop_never,
+	      (unsigned long long)st.tx_drop_departed);
+	oob_put("ucw-done", 1);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+/*
+ * A current peer that offers no datagrams (RDMANY_UD=0 at port 2: its hello lacks bit 4096). A handle made before
+ * its hello is heard is accepted; the send through it fails with a remote invalid request, the queue pair fails (the
+ * next send is flushed) and the policy is told: under abort the process stops there. Once the hello is known, a new
+ * handle toward that peer is refused (EOPNOTSUPP). This is the feature's must-fail run: without the capability check
+ * the datagram would leave, find no queue pair at the far end, be dropped there, and be reported as sent.
+ */
+static void ud_without_side(uint32_t peer)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	setenv("RDMANY_UD_WAIT_MS", "20000", 1);
+	policy_install();
+	udq_open(&q, 8);
+	struct ibv_ah *ah = udq_ah(&q, &zero, port_lid(peer), 0);
+	oob_put("udo-ah", 1);
+	oob_get("udo-open", 20000);
+	if (policy_abort())
+		policy_stop_expected();
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 32, 10, 1, 0, 0) == 0, "post_send");
+	CHECK(udq_send(&q, q.qp, ah, 0x123456, UD_QKEY, 33, 10, 2, 0, 0) == 0, "post_send");
+	CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR,
+	      "a datagram toward a peer that takes none: status %d (wr_id %llu)", wc.status, (unsigned long long)wc.wr_id);
+	CHECK(!policy_abort(), "the policy abort did not stop the process");
+	CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_WR_FLUSH_ERR, "the next one: status %d",
+	      wc.status);
+	policy_told_check(1, 0);
+#ifndef main
+	/* the engine alone refuses a handle toward a peer known so; through the provider it is made, and its first send
+	 * says so as above */
+	errno = 0;
+	CHECK(!ah_make(&q.h, 0, 0, NULL, port_lid(peer), 1) && errno == EOPNOTSUPP,
+	      "a handle toward a peer known to take no datagrams: %s", strerror(errno));
+#endif
+	oob_put("udo-done", 1);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_without_a(void) { ud_without_side(2); }
+
+static void sc_ud_without_b(void)
+{
+	struct host h;
+	struct link l;
+
+	setenv("RDMANY_UD", "0", 1);
+	oob_get("udo-ah", 20000);
+	host_open(&h);
+	/* through the provider nothing of the cable is touched before a queue pair is given its peer: one is, so that
+	 * this end's link says hello (a queue pair number nobody has; it never sends) */
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect_to(&l, 4242) == 0, "ready-to-receive");
+	oob_put("udo-open", 1);
+	if (policy_abort()) {
+		policy_wait_stopped(1, 20000);
+		policy_failed_check(1, 0);
+	} else {
+		oob_get("udo-done", 20000);
+	}
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * A datagram queue pair made, brought to ready-to-send with nothing posted, and destroyed: what UCX's connection
+ * component does to reserve a number. Nothing is sent or counted, and the number is not another queue pair's.
+ * Then the same with a receive posted and a datagram exchanged, so that a queue pair that is used works beside it.
+ */
+static void ud_dummy_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 8);
+	struct rdmany_dgram_stats before = ud_stats(0);
+	struct ibv_qp *dummy = udq_make_qp(&q, 0x1ee7a330u, 2, IBV_QPS_RTS);
+	CHECK(dummy->qp_num != q.qp->qp_num, "the reserved number is another queue pair's");
+	CHECK(ibv_poll_cq(q.cq, 1, &wc) == 0, "a completion from nothing");
+	CHECK(ibv_destroy_qp(dummy) == 0, "destroy_qp");
+	struct rdmany_dgram_stats after = ud_stats(0);
+	CHECK(!memcmp(&before, &after, sizeof(before)), "a queue pair that was only made and destroyed counted something");
+	CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, peer, "udz", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 64, g_port, 0, 0) == 0, "post_send");
+	udq_sent(&q, g_port);
+	CHECK(udq_poll(&q, &wc, 10000) == 1, "the peer's datagram");
+	ud_check_rx(&q, &wc, 64, peer, 1, 0, pqpn, plid, &pgid);
+	oob_put(g_port == 1 ? "udz-done-1" : "udz-done-2", 1);
+	oob_get(g_port == 1 ? "udz-done-2" : "udz-done-1", 20000);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_dummy_a(void) { ud_dummy_side(2); }
+static void sc_ud_dummy_b(void) { ud_dummy_side(1); }
+
+/*
+ * A connected queue pair and a datagram queue pair on one link, used together: each end sends a message and a
+ * datagram, then waits for the peer's message and datagram of the same number, 300 times; every payload checked,
+ * the messages in order. The two kinds share the link's bursts.
+ */
+static void ud_with_rc_side(uint32_t peer)
+{
+	struct udq q;
+	struct link l;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 64);
+	link_create(&l, &q.h, peer, 64, 64, 1024);
+	for (int slot = 0; slot < 8; slot++) {
+		CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+		CHECK(post_recv(&l, q.mr, udq_slot(&q, 32 + slot), UD_SLOT, 32 + (uint64_t)slot) == 0, "post_recv (UC)");
+	}
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	udq_exchange(&q, peer, "udr", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	uint8_t *out = page_alloc(4096);
+	struct ibv_mr *omr = ibv_reg_mr(q.h.pd, out, 4096, IBV_ACCESS_LOCAL_WRITE);
+	/* the peer may be a round ahead: each completion is checked against its own number */
+	uint32_t got_uc = 0, got_ud = 0, done = 0;
+#define UDR_LEN(i) (100 + ((i) * 13) % 900)
+	for (uint32_t n = 0; n < 300; n++) {
+		uint32_t len = UDR_LEN(n);
+		fill(out, len, n + 7000);
+		CHECK(post_send(&l, omr, out, len, 7000 + n) == 0, "post_send (UC) %u", n);
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 60, len, n, 0, 0) == 0, "post_send (UD) %u", n);
+		uint64_t end = now_ms() + 10000;
+		while (got_uc <= n || got_ud <= n || done < 2 * (n + 1)) {
+			CHECK(now_ms() < end, "round %u: messages %u, datagrams %u, sends done %u", n, got_uc, got_ud, done);
+			if (ibv_poll_cq(l.cq, 1, &wc) != 1 && ibv_poll_cq(q.cq, 1, &wc) != 1)
+				continue;
+			CHECK(wc.status == IBV_WC_SUCCESS, "status %d, opcode %d, wr_id %llu", wc.status, wc.opcode,
+			      (unsigned long long)wc.wr_id);
+			if (wc.opcode == IBV_WC_SEND) {
+				done++;
+			} else if (wc.qp_num == q.qp->qp_num) {
+				ud_check_rx(&q, &wc, UDR_LEN(got_ud), got_ud, 1, 0, pqpn, plid, &pgid);
+				CHECK(udq_recv(&q, q.qp, (int)wc.wr_id, UD_SLOT) == 0, "post_recv");
+				got_ud++;
+			} else {
+				CHECK(wc.byte_len == UDR_LEN(got_uc) && same(udq_slot(&q, (int)wc.wr_id), wc.byte_len, got_uc + 7000),
+				      "message %u (UC): %u bytes, slot %llu", got_uc, wc.byte_len, (unsigned long long)wc.wr_id);
+				CHECK(post_recv(&l, q.mr, udq_slot(&q, (int)wc.wr_id), UD_SLOT, wc.wr_id) == 0, "post_recv (UC)");
+				got_uc++;
+			}
+		}
+	}
+#undef UDR_LEN
+	oob_put(g_port == 1 ? "udr-done-1" : "udr-done-2", 1);
+	oob_get(g_port == 1 ? "udr-done-2" : "udr-done-1", 20000);
+	ibv_dereg_mr(omr);
+	free(out);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp (UC)");
+	CHECK(ibv_destroy_cq(l.cq) == 0, "destroy_cq (UC)");
+	udq_close(&q);
+}
+
+static void sc_ud_with_rc_a(void) { ud_with_rc_side(2); }
+static void sc_ud_with_rc_b(void) { ud_with_rc_side(1); }
+
+/*
+ * A queue pair destroyed while datagrams stream toward it: port 1 sends until told to stop; port 2 takes some,
+ * destroys its queue pair in the middle of the stream, makes another to keep polling the link, and finds what came
+ * for the old number counted as for a number it does not have. The sender's sends all succeed; nothing breaks.
+ */
+static void ud_destroy_busy_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 64);
+	for (int slot = 0; slot < 32; slot++)
+		CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, peer, "udb", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	if (g_port == 1) {
+		uint64_t end = now_ms() + 20000;
+		for (uint32_t n = 0; !oob_exists("udb-stop"); n++) {
+			CHECK(now_ms() < end, "never told to stop");
+			CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 512, n, 0, 0) == 0, "post_send");
+			udq_sent(&q, n);
+		}
+		CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+		udq_close(&q);
+		return;
+	}
+	for (int got = 0; got < 16;) {
+		CHECK(udq_poll(&q, &wc, 10000) == 1, "the stream");
+		CHECK(wc.status == IBV_WC_SUCCESS, "status %d", wc.status);
+		got++;
+	}
+	uint64_t noqp = ud_stats(0).rx_drop_noqp;
+	CHECK(ibv_destroy_qp(q.qp) == 0, "destroy_qp under traffic");
+	q.qp = udq_make_qp(&q, UD_QKEY, 8, IBV_QPS_RTS);       /* to keep polling the link */
+	uint64_t end = now_ms() + 300;
+	while (now_ms() < end) {
+		int n = ibv_poll_cq(q.cq, 1, &wc);
+		CHECK(n == 0 || wc.status == IBV_WC_WR_FLUSH_ERR || wc.status == IBV_WC_SUCCESS, "status %d", wc.status);
+	}
+	CHECK(ud_stats(0).rx_drop_noqp > noqp, "nothing was counted for the destroyed queue pair");
+	oob_put("udb-stop", 1);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_busy_a(void) { ud_destroy_busy_side(2); }
+static void sc_ud_busy_b(void) { ud_destroy_busy_side(1); }
+
+/* os-ll128-order: the bytes of one RDMA write become visible to another core in ascending address order, as a NIC's
+ * DMA lands them, so that a reader polling the last 8 bytes of a 128-byte line (NCCL's LL128 protocol) never sees the
+ * line's flag before the line's other bytes. The writer (port 2) writes 64 KiB of 512 lines per step, every 8-byte
+ * word of line i holding step << 32 | i; the target (port 1), which calls no verb while it reads, polls each line's
+ * last word in memory until it holds the step, then reads the line's other 15 words: a word of an earlier step is a
+ * torn line. It acknowledges each step with an 8-byte write into the writer's memory. Any torn line fails. The target
+ * applies the peer's write in its progress thread, with the copy this scenario checks (backend_link.c, tb_rma_store). */
+#define LL_LINES 512u
+#define LL_STEPS 3000u
+static void ll128_target(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 64);
+	rmem_expose(&h, NULL, &m, LL_LINES * 128, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "ll");
+	uint64_t *ack = page_alloc(4096);
+	struct ibv_mr *amr = ibv_reg_mr(h.pd, ack, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("lla");
+	volatile const uint64_t *w = (volatile const uint64_t *)(void *)m.buf;
+	unsigned torn = 0, steps = 0;
+	uint64_t end = now_ms() + 20000;
+	char first[160] = "";
+	for (uint32_t s = 1; s <= LL_STEPS && now_ms() < end; s++, steps++) {
+		for (uint32_t i = 0; i < LL_LINES; i++) {
+			uint64_t want = (uint64_t)s << 32 | i;
+			volatile const uint64_t *line = w + 16 * i;
+			for (unsigned spins = 0; line[15] != want; spins++)
+				CHECK((spins & 0xFFFFF) || now_ms() < end + 10000, "step %u line %u never came", s, i);
+			/* the reader's half of the order: no load of the line's body before the flag's (arm64 reorders loads;
+			 * on x86 this is only a compiler barrier). A reader of LL128 lines on a host CPU needs the same. */
+			__atomic_thread_fence(__ATOMIC_ACQUIRE);
+			for (unsigned k = 0; k < 15; k++) {
+				uint64_t got = line[k];
+				if (got != want) {
+					if (!torn++)
+						snprintf(first, sizeof(first), "step %u, line %u: word %u read %#llx after the flag "
+							 "%#llx", s, i, k, (unsigned long long)got, (unsigned long long)want);
+					break;
+				}
+			}
+		}
+		ack[0] = s;
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, amr, ack, 8, r.addr, r.rkey, s, IBV_SEND_SIGNALED, 0) == 0, "post ack");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "ack %u: %s", s,
+		      ibv_wc_status_str(wc.status));
+	}
+	oob_put("ll-done", 1);
+	CHECK(steps >= 100, "only %u steps in the time given", steps);
+	CHECK(!torn, "%u torn lines in %u steps of %u lines: a reader polling a line's last word saw it before the "
+	      "line's other bytes (first: %s)", torn, steps, LL_LINES, first);
+	oob_get("ll-end", 30000);
+	ibv_dereg_mr(amr);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(ack);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void ll128_writer(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem a;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE;
+	host_open(&h);
+	link_create(&l, &h, 1, 64, 4, 64);
+	rmem_expose(&h, NULL, &a, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE, "lla");
+	uint64_t *src = page_alloc(LL_LINES * 128);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, src, LL_LINES * 128, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ll");
+	volatile const uint64_t *ackw = (volatile const uint64_t *)(void *)a.buf;
+	for (uint32_t s = 1; s <= LL_STEPS && !oob_exists("ll-done"); s++) {
+		for (uint32_t i = 0; i < LL_LINES; i++)
+			for (unsigned k = 0; k < 16; k++)
+				src[16 * i + k] = (uint64_t)s << 32 | i;
+		CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, src, LL_LINES * 128, r.addr, r.rkey, s, IBV_SEND_SIGNALED, 0) == 0,
+		      "post");
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.status == IBV_WC_SUCCESS, "step %u: %s", s,
+		      ibv_wc_status_str(wc.status));
+		uint64_t end = now_ms() + 30000;
+		while (*ackw != s && !oob_exists("ll-done"))
+			CHECK(now_ms() < end, "the target never acknowledged step %u", s);
+	}
+	oob_get("ll-done", 60000);
+	oob_put("ll-end", 1);
+	ibv_dereg_mr(mr);
+	ibv_dereg_mr(a.mr);
+	link_destroy(&l);
+	free(src);
+	free(a.buf);
+	host_close(&h);
+}
+
+/* os-prot-recv-dereg-alias (N7): a receive dies with the region its key names, not with every region over its memory.
+ * Regions 1 and 2 cover the same buffer; three receives are posted with region 2's key (one before its queue pair has
+ * its peer, one page-aligned where the back end may place it in the region, one off the credit unit, in a bounce
+ * placement); region 1 is deregistered; the peer then sends. Every receive must complete with success and its data, as
+ * on InfiniBand (a registration cache, UCX's, registers the same memory more than once). Eager credits off, so that the
+ * aligned receive is placed in the region. */
+#define DRA_N 3
+static void recv_alias_a(void)
+{
+	struct host h;
+	struct link l[DRA_N];
+	struct ibv_wc wc;
+	static const uint32_t len[DRA_N] = { 64, 4096, 64 };
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (int i = 0; i < DRA_N; i++)
+		fill(buf + i * 4096, len[i], 60 + i);
+	for (int i = 0; i < DRA_N; i++) {
+		link_create(&l[i], &h, 2, 4, 4, 16);
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	}
+	oob_get("dra-ready", 30000);
+	for (int i = 0; i < DRA_N; i++)
+		CHECK(post_send(&l[i], mr, buf + i * 4096, len[i], 10 + i) == 0, "post_send %d", i);
+	for (int i = 0; i < DRA_N; i++)
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == (uint64_t)(10 + i) && wc.status == IBV_WC_SUCCESS,
+		      "send %d: %s", i, ibv_wc_status_str(wc.status));
+	oob_get("dra-end", 30000);
+	ibv_dereg_mr(mr);
+	for (int i = 0; i < DRA_N; i++)
+		link_destroy(&l[i]);
+	free(buf);
+	host_close(&h);
+}
+
+static void recv_alias_b(void)
+{
+	struct host h;
+	struct link l[DRA_N];
+	struct ibv_wc wc;
+	static const uint32_t len[DRA_N] = { 64, 4096, 64 };
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *m1 = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *m2 = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m1 && m2 && m1->lkey != m2->lkey, "two regions over one buffer");
+	uint8_t *at[DRA_N] = { buf + 8, buf + 4 * 4096, buf + 8 * 4096 + 8 };
+	for (int i = 0; i < DRA_N; i++)
+		link_create(&l[i], &h, 1, 4, 4, 16);
+	CHECK(post_recv(&l[0], m2, at[0], 4096, 100) == 0, "post_recv 0");     /* before its queue pair has its peer */
+	for (int i = 0; i < DRA_N; i++)
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	for (int i = 1; i < DRA_N; i++)
+		CHECK(post_recv(&l[i], m2, at[i], 4096, 100 + i) == 0, "post_recv %d", i);
+	for (int i = 0; i < DRA_N; i++)
+		ibv_poll_cq(l[i].cq, 1, &wc);   /* their credits leave */
+	CHECK(ibv_dereg_mr(m1) == 0, "dereg_mr of the other region over the same buffer");
+	oob_put("dra-ready", 1);
+	for (int i = 0; i < DRA_N; i++) {
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l[i], &wc, 30000) == 1 && wc.wr_id == (uint64_t)(100 + i) && wc.status == IBV_WC_SUCCESS &&
+		      wc.byte_len == len[i], "receive %d, posted with the key of a region still registered: status %d (%s), "
+		      "%u bytes", i, wc.status, ibv_wc_status_str(wc.status), wc.byte_len);
+		CHECK(same(at[i], len[i], 60 + i), "receive %d: its data", i);
+		CHECK(l[i].qp->state == IBV_QPS_RTS, "queue pair %d must not fail", i);
+	}
+	oob_put("dra-end", 1);
+	ibv_dereg_mr(m2);
+	for (int i = 0; i < DRA_N; i++)
+		link_destroy(&l[i]);
+	free(buf);
+	host_close(&h);
+}
+
+/* os-prot-read-dereg-alias (N7, one-sided reads): a read's destination dies with the region its key names, not with
+ * every region over its memory. Regions 1 and 2 cover the same buffer; a read whose destination is named with region
+ * 2's key is outstanding at a target whose progress is off (it serves only while it calls the library); region 1 is
+ * deregistered; the target then serves. The read must complete with success and its data, as on InfiniBand. Then the
+ * same with region 2 itself deregistered under a third read: that read completes IBV_WC_LOC_PROT_ERR and nothing of it
+ * lands (the key it names went away). */
+static void read_alias_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *m1 = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *m2 = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m1 && m2 && m1->lkey != m2->lkey, "two regions over one buffer");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("rda");
+	/* a first read, served while the target calls the library: the queue pair is up at both ends */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m2, buf + 4096, 4096, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS, "the first read: %s",
+	      ibv_wc_status_str(wc.status));
+	oob_put("rda-warm", 1);
+	oob_get("rda-still", 30000);            /* the target calls nothing from here until rda-go */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m2, buf, 4096, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(ibv_dereg_mr(m1) == 0, "dereg_mr of the other region over the same buffer");
+	oob_put("rda-go", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS, "a read whose destination is "
+	      "named with the key of a region still registered: status %d (%s)", wc.status, ibv_wc_status_str(wc.status));
+	CHECK(same(buf, 4096, 5), "the read's data");
+	oob_put("rda-mid", 1);
+	oob_get("rda-still2", 30000);
+	fill(buf + 2 * 4096, 4096, 77);
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, m2, buf + 2 * 4096, 4096, r.addr, r.rkey, 3, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(ibv_dereg_mr(m2) == 0, "dereg_mr of the region the read names");
+	oob_put("rda-go2", 1);
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 3 && wc.status == IBV_WC_LOC_PROT_ERR, "a read whose destination's "
+	      "region went away: status %d (%s), IBV_WC_LOC_PROT_ERR expected", wc.status, ibv_wc_status_str(wc.status));
+	nap_ms(50);
+	CHECK(same(buf + 2 * 4096, 4096, 77), "the data of a read whose region went away landed");
+	oob_put("rda-end", 1);
+	link_destroy(&l);
+	free(buf);
+	host_close(&h);
+}
+
+static void read_alias_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	setenv("RDMANY_RMA_PROGRESS", "off", 1);
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_READ;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ, "rda");
+	fill(m.buf, 4096, 5);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint64_t end = now_ms() + 30000;
+	while (!oob_exists("rda-warm")) {       /* serves the first read */
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the first read never finished");
+		nap_ms(1);
+	}
+	oob_put("rda-still", 1);
+	oob_get("rda-go", 30000);
+	end = now_ms() + 30000;
+	while (!oob_exists("rda-mid")) {        /* serves the second */
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the requester never finished");
+		nap_ms(1);
+	}
+	oob_put("rda-still2", 1);
+	oob_get("rda-go2", 30000);
+	while (!oob_exists("rda-end")) {        /* serves the third */
+		ibv_poll_cq(l.cq, 1, &wc);
+		CHECK(now_ms() < end, "the requester never finished");
+		nap_ms(1);
+	}
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+/*
+ * Where a datagram may land (the window-write rule's question, asked of datagrams): only inside a receive posted and
+ * not yet completed. A datagram is never a write into the window: the receiver's own dispatcher copies it into its
+ * oldest posted receive, within that receive's scatter list (docs, section 1). The receiver (the higher port) fills a
+ * 64 KiB region with 0xA5 and posts one receive of two pieces, at 16 KiB the GRH's 40 bytes and UDW_HEAD, at 32 KiB
+ * UDW_TAIL: 140 bytes, 40 of GRH space and 100 of payload. The sender (the lower port) sends, one step at a time: 101
+ * bytes (too long: dropped, the receive stays); 100 bytes (lands: the GRH and the payload's head in the first piece,
+ * its tail in the second); two more with no receive posted (dropped); one toward a number nobody has. After each step
+ * every byte of the region outside what the one datagram that fits wrote must still be 0xA5.
+ */
+#define UDW_REGION 65536u
+#define UDW_HEAD   20u                 /* the payload's bytes in the first piece, after the GRH's 40 */
+#define UDW_TAIL   (100u - UDW_HEAD)   /* the rest of the 100-byte payload: the second piece */
+static void ud_win_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 8);
+	uint8_t *region = page_alloc(UDW_REGION);
+	struct ibv_mr *rmr = ibv_reg_mr(q.h.pd, region, UDW_REGION, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr != NULL, "reg_mr");
+	memset(region, 0xA5, UDW_REGION);
+	udq_exchange(&q, peer, "udw", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	if (g_port < peer) {
+		static const uint32_t len[] = { 101, 100, 50, 50, 50 };
+		for (uint32_t n = 0; n < 5; n++) {
+			char key[32];
+			snprintf(key, sizeof(key), "udw-ready-%u", n);
+			oob_get(key, 20000);
+			CHECK(udq_send(&q, q.qp, ah, n == 4 ? pqpn ^ 0x3C3C3Cu : pqpn, UD_QKEY, 32, len[n], n, 0, 0) == 0, "post_send %u", n);
+			udq_sent(&q, n);
+			snprintf(key, sizeof(key), "udw-sent-%u", n);
+			oob_put(key, 1);
+		}
+		oob_get("udw-done", 20000);
+	} else {
+		struct ibv_sge sge[2] = { { .addr = (uintptr_t)region + 16384, .length = 40 + UDW_HEAD, .lkey = rmr->lkey },
+					  { .addr = (uintptr_t)region + 32768, .length = UDW_TAIL, .lkey = rmr->lkey } };
+		struct ibv_recv_wr wr = { .wr_id = 77, .sg_list = sge, .num_sge = 2 }, *bad = NULL;
+		uint32_t me = q.qp->qp_num;
+		/* the receive first: through the provider it is the queue pair's first need of the cable, which binds this
+		 * end and makes the queue pair's twin, whose counts are read next (nothing is sent before ready-0) */
+		CHECK(ibv_post_recv(q.qp, &wr, &bad) == 0, "post_recv of two pieces");
+		struct rdmany_dgram_stats st0 = ud_stats(me);
+		uint64_t noqp0 = ud_stats(0).rx_drop_noqp;
+		for (uint32_t n = 0; n < 5; n++) {
+			char key[32];
+			snprintf(key, sizeof(key), "udw-ready-%u", n);
+			oob_put(key, 1);
+			snprintf(key, sizeof(key), "udw-sent-%u", n);
+			oob_get(key, 20000);
+			/* the step's datagram taken, its way: a completion for the one that fits, a count for the others */
+			if (n == 1) {
+				CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.wr_id == 77 && wc.status == IBV_WC_SUCCESS &&
+				      wc.byte_len == 140 && (wc.wc_flags & IBV_WC_GRH), "the datagram that fits: wr_id %llu, status "
+				      "%d, %u bytes", (unsigned long long)wc.wr_id, wc.status, wc.byte_len);
+			} else if (n == 0) {
+				UD_WAIT_COUNT(&q, me, rx_drop_len, st0.rx_drop_len + 1);
+			} else if (n < 4) {
+				UD_WAIT_COUNT(&q, me, rx_drop_norecv, st0.rx_drop_norecv + n - 1);
+			} else {
+				UD_WAIT_COUNT(&q, 0, rx_drop_noqp, noqp0 + 1);
+			}
+			/* every byte outside the two pieces untouched; inside, only the datagram that fits */
+			for (uint32_t i = 0; i < UDW_REGION; i++) {
+				int in1 = i >= 16384 && i < 16384 + 40 + UDW_HEAD, in2 = i >= 32768 && i < 32768 + UDW_TAIL;
+				if (n == 0 || (!in1 && !in2))
+					CHECK(region[i] == 0xA5, "step %u: byte %u of the region was written (0x%02x)", n, i, region[i]);
+			}
+			if (n >= 1) {
+				uint8_t payload[100];
+				memcpy(payload, region + 16384 + 40, UDW_HEAD);
+				memcpy(payload + UDW_HEAD, region + 32768, UDW_TAIL);
+				CHECK(same(payload, 100, 1), "step %u: the datagram that fits, across the two pieces", n);
+			}
+		}
+		CHECK(ibv_poll_cq(q.cq, 1, &wc) == 0, "a completion for a datagram that does not fit (status %d)", wc.status);
+		oob_put("udw-done", 1);
+	}
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	ibv_dereg_mr(rmr);
+	free(region);
+	udq_close(&q);
+}
+
+static void sc_ud_win_a(void) { ud_win_side(2); }
+static void sc_ud_win_b(void) { ud_win_side(1); }
+
+/* Engine only (the provider's software cable is one cable, and these name the engine's glue calls directly, which
+ * the Mac's library does not export): ud-other-cable, ud-forged-source, ud-reply-gid, ud-off-drop. */
+#ifndef main
+
+/*
+ * Two cables between two processes (a group of four ports, two cables), each process holding one end of each as two
+ * devices. Under sim-route the two cables are plain simulated ones: the scenario is about cables, not routes.
+ */
+static void two_cables_env(uint32_t a, uint32_t b)
+{
+	const char *be = getenv("RDMANY_TEST_BACKEND");
+	char env[256];
+
+	snprintf(env, sizeof(env), "%s:%u,%u", g_dir, a, b);
+	setenv("RDMANY_SIM", env, 1);
+	if (be && !strcmp(be, "sim-route")) {
+		setenv("RDMANY_BACKEND", "sim", 1);
+		unsetenv("RDMANY_NODE");
+		unsetenv("RDMANY_NODES");
+	}
+}
+
+/* The two cables of a scenario whose group names two (RDMANY_SIM_GROUP "a,b,c,d": a with b, c with d), as this
+ * process holds them: its own port (g_port) is an end of the first cable, and its end of the second is the one in the
+ * same place of the second pair; the far ends are the other process's. The process's two devices are opened on its
+ * two ends (two_cables_env). A port's LID is the port plus one (port_lid). The scenarios below name no port and no
+ * LID by number, so that they hold whatever the ports are called. */
+struct two_cables {
+	uint32_t mine[2], far[2];
+};
+
+static void two_cables_of(struct two_cables *t)
+{
+	const char *g = getenv("RDMANY_SIM_GROUP");
+	unsigned int p[4];
+
+	CHECK(g && sscanf(g, "%u,%u,%u,%u", &p[0], &p[1], &p[2], &p[3]) == 4, "a group of two cables (%s)",
+	      g ? g : "none");
+	CHECK(g_port == p[0] || g_port == p[1], "port %u is not an end of the first cable, %u-%u", g_port, p[0], p[1]);
+	int first = g_port == p[0];
+	t->mine[0] = first ? p[0] : p[1];
+	t->far[0] = first ? p[1] : p[0];
+	t->mine[1] = first ? p[2] : p[3];
+	t->far[1] = first ? p[3] : p[2];
+	two_cables_env(t->mine[0], t->mine[1]);
+}
+
+static struct rdmany_dgram_stats ud_dev_stats(struct udq *q)
+{
+	struct rdmany_dgram_stats st;
+
+	CHECK(rdmany_verbs_dgram_stats_dev(q->h.ctx->device, &st) == 0, "the datagram counts of %s",
+	      ibv_get_device_name(q->h.ctx->device));
+	return st;
+}
+
+/*
+ * A datagram reaches only the queue pairs of the device whose cable carried it (the protection review's M7). Process
+ * y has one datagram queue pair on its device of the first cable and two on its device of the second; queue pair
+ * numbers are a device's, so the first on each device has the same number, and the second on the second cable's
+ * device has a number that the first cable's device does not have. Process x sends over the first cable to that second
+ * number (it must be dropped and counted on y's device of the first cable, never reach the second cable's device),
+ * then to the number y's device of the first cable has (it must reach that device's queue pair, not the second
+ * device's of the same number). Then x sends over the second cable to the second number: that one is the second
+ * cable's device's. Without the check the first datagram lands on the second cable's device.
+ */
+static void ud_other_cable_x(void)
+{
+	struct two_cables t;
+	struct udq q1, q2;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	two_cables_of(&t);
+	udq_open_index(&q1, 0, 2, t.mine[0], 8);
+	udq_open_index(&q2, 1, 2, t.mine[1], 8);
+	uint32_t n1 = oob_get("uoc-y1", 20000), n2b = oob_get("uoc-y2b", 20000);
+	oob_get("uoc-ready", 20000);
+	struct ibv_ah *a1 = udq_ah(&q1, &zero, port_lid(t.far[0]), 0), *a2 = udq_ah(&q2, &zero, port_lid(t.far[1]), 0);
+	CHECK(udq_send(&q1, q1.qp, a1, n2b, UD_QKEY, 32, 64, 1, 0, 0) == 0,
+	      "post_send toward the number of device %u's second queue pair", t.far[1]);
+	udq_sent(&q1, 1);
+	CHECK(udq_send(&q1, q1.qp, a1, n1, UD_QKEY, 33, 64, 2, 0, 0) == 0, "post_send toward device %u's number",
+	      t.far[0]);
+	udq_sent(&q1, 2);
+	oob_get("uoc-checked", 20000);
+	CHECK(udq_send(&q2, q2.qp, a2, n2b, UD_QKEY, 32, 64, 3, 0, 0) == 0, "post_send over cable %u-%u", t.mine[1],
+	      t.far[1]);
+	udq_sent(&q2, 3);
+	oob_put("uoc-x-qpn", q1.qp->qp_num);
+	oob_get("uoc-done", 20000);
+	CHECK(ibv_destroy_ah(a1) == 0 && ibv_destroy_ah(a2) == 0, "destroy_ah");
+	udq_close(&q2);
+	udq_close(&q1);
+}
+
+static void ud_other_cable_y(void)
+{
+	struct two_cables t;
+	struct udq q1, q2;
+	struct ibv_wc wc;
+
+	two_cables_of(&t);
+	udq_open_index(&q1, 0, 2, t.mine[0], 8);
+	udq_open_index(&q2, 1, 2, t.mine[1], 8);
+	struct ibv_qp *q2b = udq_make_qp(&q2, UD_QKEY, 8, IBV_QPS_RTS);
+	CHECK(q2b->qp_num != q1.qp->qp_num, "device %u's second queue pair has device %u's number %u", t.mine[1],
+	      t.mine[0], q2b->qp_num);
+	CHECK(udq_recv(&q1, q1.qp, 0, UD_SLOT) == 0 && udq_recv(&q2, q2.qp, 0, UD_SLOT) == 0 &&
+	      udq_recv(&q2, q2b, 1, UD_SLOT) == 0, "post_recv");
+	oob_put("uoc-y1", q1.qp->qp_num);
+	oob_put("uoc-y2b", q2b->qp_num);
+	oob_put("uoc-ready", 1);
+	/* datagram 2 arrives after datagram 1 on the same cable: once it is here, 1 has been dealt with */
+	CHECK(udq_poll(&q1, &wc, 10000) == 1, "the datagram to device %u's queue pair", t.mine[0]);
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 0 && wc.qp_num == q1.qp->qp_num && wc.slid == port_lid(t.far[0]),
+	      "device %u's datagram: status %d, qp %u, slid %u", t.mine[0], wc.status, wc.qp_num, wc.slid);
+	CHECK(same(udq_slot(&q1, 0) + 40, 64, 2), "device %u's datagram is datagram 2", t.mine[0]);
+	CHECK(ibv_poll_cq(q2.cq, 1, &wc) == 0, "a datagram sent over cable %u-%u reached device %u's queue pair %u",
+	      t.far[0], t.mine[0], t.mine[1], wc.qp_num);
+	struct rdmany_dgram_stats s1 = ud_dev_stats(&q1), s2 = ud_dev_stats(&q2);
+	CHECK(s1.rx == 1 && s1.rx_drop_noqp == 1, "device %u: %llu received, %llu for no queue pair of its own", t.mine[0],
+	      (unsigned long long)s1.rx, (unsigned long long)s1.rx_drop_noqp);
+	CHECK(s2.rx == 0 && s2.rx_drop_noqp == 0, "device %u: %llu received, %llu dropped", t.mine[1],
+	      (unsigned long long)s2.rx, (unsigned long long)s2.rx_drop_noqp);
+	oob_put("uoc-checked", 1);
+	CHECK(udq_poll(&q2, &wc, 10000) == 1, "the datagram over cable %u-%u", t.far[1], t.mine[1]);
+	CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && wc.qp_num == q2b->qp_num && wc.slid == port_lid(t.far[1]),
+	      "device %u's datagram: status %d, wr_id %llu, qp %u, slid %u", t.mine[1], wc.status,
+	      (unsigned long long)wc.wr_id, wc.qp_num, wc.slid);
+	CHECK(same(udq_slot(&q2, 1) + 40, 64, 3), "device %u's datagram is datagram 3", t.mine[1]);
+	oob_get("uoc-x-qpn", 20000);
+	oob_put("uoc-done", 1);
+	CHECK(ibv_destroy_qp(q2b) == 0, "destroy_qp");
+	udq_close(&q2);
+	udq_close(&q1);
+}
+
+static void sc_ud_other_cable_x(void) { ud_other_cable_x(); }
+static void sc_ud_other_cable_y(void) { ud_other_cable_y(); }
+
+/*
+ * A datagram's source is its cable's far end, whatever its header claims (the protection review's M8). Process x
+ * sends over the first cable: first an honest datagram (its LID and GID 0 are kept), then one that claims to come from
+ * x's end of the second cable: sent by its queue pair on the second cable's device (whose LID the header carries)
+ * through a handle whose datagrams go on the first cable's device's link and whose source GID is the second cable's
+ * device's GID 0 (rdmany_verbs_create_ah_on, as a hostile peer would write any header). Process y must see, for it, the LID
+ * of x's first port and x's first link GID (index 1), and only the source queue pair is the peer's word. Over the
+ * second cable the same identity, x's second port's, is taken as it is. Without the binding the forged datagram shows
+ * the second port's LID and GID.
+ */
+static struct ibv_ah *ud_forge_ah(struct udq *q, const union ibv_gid *dgid, uint16_t dlid, struct ibv_device *link,
+				  const union ibv_gid *sgid)
+{
+	struct ibv_ah_attr a;
+	struct ibv_ah *ah;
+
+	memset(&a, 0, sizeof(a));
+	a.port_num = 1;
+	a.dlid = dlid;
+	a.is_global = 1;
+	a.grh.dgid = *dgid;
+	a.grh.hop_limit = 255;
+	ah = rdmany_verbs_create_ah_on(q->h.pd, &a, link, sgid);
+	CHECK(ah != NULL, "a handle with a source GID of its own: %s", strerror(errno));
+	return ah;
+}
+
+static void ud_forged_source_x(void)
+{
+	struct two_cables t;
+	struct udq q1, q2;
+	union ibv_gid gy1, gy2;
+
+	two_cables_of(&t);
+	udq_open_index(&q1, 0, 2, t.mine[0], 8);
+	udq_open_index(&q2, 1, 2, t.mine[1], 8);
+	oob_put("ufs-x1", q1.qp->qp_num);
+	oob_put("ufs-x2", q2.qp->qp_num);
+	oob_put_gid("ufs-g0", t.mine[0], &q1.gid0);
+	oob_put_gid("ufs-g1", t.mine[0], &q1.h.gid);
+	oob_put_gid("ufs-g0", t.mine[1], &q2.gid0);
+	uint32_t ny1 = oob_get("ufs-y1", 20000), ny2 = oob_get("ufs-y2", 20000);
+	oob_get_gid("ufs-g0", t.far[0], &gy1);
+	oob_get_gid("ufs-g0", t.far[1], &gy2);
+	oob_get("ufs-ready", 20000);
+	struct ibv_ah *a1 = udq_ah(&q1, &gy1, port_lid(t.far[0]), 1), *a2 = udq_ah(&q2, &gy2, port_lid(t.far[1]), 1);
+	struct ibv_ah *forged = ud_forge_ah(&q2, &gy1, port_lid(t.far[0]), q1.h.ctx->device, &q2.gid0);
+	CHECK(udq_send(&q1, q1.qp, a1, ny1, UD_QKEY, 32, 64, 1, 0, 0) == 0, "post_send, honest");
+	udq_sent(&q1, 1);
+	CHECK(udq_send(&q2, q2.qp, forged, ny1, UD_QKEY, 33, 64, 2, 0, 0) == 0, "post_send, forged");
+	udq_sent(&q2, 2);
+	CHECK(udq_send(&q2, q2.qp, a2, ny2, UD_QKEY, 34, 64, 3, 0, 0) == 0, "post_send over cable %u-%u", t.mine[1],
+	      t.far[1]);
+	udq_sent(&q2, 3);
+	oob_get("ufs-done", 20000);
+	CHECK(ibv_destroy_ah(forged) == 0 && ibv_destroy_ah(a1) == 0 && ibv_destroy_ah(a2) == 0, "destroy_ah");
+	udq_close(&q2);
+	udq_close(&q1);
+}
+
+static void ud_forged_source_y(void)
+{
+	struct two_cables t;
+	struct udq q1, q2;
+	union ibv_gid x1g0, x1g1, x2g0;
+	struct ibv_wc wc;
+
+	two_cables_of(&t);
+	udq_open_index(&q1, 0, 2, t.mine[0], 8);
+	udq_open_index(&q2, 1, 2, t.mine[1], 8);
+	CHECK(udq_recv(&q1, q1.qp, 0, UD_SLOT) == 0 && udq_recv(&q1, q1.qp, 1, UD_SLOT) == 0 &&
+	      udq_recv(&q2, q2.qp, 2, UD_SLOT) == 0, "post_recv");
+	oob_put("ufs-y1", q1.qp->qp_num);
+	oob_put("ufs-y2", q2.qp->qp_num);
+	oob_put_gid("ufs-g0", t.mine[0], &q1.gid0);
+	oob_put_gid("ufs-g0", t.mine[1], &q2.gid0);
+	uint32_t x1 = oob_get("ufs-x1", 20000), x2 = oob_get("ufs-x2", 20000);
+	oob_get_gid("ufs-g0", t.far[0], &x1g0);
+	oob_get_gid("ufs-g1", t.far[0], &x1g1);
+	oob_get_gid("ufs-g0", t.far[1], &x2g0);
+	oob_put("ufs-ready", 1);
+	CHECK(udq_poll(&q1, &wc, 10000) == 1, "the honest datagram");
+	ud_check_rx(&q1, &wc, 64, 1, 1, 0, x1, port_lid(t.far[0]), &x1g0);
+	CHECK(udq_poll(&q1, &wc, 10000) == 1, "the forged datagram");
+	ud_check_rx(&q1, &wc, 64, 2, 1, 0, x2, port_lid(t.far[0]), &x1g1);
+	CHECK(udq_poll(&q2, &wc, 10000) == 1, "the datagram over cable %u-%u", t.far[1], t.mine[1]);
+	ud_check_rx(&q2, &wc, 64, 3, 1, 0, x2, port_lid(t.far[1]), &x2g0);
+	oob_put("ufs-done", 1);
+	udq_close(&q2);
+	udq_close(&q1);
+}
+
+static void sc_ud_forged_source_x(void) { ud_forged_source_x(); }
+static void sc_ud_forged_source_y(void) { ud_forged_source_y(); }
+
+/*
+ * An answer made from a received GRH names a GID of the asker's table (docs, section 1.6), as through the provider,
+ * whose GIDs are the system's and not the engine's: each side sends through a handle whose source GID is one of its
+ * own that no link form matches (rdmany_verbs_create_ah_on, as the provider passes its table's GID). Port 1 asks; port 2
+ * sees the source GID replaced by port 1's link form and answers to that address, with its own GID of that kind;
+ * port 1 must see the answer addressed to the GID it sent from, not to its link form. Without the rewrite the answer
+ * shows port 1's link form as its destination, a GID the provider's table does not have.
+ */
+static void ud_reply_gid_side(uint32_t peer)
+{
+	struct udq q;
+	union ibv_gid pgid, own;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+	struct ibv_grh g;
+	char a[40], b[40];
+
+	memset(&own, 0, sizeof(own));
+	own.raw[0] = 0xfe;
+	own.raw[1] = 0x80;
+	own.raw[14] = 0x5a;
+	own.raw[15] = (uint8_t)g_port;          /* fe80::5a<port>: no link form */
+	udq_open(&q, 8);
+	CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, peer, "urg", &pqpn, &pgid, &plid);
+	if (g_port == 1) {
+		struct ibv_ah *ah = ud_forge_ah(&q, &pgid, plid, q.h.ctx->device, &own);
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 64, 1, 0, 0) == 0, "post_send, the question");
+		udq_sent(&q, 1);
+		CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && (wc.wc_flags & IBV_WC_GRH), "the answer");
+		memcpy(&g, udq_slot(&q, (int)wc.wr_id), sizeof(g));
+		gid_hex(g.dgid.raw, a);
+		gid_hex(own.raw, b);
+		CHECK(!memcmp(&g.dgid, &own, 16), "the answer's destination GID %s, not the GID this end sent from %s", a, b);
+		oob_put("urg-done", 1);
+		CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	} else {
+		CHECK(udq_poll(&q, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && (wc.wc_flags & IBV_WC_GRH), "the question");
+		memcpy(&g, udq_slot(&q, (int)wc.wr_id), sizeof(g));
+		static const uint8_t link_form[14] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 10, RDMANY_GID_V4_B };
+		gid_hex(g.sgid.raw, a);
+		CHECK(!memcmp(g.sgid.raw, link_form, sizeof(link_form)) && g.sgid.raw[15] == (uint8_t)peer,
+		      "the question's source GID %s is not port %u's link form", a, peer);
+		struct ibv_ah *ah = ud_forge_ah(&q, &g.sgid, wc.slid, q.h.ctx->device, &own);
+		CHECK(udq_send(&q, q.qp, ah, wc.src_qp, UD_QKEY, 33, 64, 2, 0, 0) == 0, "post_send, the answer");
+		udq_sent(&q, 2);
+		oob_get("urg-done", 20000);
+		CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	}
+	udq_close(&q);
+}
+
+static void sc_ud_reply_gid_a(void) { ud_reply_gid_side(2); }
+static void sc_ud_reply_gid_b(void) { ud_reply_gid_side(1); }
+
+/*
+ * Datagrams toward an end that takes none (the protection review's L9). Process y opens its device of the first cable
+ * with RDMANY_UD=0 (its hello offers no bit 4096) and its device of the second cable with datagrams, and makes a
+ * datagram queue pair there, so that the dispatcher is installed. Process x sends three datagrams over the first cable
+ * all the same (RDMANY_TEST_UD_ANYWAY=1, as a hostile peer would), then a message on a connected queue pair of the
+ * same cable. When the message is in, the datagrams before it have been dealt with: none may have reached the verbs
+ * layer (no count anywhere; the link drops them, counts them and says so once). Without the check at the link they
+ * reach the dispatcher, which counts them as for no queue pair.
+ */
+static void ud_off_drop_x(void)
+{
+	struct two_cables t;
+	struct udq q1;
+	struct link l;
+	struct ibv_wc wc;
+	union ibv_gid zero;
+
+	memset(&zero, 0, sizeof(zero));
+	two_cables_of(&t);
+	setenv("RDMANY_TEST_UD_ANYWAY", "1", 1);
+	udq_open_index(&q1, 0, 2, t.mine[0], 8);
+	link_create(&l, &q1.h, t.far[0], 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint32_t ny2 = oob_get("uof-y2", 20000);
+	struct ibv_ah *ah = udq_ah(&q1, &zero, port_lid(t.far[0]), 0);
+	for (uint32_t n = 1; n <= 3; n++) {
+		CHECK(udq_send(&q1, q1.qp, ah, ny2, UD_QKEY, 32, 64, n, 0, 0) == 0, "post_send %u", n);
+		udq_sent(&q1, n);
+	}
+	fill(udq_slot(&q1, 40), 64, 9);
+	CHECK(post_send(&l, q1.mr, udq_slot(&q1, 40), 64, 9) == 0, "post_send (UC)");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the message's send: status %d", wc.status);
+	oob_get("uof-done", 20000);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(l.cq) == 0, "destroy the connected queue pair");
+	udq_close(&q1);
+}
+
+static void ud_off_drop_y(void)
+{
+	struct two_cables t;
+	struct host h1;
+	struct link l;
+	struct udq q2;
+	struct ibv_wc wc;
+
+	two_cables_of(&t);
+	setenv("RDMANY_UD", "0", 1);           /* read as each link opens: the first cable's device's only */
+	host_open_index(&h1, 0, 2, t.mine[0]);
+	setenv("RDMANY_UD", "1", 1);
+	udq_open_index(&q2, 1, 2, t.mine[1], 8);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h1.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	link_create(&l, &h1, t.far[0], 4, 4, 16);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv (UC)");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("uof-y2", q2.qp->qp_num);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf, 64, 9),
+	      "the message after the datagrams: status %d, %u bytes", wc.status, wc.byte_len);
+	struct rdmany_dgram_stats ps = ud_stats(0), s1;
+	CHECK(rdmany_verbs_dgram_stats_dev(h1.ctx->device, &s1) == 0, "device %u's datagram counts", t.mine[0]);
+	CHECK(ps.rx == 0 && ps.rx_drop_noqp == 0 && ps.rx_drop_state == 0 && ps.rx_drop_qkey == 0 &&
+	      s1.rx_drop_noqp == 0, "datagrams toward an end that takes none reached the verbs layer: %llu received, "
+	      "%llu dropped for no queue pair (%llu on device %u)", (unsigned long long)ps.rx,
+	      (unsigned long long)ps.rx_drop_noqp, (unsigned long long)s1.rx_drop_noqp, t.mine[0]);
+	CHECK(ibv_poll_cq(q2.cq, 1, &wc) == 0, "a datagram reached device %u's queue pair", t.mine[1]);
+	oob_put("uof-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(l.cq) == 0, "destroy the connected queue pair");
+	ibv_dereg_mr(mr);
+	free(buf);
+	udq_close(&q2);
+	host_close(&h1);
+}
+
+static void sc_ud_off_drop_x(void) { ud_off_drop_x(); }
+static void sc_ud_off_drop_y(void) { ud_off_drop_y(); }
+
+/*
+ * helper-own-link: a link's helper does the verbs layer's work for its own link's queue pairs only (verbs_front.c,
+ * pass_skips). Two processes, two cables, a device per cable in each (as ud-other-cable), a reliable queue pair on
+ * each. Process x sends a message of HOL_LEN bytes over the first cable, process y one over the second, each far more
+ * than a link's window: a send runs until the peer has acknowledged all but a window of it. Each posts its send before
+ * its peer has posted the receive (no credit: the send is queued, RDMANY_EAGER=0), the peer posts it, and then
+ * neither calls anything for HOL_NAP_MS: only the helpers' passes can send. Before the fix a pass sent any link's
+ * queued message; the helper of the link without a send took the other link's, and from then on its own link applied
+ * and acknowledged nothing (the application was not calling it either). With x's message sent by the second cable's
+ * helper and y's by the first's, x's send waited for y's first cable, whose helper was in y's send, which waited for
+ * x's second cable, whose helper was in x's send: neither moved until a keep-alive took a peer for lost, and both
+ * messages failed (ring4-opposite on the routed links, 18 runs in 910, where the application, spinning on the queue's
+ * lock, was not calling either; 23 runs in 100 of this scenario failed so). RDMANY_TEST_PASS_OTHER_LINKS=1 makes every
+ * pass take the other links' pairs only: the scenario must fail with it.
+ * The rule itself is checked, not only its consequence: the suite's build counts the times a helper's pass worked on
+ * another link's pair (verbs_front.c, rdmany_verbs_debug_pass_foreign), which must be 0 in each process once the helpers have sent,
+ * and again at the end. A deadlock forms under the switch only by chance (another pass may serve the link its own
+ * helper leaves, as a glue's pass does through a receive's look: helper-own-link-glue's must-fail passed once so); the
+ * count does not depend on it. -1 where the count is not kept (the library as built to be used): not checked there.
+ */
+extern long rdmany_verbs_debug_pass_foreign(void);
+
+static void hol_foreign_check(const char *when)
+{
+	long n = rdmany_verbs_debug_pass_foreign();
+
+	if (n >= 0)
+		CHECK(n == 0, "%s: a link's helper worked on queue pairs of another link in its passes (%ld times)", when, n);
+}
+#define HOL_LEN (4u << 20)
+#define HOL_NAP_MS 1000
+
+/*
+ * helper-own-link-glue: the same, with a glue's pass in every link's helper as the provider's (provider.c,
+ * rdmany_link_pass): under the glue's own lock, taken with a try (a helper finding another at the glue's lists leaves
+ * them to it), rdmany_verbs_qp_settle for each queue pair until it is settled and rdmany_verbs_cq_pending for each queue, as for a
+ * queue armed by a program asleep on a completion channel. rdmany_verbs_cq_pending ran the queue's whole progress, the sends
+ * of another link's pairs included, and rdmany_verbs_qp_settle waited for a queue's lock that a long send held: in a pass both
+ * now leave another link's pairs to that link's helper and only try a lock (verbs_front.c, cq_progress, pass_skips).
+ */
+static pthread_mutex_t g_hol_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct ibv_qp *g_hol_qp[2];
+static struct ibv_cq *g_hol_cq[2];
+
+static void hol_glue_pass(const char *spec)
+{
+	(void)spec;
+	if (pthread_mutex_trylock(&g_hol_lock))
+		return;
+	for (int k = 0; k < 2; k++) {
+		if (g_hol_qp[k] && rdmany_verbs_qp_settle(g_hol_qp[k]))
+			g_hol_qp[k] = NULL;     /* settled: off the glue's list */
+		if (g_hol_cq[k])
+			(void)rdmany_verbs_cq_pending(g_hol_cq[k]);
+	}
+	pthread_mutex_unlock(&g_hol_lock);
+}
+
+static void hol_glue(struct link *l, int on)
+{
+	pthread_mutex_lock(&g_hol_lock);
+	for (int k = 0; k < 2; k++) {
+		g_hol_qp[k] = on ? l[k].qp : NULL;
+		g_hol_cq[k] = on ? l[k].cq : NULL;
+	}
+	if (on)
+		rdmany_link_pass_hook = hol_glue_pass;
+	pthread_mutex_unlock(&g_hol_lock);
+}
+
+static void hol_side(int glue)
+{
+	struct two_cables t;
+	struct host h[2];
+	struct link l[2];
+	struct ibv_mr *mr[2];
+	uint8_t *buf[2];
+	struct ibv_wc wc;
+	char key[48];
+	int x;
+
+	two_cables_of(&t);
+	x = t.mine[0] < t.far[0];
+	int tx = x ? 0 : 1, rx = 1 - tx;                /* x sends over the first cable, y over the second */
+	g_qp_type = IBV_QPT_RC;
+	for (int k = 0; k < 2; k++) {
+		host_open_index(&h[k], k, 2, t.mine[k]);
+		link_create(&l[k], &h[k], t.far[k], 4, 4, 16);
+		buf[k] = page_alloc(HOL_LEN);
+		mr[k] = ibv_reg_mr(h[k].pd, buf[k], HOL_LEN, IBV_ACCESS_LOCAL_WRITE);
+		CHECK(mr[k] != NULL, "reg_mr");
+		snprintf(key, sizeof(key), "hol-%u", t.mine[k]);
+		oob_put(key, l[k].qp->qp_num);
+	}
+	for (int k = 0; k < 2; k++) {
+		snprintf(key, sizeof(key), "hol-%u", t.far[k]);
+		rb_bind(&l[k], oob_get(key, 20000));
+	}
+	if (glue)
+		hol_glue(l, 1);
+	fill(buf[tx], HOL_LEN, 70 + (uint32_t)x);
+	CHECK(post_send(&l[tx], mr[tx], buf[tx], HOL_LEN, 1) == 0, "post_send");    /* no credit yet: queued */
+	snprintf(key, sizeof(key), "hol-sent-%u", t.mine[0]);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "hol-sent-%u", t.far[0]);
+	oob_get(key, 20000);
+	memset(buf[rx], 0, HOL_LEN);
+	CHECK(post_recv(&l[rx], mr[rx], buf[rx], HOL_LEN, 2) == 0, "post_recv");
+	nap_ms(HOL_NAP_MS);                             /* nothing called: the helpers' passes send */
+	hol_foreign_check("while the helpers sent");
+	int got_send = 0, got_recv = 0;
+	for (uint64_t end = now_ms() + 10000; !(got_send && got_recv);) {
+		for (int k = 0; k < 2; k++) {
+			if (ibv_poll_cq(l[k].cq, 1, &wc) != 1)
+				continue;
+			CHECK(wc.status == IBV_WC_SUCCESS, "the %s over cable %u-%u: %s", wc.wr_id == 1 ? "send" : "receive",
+			      t.mine[k], t.far[k], ibv_wc_status_str(wc.status));
+			if (wc.wr_id == 1) {
+				got_send = 1;
+				continue;
+			}
+			CHECK(wc.byte_len == HOL_LEN && same(buf[rx], HOL_LEN, 70 + (uint32_t)!x),
+			      "the message over cable %u-%u: %u bytes", t.mine[rx], t.far[rx], wc.byte_len);
+			got_recv = 1;
+		}
+		CHECK(now_ms() < end, "no completion of the %s", got_send ? "receive" : "send");
+	}
+	snprintf(key, sizeof(key), "hol-done-%u", t.mine[0]);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "hol-done-%u", t.far[0]);
+	oob_get(key, 20000);
+	if (glue)
+		hol_glue(l, 0);
+	hol_foreign_check("at the end");
+	for (int k = 0; k < 2; k++) {
+		link_destroy(&l[k]);
+		ibv_dereg_mr(mr[k]);
+		free(buf[k]);
+		host_close(&h[k]);
+	}
+}
+
+static void sc_hol(void) { hol_side(0); }
+static void sc_hol_glue(void) { hol_side(1); }
+#endif
+
+/*
+ * A receive into a region registered without IBV_ACCESS_LOCAL_WRITE is refused at the post with EINVAL (the protection
+ * review's L4): a datagram is written there, and a read-only page would let the peer fault this process. One piece
+ * read-only, the second of two pieces read-only, the second request of a chain read-only (the first taken, bad_wr on
+ * the second): each refused; a receive into a writable region is taken. Each side alone, no datagram sent.
+ */
+static void ud_recv_readonly_side(void)
+{
+	struct udq q;
+
+	udq_open(&q, 8);
+	uint8_t *ro = page_alloc(8192);
+	struct ibv_mr *rmr = ibv_reg_mr(q.h.pd, ro, 8192, 0);
+	CHECK(rmr != NULL, "reg_mr without local write: %s", strerror(errno));
+	struct ibv_sge one = { .addr = (uintptr_t)ro, .length = 4136, .lkey = rmr->lkey };
+	struct ibv_sge two[2] = { { .addr = (uintptr_t)udq_slot(&q, 0), .length = 40, .lkey = q.mr->lkey },
+				  { .addr = (uintptr_t)ro, .length = 4096, .lkey = rmr->lkey } };
+	struct ibv_sge good = { .addr = (uintptr_t)udq_slot(&q, 1), .length = UD_SLOT, .lkey = q.mr->lkey };
+	struct ibv_recv_wr w1 = { .wr_id = 1, .sg_list = &one, .num_sge = 1 }, *bad = NULL;
+	CHECK(ibv_post_recv(q.qp, &w1, &bad) == EINVAL && bad == &w1, "a receive into a read-only region was taken");
+	struct ibv_recv_wr w2 = { .wr_id = 2, .sg_list = two, .num_sge = 2 };
+	bad = NULL;
+	CHECK(ibv_post_recv(q.qp, &w2, &bad) == EINVAL && bad == &w2, "a receive whose second piece is read-only was taken");
+	struct ibv_recv_wr w4 = { .wr_id = 4, .sg_list = &one, .num_sge = 1 };
+	struct ibv_recv_wr w3 = { .wr_id = 3, .sg_list = &good, .num_sge = 1, .next = &w4 };
+	bad = NULL;
+	CHECK(ibv_post_recv(q.qp, &w3, &bad) == EINVAL && bad == &w4, "a chain whose second receive is read-only: bad_wr %s",
+	      bad == &w3 ? "on the first" : bad ? "elsewhere" : "not set");
+	struct ibv_recv_wr w5 = { .wr_id = 5, .sg_list = &good, .num_sge = 1 };
+	bad = NULL;
+	CHECK(ibv_post_recv(q.qp, &w5, &bad) == 0, "a receive into a writable region: %s", strerror(errno));
+	CHECK(ibv_dereg_mr(rmr) == 0, "dereg_mr");
+	udq_close(&q);
+	free(ro);
+}
+
+static void sc_ud_recv_readonly(void) { ud_recv_readonly_side(); }
+
+/*
+ * A receive whose region is deregistered after the post dies (the protection review's N3, with L8). Port 2 posts a
+ * receive into a region of its own, filled with a canary, then one into the queue pair's usual slots, and deregisters
+ * the first region (its memory stays). Port 1 sends two datagrams. The first completes the dead receive with
+ * IBV_WC_LOC_PROT_ERR and copies nothing (the canary is intact); the second lands in the next receive: the queue pair
+ * did not fail. Without the marking the first datagram is written into the deregistered memory.
+ */
+#define UPD_CANARY 0x5a
+static void ud_prot_recv_dereg_a(void)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+
+	udq_open(&q, 8);
+	udq_exchange(&q, 2, "upd", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	oob_get("upd-ready", 20000);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 100, 1, 0, 0) == 0, "post_send 1");
+	udq_sent(&q, 1);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 33, 100, 2, 0, 0) == 0, "post_send 2");
+	udq_sent(&q, 2);
+	oob_get("upd-done", 20000);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void ud_prot_recv_dereg_b(void)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 8);
+	uint8_t *region = page_alloc(8192);
+	memset(region, UPD_CANARY, 8192);
+	struct ibv_mr *rmr = ibv_reg_mr(q.h.pd, region, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr != NULL, "reg_mr");
+	struct ibv_sge sge = { .addr = (uintptr_t)region + 1024, .length = 4136, .lkey = rmr->lkey };
+	struct ibv_recv_wr wr = { .wr_id = 77, .sg_list = &sge, .num_sge = 1 }, *bad = NULL;
+	/* the receive first: through the provider, the queue pair's first need of the cable */
+	CHECK(ibv_post_recv(q.qp, &wr, &bad) == 0, "post_recv into the region");
+	CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0, "post_recv into the usual slots");
+	CHECK(ibv_dereg_mr(rmr) == 0, "dereg_mr with a receive posted in it");
+	udq_exchange(&q, 1, "upd", &pqpn, &pgid, &plid);
+	oob_put("upd-ready", 1);
+	CHECK(udq_poll(&q, &wc, 10000) == 1, "the dead receive's completion");
+	CHECK(wc.wr_id == 77 && wc.status == IBV_WC_LOC_PROT_ERR, "the receive in a deregistered region: wr_id %llu, %s",
+	      (unsigned long long)wc.wr_id, ibv_wc_status_str(wc.status));
+	for (int i = 0; i < 8192; i++)
+		CHECK(region[i] == UPD_CANARY, "byte %d of the deregistered region was written (0x%02x)", i, region[i]);
+	CHECK(udq_poll(&q, &wc, 10000) == 1, "the second datagram");
+	ud_check_rx(&q, &wc, 100, 2, 1, 0, pqpn, plid, &pgid);
+	oob_put("upd-done", 1);
+	udq_close(&q);
+	free(region);
+}
+
+static void sc_ud_prot_recv_dereg_a(void) { ud_prot_recv_dereg_a(); }
+static void sc_ud_prot_recv_dereg_b(void) { ud_prot_recv_dereg_b(); }
+
+/*
+ * A receive dies with the region its key names, not with every region over its memory (N7, as for the connected
+ * queue pairs: os-prot-recv-dereg-alias). Port 2 registers one buffer twice, posts a receive with the second region's
+ * key and one with the first's, and deregisters the first region. Port 1 sends two datagrams: the first lands whole in
+ * the receive posted with the live region's key; the second completes the receive posted with the dead key with
+ * IBV_WC_LOC_PROT_ERR. With a match by memory the first receive would die too.
+ */
+static void ud_prot_recv_dereg_alias_b(void)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+	struct ibv_wc wc;
+
+	udq_open(&q, 8);
+	uint8_t *buf = page_alloc(16384);
+	struct ibv_mr *m1 = ibv_reg_mr(q.h.pd, buf, 16384, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *m2 = ibv_reg_mr(q.h.pd, buf, 16384, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(m1 && m2 && m1->lkey != m2->lkey, "two registrations of one buffer");
+	struct ibv_sge s2 = { .addr = (uintptr_t)buf, .length = 4136, .lkey = m2->lkey };
+	struct ibv_sge s1 = { .addr = (uintptr_t)buf + 8192, .length = 4136, .lkey = m1->lkey };
+	struct ibv_recv_wr w2 = { .wr_id = 2, .sg_list = &s2, .num_sge = 1 }, w1 = { .wr_id = 1, .sg_list = &s1, .num_sge = 1 };
+	struct ibv_recv_wr *bad = NULL;
+	/* the receives first: through the provider, the queue pair's first need of the cable */
+	CHECK(ibv_post_recv(q.qp, &w2, &bad) == 0 && ibv_post_recv(q.qp, &w1, &bad) == 0, "post_recv");
+	CHECK(ibv_dereg_mr(m1) == 0, "dereg_mr of the first registration");
+	udq_exchange(&q, 1, "upa", &pqpn, &pgid, &plid);
+	oob_put("upa-ready", 1);
+	CHECK(udq_poll(&q, &wc, 10000) == 1, "the first datagram");
+	CHECK(wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 140 && same(buf + 40, 100, 1),
+	      "the receive posted with the live region's key: wr_id %llu, %s, %u bytes", (unsigned long long)wc.wr_id,
+	      ibv_wc_status_str(wc.status), wc.byte_len);
+	CHECK(udq_poll(&q, &wc, 10000) == 1, "the second datagram");
+	CHECK(wc.wr_id == 1 && wc.status == IBV_WC_LOC_PROT_ERR, "the receive posted with the deregistered key: wr_id %llu, "
+	      "%s", (unsigned long long)wc.wr_id, ibv_wc_status_str(wc.status));
+	oob_put("upa-done", 1);
+	CHECK(ibv_dereg_mr(m2) == 0, "dereg_mr");
+	udq_close(&q);
+	free(buf);
+}
+
+static void ud_prot_recv_dereg_alias_a(void)
+{
+	struct udq q;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+
+	udq_open(&q, 8);
+	udq_exchange(&q, 2, "upa", &pqpn, &pgid, &plid);
+	struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+	oob_get("upa-ready", 20000);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 100, 1, 0, 0) == 0, "post_send 1");
+	udq_sent(&q, 1);
+	CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 33, 100, 2, 0, 0) == 0, "post_send 2");
+	udq_sent(&q, 2);
+	oob_get("upa-done", 20000);
+	CHECK(ibv_destroy_ah(ah) == 0, "destroy_ah");
+	udq_close(&q);
+}
+
+static void sc_ud_prot_recv_dereg_alias_a(void) { ud_prot_recv_dereg_alias_a(); }
+static void sc_ud_prot_recv_dereg_alias_b(void) { ud_prot_recv_dereg_alias_b(); }
+
+/*
+ * A datagram toward this device's own address is delivered here, as a real port and soft RoCE deliver it (UCX's
+ * endpoint to itself: its rc lane's wire-up over ud_verbs toward its own GID). One process, no peer at the cable's
+ * other end: datagrams by GID 1 and by LID to its own queue pair and to a second one, each landing with the right
+ * GRH (source this end's GID 0, destination its GID 1) and LID, counted as sent and received; one toward a number
+ * this process does not have is dropped and counted here as for no queue pair. By GID 1, the device's own: across the
+ * provider's software cable GID 0 is the host's and names the far end as well (rdmany_gid_is_own). Through the
+ * provider, before its resolver told this device's own address apart, they went over the cable, where nobody answers;
+ * there its wrapper (scenarios.c, scen_create_ah) gives the handles the device's own GID 1 and LID, and the LID a
+ * datagram carries is the device's real one (UD_EXACT_LID).
+ */
+static void ud_loopback_side(void)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	struct ibv_grh g;
+	union ibv_gid zero;
+	char a[40], b[40];
+
+	memset(&zero, 0, sizeof(zero));
+	udq_open(&q, 8);
+	struct ibv_qp *q2 = udq_make_qp(&q, UD_QKEY, 8, IBV_QPS_RTS);
+	/* receives first: through the provider, the queue pairs' first need of the cable */
+	CHECK(udq_recv(&q, q.qp, 0, UD_SLOT) == 0 && udq_recv(&q, q.qp, 1, UD_SLOT) == 0 && udq_recv(&q, q2, 2, UD_SLOT) == 0,
+	      "post_recv");
+	struct rdmany_dgram_stats st0 = ud_stats(0);
+	struct ibv_ah *by_gid = udq_ah(&q, &q.h.gid, q.h.lid, 1), *by_lid = udq_ah(&q, &zero, q.h.lid, 0);
+	CHECK(udq_send(&q, q.qp, by_gid, q.qp->qp_num, UD_QKEY, 32, 100, 1, 0, 0) == 0, "post_send to itself by GID");
+	CHECK(udq_send(&q, q.qp, by_lid, q.qp->qp_num, UD_QKEY, 33, 200, 2, 0, 0) == 0, "post_send to itself by LID");
+	CHECK(udq_send(&q, q.qp, by_gid, q2->qp_num, UD_QKEY, 34, 300, 3, 0, 1) == 0, "post_send to the second queue pair");
+	CHECK(udq_send(&q, q.qp, by_gid, 0xABCDEu, UD_QKEY, 35, 50, 4, 0, 0) == 0, "post_send to a number it does not have");
+	unsigned sends = 0, recvs = 0;
+	uint64_t end = now_ms() + 10000;
+	while (sends < 4 || recvs < 3) {
+		CHECK(now_ms() < end, "datagrams to itself: %u sends and %u receives completed of 4 and 3", sends, recvs);
+		if (ibv_poll_cq(q.cq, 1, &wc) != 1)
+			continue;
+		CHECK(wc.status == IBV_WC_SUCCESS, "status %s (wr_id %llu, opcode %d)", ibv_wc_status_str(wc.status),
+		      (unsigned long long)wc.wr_id, wc.opcode);
+		if (wc.opcode == IBV_WC_SEND) {
+			sends++;
+			continue;
+		}
+		recvs++;
+		uint32_t number = wc.wr_id == 0 ? 1 : wc.wr_id == 1 ? 2 : 3, len = number * 100;
+		CHECK(wc.qp_num == (number == 3 ? q2->qp_num : q.qp->qp_num) && wc.src_qp == q.qp->qp_num &&
+		      wc.byte_len == len + 40 && wc.slid != 0 && (!UD_EXACT_LID || wc.slid == q.h.lid), "datagram %u: qp %u, "
+		      "src_qp %u, byte_len %u, slid %u (this end's LID %u)", number, wc.qp_num, wc.src_qp, wc.byte_len, wc.slid,
+		      q.h.lid);
+		CHECK(!!(wc.wc_flags & IBV_WC_GRH) == (number != 2), "datagram %u: wc_flags 0x%x", number, wc.wc_flags);
+		CHECK(same(udq_slot(&q, (int)wc.wr_id) + 40, len, number), "datagram %u: payload", number);
+		if (number != 2) {
+			memcpy(&g, udq_slot(&q, (int)wc.wr_id), sizeof(g));
+			gid_hex(g.sgid.raw, a);
+			gid_hex(g.dgid.raw, b);
+			/* through the provider the wrapper shows GID 1 with the scenario's port as its last byte, where the
+			 * device's own (in the GRH) has its own */
+			CHECK(!memcmp(&g.sgid, &q.gid0, 16) && !memcmp(&g.dgid, &q.h.gid, UD_EXACT_LID ? 16 : 15), "datagram %u: the "
+			      "GRH's GIDs, source %s and destination %s, are not this end's GID 0 and GID 1", number, a, b);
+		}
+	}
+	struct rdmany_dgram_stats st = ud_stats(0);
+	CHECK(st.tx - st0.tx == 4 && st.tx_local - st0.tx_local == 4 && st.rx - st0.rx == 3 &&
+	      st.rx_drop_noqp - st0.rx_drop_noqp == 1, "counts: %llu sent (%llu inside the process), %llu received, %llu for no "
+	      "queue pair", (unsigned long long)(st.tx - st0.tx), (unsigned long long)(st.tx_local - st0.tx_local),
+	      (unsigned long long)(st.rx - st0.rx), (unsigned long long)(st.rx_drop_noqp - st0.rx_drop_noqp));
+	CHECK(ibv_destroy_ah(by_gid) == 0 && ibv_destroy_ah(by_lid) == 0, "destroy_ah");
+	CHECK(ibv_destroy_qp(q2) == 0, "destroy_qp");
+	udq_close(&q);
+}
+
+static void sc_ud_loopback(void) { ud_loopback_side(); }
+
+/* ---- loopback: queue pairs connected to queue pairs of their own device (the engine's design notes, section 29) ------------
+ *
+ * One process, one device: two queue pairs connected to each other through the device's own address (its GID 1, or
+ * its LID), on one completion queue, as UCX's endpoint to itself has its rc lane. Everything a peer at the other end
+ * of a cable gets, checked byte by byte: sends both ways (small and 4 MiB), writes, writes with immediate, reads
+ * (small and 4 MiB), atomics, a refused key; and a queue pair connected to itself. loopback-other: toward a number
+ * that is no queue pair of this process on this device, ready-to-receive is refused at once. */
+
+#define LB_BIG          (4u << 20)
+#define LB_ACCESS       (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC)
+
+/* A queue pair of the host on completion queue `cq`, in INIT. */
+static void lb_link(struct link *l, struct host *h, struct ibv_cq *cq, int sq, int rq)
+{
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+
+	memset(l, 0, sizeof(*l));
+	l->h = h;
+	l->peer = g_port;
+	l->cq = cq;
+	memset(&init, 0, sizeof(init));
+	init.send_cq = cq;
+	init.recv_cq = cq;
+	init.cap.max_send_wr = (uint32_t)sq;
+	init.cap.max_recv_wr = (uint32_t)rq;
+	init.cap.max_send_sge = 2;
+	init.cap.max_recv_sge = 2;
+	init.qp_type = g_qp_type;
+	l->qp = ibv_create_qp(h->pd, &init);
+	CHECK(l->qp != NULL, "create_qp: %s", strerror(errno));
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	attr.qp_access_flags = g_qp_access;
+	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+}
+
+/* Ready-to-receive toward queue pair `remote` of this very device, by its own GID 1 (by_lid: its own LID, no GRH);
+ * then ready-to-send. Returns modify's code at ready-to-receive. */
+static int lb_connect(struct link *l, uint32_t remote, int by_lid)
+{
+	struct ibv_qp_attr attr;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTR;
+	attr.path_mtu = IBV_MTU_1024;
+	attr.dest_qp_num = remote;
+	attr.rq_psn = 7;
+	attr.ah_attr.dlid = (uint16_t)l->h->lid;
+	attr.ah_attr.port_num = 1;
+	if (!by_lid) {
+		attr.ah_attr.is_global = 1;
+		attr.ah_attr.grh.hop_limit = 1;
+		attr.ah_attr.grh.sgid_index = 1;
+		attr.ah_attr.grh.dgid = l->h->gid;      /* this device's own GID 1, as it reads it */
+	}
+	attr.max_dest_rd_atomic = (uint8_t)g_max_dest_rd;
+	attr.min_rnr_timer = 1;
+	int rc = ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN | IBV_QP_RQ_PSN | rtr_more());
+	if (rc)
+		return rc;
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	attr.timeout = 14;
+	attr.retry_cnt = 7;
+	attr.rnr_retry = 7;
+	attr.max_rd_atomic = (uint8_t)g_max_rd;
+	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+	return 0;
+}
+
+/* The completions of `n` requests of the shared queue, each found by its wr_id among ids[0..n-1] (any order): out[i]
+ * is ids[i]'s. */
+static void lb_collect(struct ibv_cq *cq, int n, const uint64_t *ids, struct ibv_wc *out, const char *what)
+{
+	uint64_t end = now_ms() + 60000;
+	int got = 0, seen[8] = { 0 };
+	struct ibv_wc wc;
+
+	CHECK(n <= 8, "lb_collect: at most 8");
+	while (got < n) {
+		int k = ibv_poll_cq(cq, 1, &wc);
+		CHECK(k >= 0, "%s: poll_cq", what);
+		if (!k) {
+			CHECK(now_ms() < end, "%s: %d of %d completions in 60 s", what, got, n);
+			continue;
+		}
+		int i;
+		for (i = 0; i < n && (seen[i] || ids[i] != wc.wr_id); i++)
+			;
+		CHECK(i < n, "%s: a completion of wr_id %llu, status %d (%s), not expected", what, (unsigned long long)wc.wr_id,
+		      wc.status, ibv_wc_status_str(wc.status));
+		out[i] = wc;
+		seen[i] = 1;
+		got++;
+	}
+}
+
+static void lb_ok(const struct ibv_wc *wc, enum ibv_wc_opcode op, uint32_t len, const char *what)
+{
+	CHECK(wc->status == IBV_WC_SUCCESS, "%s: status %d (%s)", what, wc->status, ibv_wc_status_str(wc->status));
+	CHECK(wc->opcode == op, "%s: opcode %d, %d expected", what, wc->opcode, op);
+	CHECK(len == UINT32_MAX || wc->byte_len == len, "%s: byte_len %u, %u expected", what, wc->byte_len, len);
+}
+
+/* A send of n bytes from `from` (its buffer s) to `to` (into r), with every completion and byte checked. */
+static void lb_send(struct link *from, struct ibv_mr *ms, uint8_t *s, struct link *to, struct ibv_mr *mr, uint8_t *r,
+		    uint32_t n, uint32_t number, const char *what)
+{
+	uint64_t ids[2] = { 1000 + number, 2000 + number };
+	struct ibv_wc wc[2];
+
+	memset(r, 0xEE, n + 64);        /* every buffer of the scenario holds LB_BIG + 4096 bytes */
+	fill(s, n, number);
+	CHECK(post_recv(to, mr, r, n + 64, ids[1]) == 0, "%s: post_recv", what);
+	CHECK(post_send(from, ms, s, n, ids[0]) == 0, "%s: post_send", what);
+	lb_collect(from->cq, 2, ids, wc, what);
+	lb_ok(&wc[0], IBV_WC_SEND, UINT32_MAX, what);
+	lb_ok(&wc[1], IBV_WC_RECV, n, what);
+	CHECK(wc[1].qp_num == to->qp->qp_num, "%s: the receive completed on queue pair %u, not %u", what, wc[1].qp_num,
+	      to->qp->qp_num);
+	CHECK(same(r, n, number), "%s: payload differs", what);
+	for (uint32_t i = n; i < n + 64; i++)
+		CHECK(r[i] == 0xEE, "%s: byte %u past the message was written", what, i);
+}
+
+/* One one-sided request of `from`, signaled, and its completion. */
+static void lb_rma(struct link *from, enum ibv_wr_opcode op, struct ibv_mr *mr, void *buf, uint32_t n, uint64_t raddr,
+		   uint32_t rkey, uint64_t id, enum ibv_wc_opcode wop, const char *what)
+{
+	struct ibv_wc wc;
+
+	CHECK(post_rma(from, op, mr, buf, n, raddr, rkey, id, IBV_SEND_SIGNALED, 0) == 0, "%s: post", what);
+	lb_collect(from->cq, 1, &id, &wc, what);
+	lb_ok(&wc, wop, op == IBV_WR_RDMA_READ ? n : UINT32_MAX, what);
+}
+
+static int lb_has_rma(struct host *h)
+{
+	struct ibv_device_attr da;
+
+	CHECK(ibv_query_device(h->ctx, &da) == 0, "query_device");
+	return da.max_qp_rd_atom > 0;
+}
+
+static void loopback_side(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l1, l2, l3, l4, l5;
+	struct ibv_wc wc[2];
+	g_qp_type = type;
+	g_qp_access = type == IBV_QPT_RC ? IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC
+					 : IBV_ACCESS_REMOTE_WRITE;
+	g_max_rd = g_max_dest_rd = 4;
+	policy_install();
+	host_open(&h);
+	int rma = lb_has_rma(&h), rc = type == IBV_QPT_RC;
+	struct ibv_port_attr pa;
+	CHECK(ibv_query_port(h.ctx, 1, &pa) == 0, "query_port");
+	/* 4 MiB, a rendezvous size; less where the device's largest message is smaller (a small window), receives
+	 * being 64 bytes larger than their messages */
+	uint32_t big = pa.max_msg_sz - 64 < LB_BIG ? (pa.max_msg_sz - 64) & ~4095u : LB_BIG;
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 512, NULL, NULL, 0);
+	CHECK(cq, "create_cq");
+	lb_link(&l1, &h, cq, 64, 64);
+	lb_link(&l2, &h, cq, 64, 64);
+	CHECK(lb_connect(&l1, l2.qp->qp_num, 0) == 0, "ready-to-receive of queue pair 1 toward queue pair 2 of this device, "
+	      "by its own GID 1");
+	CHECK(lb_connect(&l2, l1.qp->qp_num, 0) == 0, "ready-to-receive of queue pair 2 toward queue pair 1");
+	uint8_t *a = page_alloc(LB_BIG + 4096), *b = page_alloc(LB_BIG + 4096), *c = page_alloc(LB_BIG + 4096);
+	struct ibv_mr *ma = ibv_reg_mr(h.pd, a, LB_BIG + 4096, LB_ACCESS & (rc ? ~0 : ~IBV_ACCESS_REMOTE_ATOMIC));
+	struct ibv_mr *mb = ibv_reg_mr(h.pd, b, LB_BIG + 4096, LB_ACCESS & (rc ? ~0 : ~IBV_ACCESS_REMOTE_ATOMIC));
+	struct ibv_mr *mc = ibv_reg_mr(h.pd, c, LB_BIG + 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(ma && mb && mc, "reg_mr");
+
+	/* sends both ways: small, of a frame and more, and 4 MiB (a rendezvous size) */
+	const uint32_t sizes[] = { 1, 200, 4096, 70000, big };
+	for (uint32_t i = 0; i < 5; i++) {
+		lb_send(&l1, ma, a, &l2, mb, b, sizes[i], 10 + i, "send 1 -> 2");
+		lb_send(&l2, mb, b, &l1, ma, a, sizes[i], 20 + i, "send 2 -> 1");
+	}
+	if (!rma) {
+		printf("  [port %u] the device does no one-sided operation: sends only\n", g_port);
+	} else {
+		/* writes: small, then 4 MiB, into the other queue pair's region by its key; nothing past them touched */
+		const uint32_t wsz[] = { 8, 5000, big };
+		for (uint32_t i = 0; i < 3; i++) {
+			memset(b, 0xEE, LB_BIG + 4096);
+			fill(a, wsz[i], 30 + i);
+			lb_rma(&l1, IBV_WR_RDMA_WRITE, ma, a, wsz[i], (uintptr_t)b + 64, mb->rkey, 300 + i, IBV_WC_RDMA_WRITE,
+			       "write 1 -> 2");
+			if (!rc)        /* unreliable: done at the requester once sent; its data lands soon after */
+				CHECK(wait_same(b + 64, wsz[i], 30 + i, 30000), "write %u (UC): data not in place", i);
+			CHECK(same(b + 64, wsz[i], 30 + i), "write %u: data differs", i);
+			for (uint32_t k = 0; k < 64; k++)
+				CHECK(b[k] == 0xEE && b[64 + wsz[i] + k] == 0xEE, "write %u: a byte around it was written", i);
+		}
+		/* a write with immediate: the other queue pair's receive completes with it, its buffer untouched */
+		{
+			uint64_t ids[2] = { 400, 401 };
+			memset(c, 0xAB, 64);
+			fill(a, 3000, 40);
+			CHECK(post_recv(&l2, mc, c, 64, ids[1]) == 0, "post_recv for the write with immediate");
+			CHECK(post_rma(&l1, IBV_WR_RDMA_WRITE_WITH_IMM, ma, a, 3000, (uintptr_t)b + 128, mb->rkey, ids[0],
+				       IBV_SEND_SIGNALED, htonl(0xC0FFEE)) == 0, "post of the write with immediate");
+			lb_collect(cq, 2, ids, wc, "write with immediate");
+			lb_ok(&wc[0], IBV_WC_RDMA_WRITE, UINT32_MAX, "write with immediate, requester");
+			lb_ok(&wc[1], IBV_WC_RECV_RDMA_WITH_IMM, 3000, "write with immediate, target");
+			CHECK((wc[1].wc_flags & IBV_WC_WITH_IMM) && wc[1].imm_data == htonl(0xC0FFEE) &&
+			      wc[1].qp_num == l2.qp->qp_num, "write with immediate: flags 0x%x, immediate 0x%x, queue pair %u",
+			      wc[1].wc_flags, ntohl(wc[1].imm_data), wc[1].qp_num);
+			CHECK(same(b + 128, 3000, 40), "write with immediate: data differs");
+			for (uint32_t k = 0; k < 64; k++)
+				CHECK(c[k] == 0xAB, "write with immediate touched its receive's buffer");
+		}
+		if (rc) {
+			/* reads: small, then 4 MiB, from the other queue pair's region into a local one */
+			const uint32_t rsz[] = { 8, 9000, big };
+			for (uint32_t i = 0; i < 3; i++) {
+				fill(b + 256, rsz[i], 50 + i);
+				memset(c, 0xEE, LB_BIG + 4096);
+				lb_rma(&l1, IBV_WR_RDMA_READ, mc, c + 64, rsz[i], (uintptr_t)b + 256, mb->rkey, 500 + i,
+				       IBV_WC_RDMA_READ, "read 1 <- 2");
+				CHECK(same(c + 64, rsz[i], 50 + i), "read %u: data differs", i);
+				for (uint32_t k = 0; k < 64; k++)
+					CHECK(c[k] == 0xEE && c[64 + rsz[i] + k] == 0xEE, "read %u: a byte around it was written", i);
+			}
+			/* atomics on a word of the other queue pair's region: the value found comes back */
+			uint64_t *word = (uint64_t *)(void *)(b + 4096), *res = (uint64_t *)(void *)c;
+			*word = 1000;
+			for (uint32_t i = 0; i < 10; i++) {
+				uint64_t id = 600 + i;
+				res[0] = 0x5A5A5A5A5A5A5A5Aull;
+				CHECK(post_atomic(&l2, IBV_WR_ATOMIC_FETCH_AND_ADD, mc, &res[0], 8, (uintptr_t)word, mb->rkey, i + 1,
+						  0, id, IBV_SEND_SIGNALED) == 0, "post of fetch-and-add %u", i);
+				lb_collect(cq, 1, &id, wc, "fetch-and-add");
+				lb_ok(&wc[0], IBV_WC_FETCH_ADD, 8, "fetch-and-add");
+				CHECK(res[0] == 1000 + i * (i + 1) / 2, "fetch-and-add %u found %llu", i, (unsigned long long)res[0]);
+			}
+			uint64_t now = *word, id = 700;
+			CHECK(post_atomic(&l2, IBV_WR_ATOMIC_CMP_AND_SWP, mc, &res[1], 8, (uintptr_t)word, mb->rkey, now,
+					  0xFEEDFACECAFEBEEFull, id, IBV_SEND_SIGNALED) == 0, "post of compare-and-swap");
+			lb_collect(cq, 1, &id, wc, "compare-and-swap");
+			lb_ok(&wc[0], IBV_WC_COMP_SWAP, 8, "compare-and-swap");
+			CHECK(res[1] == now && *word == 0xFEEDFACECAFEBEEFull, "compare-and-swap: found %llu, word now 0x%llx",
+			      (unsigned long long)res[1], (unsigned long long)*word);
+		}
+	}
+
+	/* a second pair, connected by the device's own LID (no GRH): a send each way */
+	lb_link(&l3, &h, cq, 8, 8);
+	lb_link(&l4, &h, cq, 8, 8);
+	CHECK(lb_connect(&l3, l4.qp->qp_num, 1) == 0 && lb_connect(&l4, l3.qp->qp_num, 1) == 0, "a pair connected by the "
+	      "device's own LID");
+	lb_send(&l3, ma, a, &l4, mb, b, 777, 60, "send 3 -> 4 (by LID)");
+	lb_send(&l4, mb, b, &l3, ma, a, 777, 61, "send 4 -> 3 (by LID)");
+
+	/* a queue pair connected to itself, which an HCA allows: its own receive takes its own send */
+	lb_link(&l5, &h, cq, 8, 8);
+	CHECK(lb_connect(&l5, l5.qp->qp_num, 0) == 0, "a queue pair connected to itself");
+	lb_send(&l5, ma, a, &l5, mb, b, 5000, 70, "send 5 -> 5");
+
+	if (rma && rc) {
+		/* last, as it fails the requester: a write by a key that is no region's is refused by the target's checks,
+		 * the one path a cable's peer meets (IBV_WC_REM_ACCESS_ERR), and nothing lands. Both ends of it are this
+		 * process: under the policy abort the refusal stops it there (the runner takes that end for its success),
+		 * under error the hook is told of the target's refusal and of the requester's failure */
+		uint64_t id = 800;
+		memset(b, 0xEE, 8192);
+		if (policy_abort())
+			policy_stop_expected();
+		CHECK(post_rma(&l1, IBV_WR_RDMA_WRITE, ma, a, 64, (uintptr_t)b, mb->rkey ^ 0x5A5Au, id, IBV_SEND_SIGNALED, 0) == 0,
+		      "post of the write by a wrong key");
+		lb_collect(cq, 1, &id, wc, "write by a wrong key");
+		CHECK(wc[0].status == IBV_WC_REM_ACCESS_ERR, "write by a wrong key: status %d (%s), IBV_WC_REM_ACCESS_ERR expected",
+		      wc[0].status, ibv_wc_status_str(wc[0].status));
+		for (uint32_t k = 0; k < 8192; k++)
+			CHECK(b[k] == 0xEE, "the write by a wrong key landed");
+		CHECK(!policy_abort(), "the policy abort did not stop the process at the refused request");
+		policy_told_check(2, 0);
+	} else {
+		policy_told_check(0, 0);
+	}
+	struct link *ls[] = { &l1, &l2, &l3, &l4, &l5 };
+	for (int i = 0; i < 5; i++)
+		CHECK(ibv_destroy_qp(ls[i]->qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	ibv_dereg_mr(ma);
+	ibv_dereg_mr(mb);
+	ibv_dereg_mr(mc);
+	free(a);
+	free(b);
+	free(c);
+	host_close(&h);
+}
+
+static void sc_loopback_rc(void) { loopback_side(IBV_QPT_RC); }
+static void sc_loopback_uc(void) { loopback_side(IBV_QPT_UC); }
+
+/* loopback-other: the process of port 1 names its own address with the number of a queue pair of the process of port
+ * 2, then with the number of a queue pair of its own that it destroyed: ready-to-receive is refused at once (no wait
+ * for a peer that cannot come), and its two queue pairs connected to each other still work after.
+ * A number names a queue pair of the device it is given toward, here this one's own. Each process numbers its own
+ * queue pairs (the engine's own build: the lowest free index with a generation of 1 - k random bits, 8 at k = 16,
+ * verbs_front.c qpn_take), so port 2's first queue pair has port 1's first one's number about once in 256 runs: that
+ * number then names x itself, and ready-to-receive toward it is x connected to itself, which is accepted (a queue
+ * pair connected to itself, rc-loopback). The scenario failed so once in about 250 runs on the ring simulation. Port
+ * 2 now makes its queue pair again until its number is not x's, which it learns first; RDMANY_TEST_LBO_SAME_QPN=1
+ * makes it the same on purpose, and the binding must then be accepted as x's own (what the code promises: a number
+ * is this device's, whichever process also holds it elsewhere; never a refusal, never another queue pair). */
+static int lbo_same(void)
+{
+	const char *v = getenv("RDMANY_TEST_LBO_SAME_QPN");
+
+	return v && *v && atoi(v);
+}
+
+static void loopback_other_a(void)
+{
+	struct host h;
+	struct link x, y, p, q;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	CHECK(cq, "create_cq");
+	lb_link(&x, &h, cq, 4, 4);
+	oob_put("lbo-x", x.qp->qp_num);
+	uint32_t theirs = oob_get("lbo-qpn", 20000);
+	uint64_t t0 = now_ms();
+	if (lbo_same()) {
+		CHECK(theirs == x.qp->qp_num, "the other process's number %u is not x's %u", theirs, x.qp->qp_num);
+		CHECK(lb_connect(&x, theirs, 0) == 0, "ready-to-receive toward this device's own GID with queue pair %u, the "
+		      "other process's number and x's own, must be accepted: x connected to itself", theirs);
+		printf("  [loopback-other] the other process's number %u is x's own: x connected to itself\n", theirs);
+		fflush(stdout);
+	} else {
+		CHECK(theirs != x.qp->qp_num, "the other process's number %u is x's own", theirs);
+		CHECK(lb_connect(&x, theirs, 0) != 0, "ready-to-receive toward this device's own GID with queue pair %u, the "
+		      "other process's, must be refused", theirs);
+		CHECK(now_ms() - t0 < 2000, "the refusal took %llu ms", (unsigned long long)(now_ms() - t0));
+	}
+	lb_link(&y, &h, cq, 4, 4);
+	uint32_t gone = y.qp->qp_num;
+	CHECK(ibv_destroy_qp(y.qp) == 0, "destroy_qp");
+	lb_link(&y, &h, cq, 4, 4);
+	CHECK(y.qp->qp_num != gone, "a destroyed number was given again at once");
+	CHECK(lb_connect(&y, gone, 1) != 0, "ready-to-receive toward this device's own LID with a destroyed queue pair's "
+	      "number must be refused");
+	lb_link(&p, &h, cq, 4, 4);
+	lb_link(&q, &h, cq, 4, 4);
+	CHECK(lb_connect(&p, q.qp->qp_num, 0) == 0 && lb_connect(&q, p.qp->qp_num, 0) == 0, "a loopback pair after the refusals");
+	uint8_t *a = page_alloc(8192), *b = page_alloc(8192);
+	struct ibv_mr *ma = ibv_reg_mr(h.pd, a, 8192, IBV_ACCESS_LOCAL_WRITE), *mb = ibv_reg_mr(h.pd, b, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(ma && mb, "reg_mr");
+	lb_send(&p, ma, a, &q, mb, b, 1000, 90, "send p -> q");
+	oob_put("lbo-done", 1);
+	struct link *ls[] = { &x, &y, &p, &q };
+	for (int i = 0; i < 4; i++)
+		CHECK(ibv_destroy_qp(ls[i]->qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	ibv_dereg_mr(ma);
+	ibv_dereg_mr(mb);
+	free(a);
+	free(b);
+	host_close(&h);
+}
+
+static void loopback_other_b(void)
+{
+	struct host h;
+	struct link l;
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	uint32_t x = oob_get("lbo-x", 20000);
+	link_create(&l, &h, 1, 4, 4, 16);
+	/* a number that is not x's (see loopback_other_a), or x's on purpose; the next draw at an index is never the last */
+	for (unsigned tries = 1; (l.qp->qp_num == x) != lbo_same(); tries++) {
+		CHECK(tries < 20000, "no queue pair %s %u in %u tries", lbo_same() ? "numbered" : "not numbered", x, tries);
+		link_destroy(&l);
+		link_create(&l, &h, 1, 4, 4, 16);
+	}
+	oob_put("lbo-qpn", l.qp->qp_num);
+	oob_get("lbo-done", 60000);
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(l.cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+/* ---- shared receive queues (srq-*: the engine's design notes, section 23) ------------------------------------------ */
+
+/*
+ * The asynchronous events a scenario counts: IBV_EVENT_QP_LAST_WQE_REACHED by queue pair number, and
+ * IBV_EVENT_SRQ_LIMIT_REACHED. The engine alone names them through its hooks (rdmany/glue.h), at once; through the
+ * provider they reach the context's asynchronous descriptor (from its helper's pass, about a millisecond later),
+ * where ev_collect reads them without waiting.
+ */
+#define EV_MAX_QPS 16
+static unsigned g_ev_limit;
+static uint32_t g_ev_qpn[EV_MAX_QPS];
+static unsigned g_ev_lastwqe[EV_MAX_QPS], g_ev_other, g_ev_fatal;
+
+static void ev_note_qp(uint32_t qpn, int event)
+{
+	if (event == IBV_EVENT_QP_FATAL) {
+		__atomic_add_fetch(&g_ev_fatal, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	if (event != IBV_EVENT_QP_LAST_WQE_REACHED) {
+		__atomic_add_fetch(&g_ev_other, 1, __ATOMIC_RELAXED);
+		return;
+	}
+	for (int i = 0; i < EV_MAX_QPS; i++) {
+		uint32_t q = __atomic_load_n(&g_ev_qpn[i], __ATOMIC_RELAXED);
+		if (q == qpn || (!q && __atomic_compare_exchange_n(&g_ev_qpn[i], &q, qpn, 0, __ATOMIC_RELAXED,
+								    __ATOMIC_RELAXED)) || q == qpn) {
+			__atomic_add_fetch(&g_ev_lastwqe[i], 1, __ATOMIC_RELAXED);
+			return;
+		}
+	}
+	__atomic_add_fetch(&g_ev_other, 1, __ATOMIC_RELAXED);
+}
+
+#ifndef main
+extern void (*rdmany_qp_event_hook)(struct ibv_qp *qp, int event);
+extern void (*rdmany_srq_event_hook)(struct ibv_srq *srq, int event);
+
+static void ev_hook_qp(struct ibv_qp *qp, int event)
+{
+	ev_note_qp(qp->qp_num, event);
+}
+
+static void ev_hook_srq(struct ibv_srq *srq, int event)
+{
+	(void)srq;
+	if (event == IBV_EVENT_SRQ_LIMIT_REACHED)
+		__atomic_add_fetch(&g_ev_limit, 1, __ATOMIC_RELAXED);
+	else
+		__atomic_add_fetch(&g_ev_other, 1, __ATOMIC_RELAXED);
+}
+
+static void ev_install(struct host *h)
+{
+	(void)h;
+	rdmany_qp_event_hook = ev_hook_qp;
+	rdmany_srq_event_hook = ev_hook_srq;
+}
+
+static void ev_collect(struct host *h)
+{
+	(void)h;
+}
+#else
+#include <fcntl.h>
+static void ev_install(struct host *h)
+{
+	int fl = fcntl(h->ctx->async_fd, F_GETFL);
+	CHECK(fl >= 0 && fcntl(h->ctx->async_fd, F_SETFL, fl | O_NONBLOCK) == 0, "the asynchronous descriptor");
+}
+
+static void ev_collect(struct host *h)
+{
+	struct ibv_async_event ev;
+
+	while (ibv_get_async_event(h->ctx, &ev) == 0) {
+		if (ev.event_type == IBV_EVENT_QP_LAST_WQE_REACHED) {
+			CHECK(ev.element.qp->srq != NULL, "LAST_WQE_REACHED for a queue pair without a shared receive queue");
+			ev_note_qp(ev.element.qp->qp_num, ev.event_type);
+		} else if (ev.event_type == IBV_EVENT_QP_FATAL) {
+			ev_note_qp(ev.element.qp->qp_num, ev.event_type);
+		} else if (ev.event_type == IBV_EVENT_SRQ_LIMIT_REACHED) {
+			__atomic_add_fetch(&g_ev_limit, 1, __ATOMIC_RELAXED);
+		} else if (ev.event_type != IBV_EVENT_PORT_ACTIVE && ev.event_type != IBV_EVENT_PORT_ERR &&
+			   ev.event_type != IBV_EVENT_GID_CHANGE) {
+			__atomic_add_fetch(&g_ev_other, 1, __ATOMIC_RELAXED);
+		}
+		ibv_ack_async_event(&ev);
+	}
+}
+#endif
+
+/* Wait until `n` QP_FATAL events have come in all (1 when reached); 0 after timeout_ms. */
+static int ev_wait_fatal(struct host *h, unsigned n, int timeout_ms)
+{
+	for (uint64_t end = now_ms() + (uint64_t)timeout_ms;; nap_ms(1)) {
+		ev_collect(h);
+		if (__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) >= n)
+			return 1;
+		if (now_ms() >= end)
+			return 0;
+	}
+}
+
+static unsigned ev_lastwqe(uint32_t qpn)
+{
+	for (int i = 0; i < EV_MAX_QPS; i++)
+		if (__atomic_load_n(&g_ev_qpn[i], __ATOMIC_RELAXED) == qpn)
+			return __atomic_load_n(&g_ev_lastwqe[i], __ATOMIC_RELAXED);
+	return 0;
+}
+
+static unsigned ev_lastwqe_all(void)
+{
+	unsigned n = 0;
+
+	for (int i = 0; i < EV_MAX_QPS; i++)
+		n += __atomic_load_n(&g_ev_lastwqe[i], __ATOMIC_RELAXED);
+	return n;
+}
+
+/* Wait until queue pair qpn has had `n` LAST_WQE_REACHED events (1 when reached), polling `cq` meanwhile when given
+ * (the engine finds an engine-made failure in a poll); 0 after timeout_ms. */
+static int ev_wait_lastwqe(struct host *h, struct ibv_cq *cq, uint32_t qpn, unsigned n, int timeout_ms)
+{
+	uint64_t end = now_ms() + (uint64_t)timeout_ms;
+	struct ibv_wc wc;
+
+	for (;;) {
+		ev_collect(h);
+		if (ev_lastwqe(qpn) >= n)
+			return 1;
+		if (now_ms() >= end)
+			return 0;
+		if (cq)
+			CHECK(ibv_poll_cq(cq, 1, &wc) == 0, "a completion while waiting for LAST_WQE_REACHED (wr_id %llu, "
+			      "status %d)", (unsigned long long)wc.wr_id, wc.status);
+		nap_ms(1);
+	}
+}
+
+static struct ibv_srq *srq_make(struct host *h, uint32_t max_wr)
+{
+	struct ibv_srq_init_attr init;
+
+	memset(&init, 0, sizeof(init));
+	init.attr.max_wr = max_wr;
+	init.attr.max_sge = 1;
+	struct ibv_srq *s = ibv_create_srq(h->pd, &init);
+	CHECK(s != NULL, "create_srq: %s", strerror(errno));
+	CHECK(init.attr.max_wr >= max_wr && init.attr.max_sge >= 1, "create_srq granted %u, %u", init.attr.max_wr,
+	      init.attr.max_sge);
+	return s;
+}
+
+static int srq_post(struct ibv_srq *s, struct ibv_mr *mr, void *buf, uint32_t len, uint64_t id)
+{
+	struct ibv_sge sge = { .addr = (uintptr_t)buf, .length = len, .lkey = mr->lkey };
+	struct ibv_recv_wr wr = { .wr_id = id, .sg_list = &sge, .num_sge = 1 }, *bad = NULL;
+	return ibv_post_srq_recv(s, &wr, &bad);
+}
+
+/* A queue pair on a given completion queue (shared by several), attached to `srq` if not NULL; INIT. */
+static void link_create_on(struct link *l, struct host *h, uint32_t peer, struct ibv_cq *cq, struct ibv_srq *srq, int sq,
+			   int rq)
+{
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+
+	l->h = h;
+	l->peer = peer;
+	l->cq = cq;
+	memset(&init, 0, sizeof(init));
+	init.send_cq = cq;
+	init.recv_cq = cq;
+	init.srq = srq;
+	init.cap.max_send_wr = (uint32_t)sq;
+	init.cap.max_recv_wr = srq ? 0 : (uint32_t)rq;
+	init.cap.max_send_sge = 2;
+	init.cap.max_recv_sge = srq ? 0 : 2;
+	init.qp_type = g_qp_type;
+	l->qp = ibv_create_qp(h->pd, &init);
+	CHECK(l->qp != NULL, "create_qp: %s", strerror(errno));
+	CHECK(!srq || l->qp->srq == srq, "the queue pair does not name its shared receive queue");
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+}
+
+static void srq_header(uint8_t *buf, uint32_t qp_idx, uint32_t seq)
+{
+	memcpy(buf, &qp_idx, 4);
+	memcpy(buf + 4, &seq, 4);
+}
+
+static void srq_fill(uint8_t *buf, uint32_t len, uint32_t qp_idx, uint32_t seq)
+{
+	fill(buf, len, qp_idx * 100003u + seq);
+	if (len >= 8)
+		srq_header(buf, qp_idx, seq);
+}
+
+static int srq_same(const uint8_t *buf, uint32_t len, uint32_t qp_idx, uint32_t seq)
+{
+	uint8_t tmp[8];
+
+	if (len < 8)
+		return same(buf, len, qp_idx * 100003u + seq);
+	srq_header(tmp, qp_idx, seq);
+	if (memcmp(buf, tmp, 8))
+		return 0;
+	for (uint32_t i = 8; i < len; i++)
+		if (buf[i] != (uint8_t)((qp_idx * 100003u + seq) * 131u + i * 7u + (i >> 8)))
+			return 0;
+	return 1;
+}
+
+static int link_index(struct link *l, int n, uint32_t qpn)
+{
+	for (int k = 0; k < n; k++)
+		if (l[k].qp->qp_num == qpn)
+			return k;
+	return -1;
+}
+
+/* Sends of one side: `n` queue pairs on one completion queue, `msgs` each of sizes from 8 to max_len (random), at
+ * most `depth` outstanding per queue pair, the payload numbered by queue pair and sequence. Every completion must
+ * be a success. */
+static void srq_send_all(struct host *h, struct link *l, int n, struct ibv_cq *cq, uint32_t msgs, uint32_t max_len,
+			 uint32_t depth)
+{
+	uint32_t sent[EV_MAX_QPS] = { 0 }, done[EV_MAX_QPS] = { 0 }, seed = 77 + g_port, total = 0;
+	size_t slot = (max_len + 4095) & ~(size_t)4095;
+	uint8_t *buf = page_alloc(slot * depth * (size_t)n);
+	struct ibv_mr *mr = ibv_reg_mr(h->pd, buf, slot * depth * (size_t)n, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_wc wc[16];
+
+	CHECK(mr != NULL, "reg_mr");
+	for (uint64_t t0 = now_ms(); total < msgs * (uint32_t)n;) {
+		CHECK(now_ms() - t0 < 60000, "%u of %u sends completed in 60 s", total, msgs * (uint32_t)n);
+		for (int k = 0; k < n; k++) {
+			while (sent[k] < msgs && sent[k] - done[k] < depth) {
+				uint8_t *b = buf + slot * (depth * (size_t)k + sent[k] % depth);
+				uint32_t len = 8 + lcg(&seed) % (max_len - 7);
+				srq_fill(b, len, (uint32_t)k, sent[k]);
+				CHECK(post_send(&l[k], mr, b, len, ((uint64_t)k << 32) | sent[k]) == 0, "post_send");
+				sent[k]++;
+			}
+		}
+		int got = ibv_poll_cq(cq, 16, wc);
+		CHECK(got >= 0, "poll_cq");
+		for (int i = 0; i < got; i++) {
+			int k = (int)(wc[i].wr_id >> 32);
+			CHECK(wc[i].status == IBV_WC_SUCCESS && wc[i].opcode == IBV_WC_SEND, "send %d.%u: status %d", k,
+			      (uint32_t)wc[i].wr_id, wc[i].status);
+			CHECK((uint32_t)wc[i].wr_id == done[k], "send completions of queue pair %d out of order", k);
+			done[k]++;
+			total++;
+		}
+	}
+	ibv_dereg_mr(mr);
+	free(buf);
+}
+
+/* Receives of the other side: `n` queue pairs on one shared receive queue, their completions on `ncq` queues (queue
+ * pair k on cqs[k % ncq]); `slots` receives of slot_len posted and posted again as they complete. Every message once,
+ * in each queue pair's order, its payload whole, its completion on its queue pair's queue. */
+static void srq_recv_all(struct link *l, int n, struct ibv_cq **cqs, int ncq, struct ibv_srq *srq,
+			 struct ibv_mr *mr, uint8_t *buf, uint32_t slot_len, uint32_t msgs)
+{
+	uint32_t expect[EV_MAX_QPS] = { 0 }, total = 0;
+	struct ibv_wc wc[16];
+
+	for (uint64_t t0 = now_ms(); total < msgs * (uint32_t)n;) {
+		CHECK(now_ms() - t0 < 60000, "%u of %u messages received in 60 s", total, msgs * (uint32_t)n);
+		for (int c = 0; c < ncq; c++) {
+			int got = ibv_poll_cq(cqs[c], 16, wc);
+			CHECK(got >= 0, "poll_cq");
+			for (int i = 0; i < got; i++) {
+				int k = link_index(l, n, wc[i].qp_num);
+				uint8_t *b = buf + (size_t)slot_len * wc[i].wr_id;
+				CHECK(k >= 0, "a completion names queue pair %u", wc[i].qp_num);
+				CHECK(wc[i].status == IBV_WC_SUCCESS && wc[i].opcode == IBV_WC_RECV, "receive on queue pair %d: "
+				      "status %d", k, wc[i].status);
+				CHECK(c == k % ncq, "queue pair %d's completion on queue %d", k, c);
+				CHECK(srq_same(b, wc[i].byte_len, (uint32_t)k, expect[k]), "queue pair %d, message %u: payload "
+				      "(%u bytes) not the one expected", k, expect[k], wc[i].byte_len);
+				expect[k]++;
+				total++;
+				CHECK(srq_post(srq, mr, b, slot_len, wc[i].wr_id) == 0, "post_srq_recv");
+			}
+		}
+	}
+}
+
+/* Seven queue pairs (the most one peer carries) on one shared receive queue at port 2, completions on two queues,
+ * traffic interleaved from port 1's seven queue pairs. Port 1 runs with RDMANY_SRQ=0: its library implements no
+ * shared receive queue, and a sender needs none (nothing of it is on the wire). */
+#define SRQ_NQP 7
+static void srq_many_a(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l[SRQ_NQP];
+
+	setenv("RDMANY_SRQ", "0", 1);
+	g_qp_type = type;
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 1024, NULL, NULL, 0);
+	CHECK(cq != NULL, "create_cq");
+	for (int k = 0; k < SRQ_NQP; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < SRQ_NQP; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, SRQ_NQP, cq, 1500, 4096, 16);
+	oob_put("a-sent", 1);
+	oob_get("b-done", 30000);
+	for (int k = 0; k < SRQ_NQP; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void srq_many_b(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l[SRQ_NQP];
+	struct ibv_cq *cqs[2];
+	const uint32_t slots = 96, slot_len = 4096;
+
+	g_qp_type = type;
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 256);
+	for (int c = 0; c < 2; c++)
+		CHECK((cqs[c] = ibv_create_cq(h.ctx, 512, NULL, NULL, 0)) != NULL, "create_cq");
+	uint8_t *buf = page_alloc((size_t)slots * slot_len);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, (size_t)slots * slot_len, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < slots; i++)
+		CHECK(srq_post(srq, mr, buf + (size_t)slot_len * i, slot_len, i) == 0, "post_srq_recv");
+	for (int k = 0; k < SRQ_NQP; k++)
+		link_create_on(&l[k], &h, 1, cqs[k % 2], srq, 4, 0);
+	for (int k = 0; k < SRQ_NQP; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_recv_all(l, SRQ_NQP, cqs, 2, srq, mr, buf, slot_len, 1500);
+	oob_get("a-sent", 30000);
+	oob_put("b-done", 1);
+	CHECK(ibv_destroy_srq(srq) == EBUSY, "a shared receive queue with queue pairs attached must not be destroyed");
+	for (int k = 0; k < SRQ_NQP; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0, "destroy_srq");
+	for (int c = 0; c < 2; c++)
+		CHECK(ibv_destroy_cq(cqs[c]) == 0, "destroy_cq");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_srq_many_a(void) { srq_many_a(IBV_QPT_UC); }
+static void sc_srq_many_b(void) { srq_many_b(IBV_QPT_UC); }
+static void sc_srq_many_rc_a(void) { srq_many_a(IBV_QPT_RC); }
+static void sc_srq_many_rc_b(void) { srq_many_b(IBV_QPT_RC); }
+
+/*
+ * An empty shared receive queue. Port 2 posts one receive, takes the first message, then polls 300 ms with its
+ * queue empty: nothing completes, the next message waits where it landed. Port 1 posted twenty sends: on a
+ * reliable queue pair exactly one completes meanwhile (verbs' RNR retry, for ever: a send's success means the peer
+ * took it); on an unreliable one exactly two (the one taken, and the one that found a credit; the next waits for a
+ * credit). Then port 2 posts the other nineteen receives: all twenty delivered, in order and whole, and all twenty
+ * sends complete.
+ */
+static void srq_empty_a(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t done = 0;
+
+	g_qp_type = type;
+	host_open(&h);
+	link_create(&l, &h, 2, 32, 4, 64);
+	uint8_t *buf = page_alloc(20 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 20 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < 20; i++) {
+		srq_fill(buf + 4096 * i, 1000, 0, i);
+		CHECK(post_send(&l, mr, buf + 4096 * i, 1000, i) == 0, "post_send");
+	}
+	/* polled all along (a send leaves in this end's calls), until the peer has waited with its queue empty */
+	for (uint64_t t0 = now_ms(); !oob_exists("b-wait-done");) {
+		CHECK(now_ms() - t0 < 20000, "the peer did not finish its wait");
+		while (poll_one(&l, &wc, 1) == 1) {
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == done, "send %u: status %d", (uint32_t)wc.wr_id,
+			      wc.status);
+			done++;
+		}
+	}
+	CHECK(done == (type == IBV_QPT_RC ? 1u : 2u), "%u sends completed while the peer's shared receive queue was "
+	      "empty (expected %u)", done, type == IBV_QPT_RC ? 1u : 2u);
+	oob_put("a-counted", 1);
+	for (uint64_t t0 = now_ms(); done < 20;) {
+		CHECK(now_ms() - t0 < 20000, "%u of 20 sends completed", done);
+		if (poll_one(&l, &wc, 50) == 1) {
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == done, "send %u: status %d", (uint32_t)wc.wr_id,
+			      wc.status);
+			done++;
+		}
+	}
+	oob_get("b-done", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void srq_empty_b(enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t got = 0;
+
+	g_qp_type = type;
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 64);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(20 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 20 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(srq_post(srq, mr, buf, 4096, 0) == 0, "post_srq_recv");
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && srq_same(buf, wc.byte_len, 0, 0),
+	      "first message (status %d)", wc.status);
+	got = 1;
+	oob_put("b-took-one", 1);
+	CHECK(poll_one(&l, &wc, 300) == 0, "a completion with the shared receive queue empty (wr_id %llu, status %d)",
+	      (unsigned long long)wc.wr_id, wc.status);
+	oob_put("b-wait-done", 1);
+	oob_get("a-counted", 20000);
+	for (uint32_t i = 1; i < 20; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	for (uint64_t t0 = now_ms(); got < 20;) {
+		CHECK(now_ms() - t0 < 20000, "%u of 20 messages received", got);
+		if (poll_one(&l, &wc, 50) != 1)
+			continue;
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == got && srq_same(buf + 4096 * got, wc.byte_len, 0, got),
+		      "message %u: wr_id %llu, status %d", got, (unsigned long long)wc.wr_id, wc.status);
+		got++;
+	}
+	oob_put("b-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_srq_empty_a(void) { srq_empty_a(IBV_QPT_UC); }
+static void sc_srq_empty_b(void) { srq_empty_b(IBV_QPT_UC); }
+static void sc_srq_empty_rc_a(void) { srq_empty_a(IBV_QPT_RC); }
+static void sc_srq_empty_rc_b(void) { srq_empty_b(IBV_QPT_RC); }
+
+/* A sender of `n` numbered messages of `len` bytes on one queue pair, posted when port 2 asks ("send-<step>"),
+ * then waits for "b-done". */
+static void srq_sender_steps(int steps, const uint32_t *counts, uint32_t len)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t seq = 0;
+	char key[32];
+
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 4, 128);
+	uint8_t *buf = page_alloc(64 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 64 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (int s = 0; s < steps; s++) {
+		snprintf(key, sizeof(key), "send-%d", s);
+		oob_get(key, 30000);
+		for (uint32_t i = 0; i < counts[s]; i++, seq++) {
+			srq_fill(buf + 4096 * (seq % 64), len, 0, seq);
+			CHECK(post_send(&l, mr, buf + 4096 * (seq % 64), len, seq) == 0, "post_send");
+		}
+		for (uint32_t i = 0; i < counts[s]; i++)
+			CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send (status %d)", wc.status);
+	}
+	oob_get("b-done", 30000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* Take `n` messages on l, numbered from *seq; each must be a success, whole. */
+static void srq_take_n(struct link *l, uint8_t *buf, uint32_t slot_len, uint32_t n, uint32_t *seq)
+{
+	struct ibv_wc wc;
+
+	for (uint32_t i = 0; i < n; i++, (*seq)++) {
+		CHECK(poll_one(l, &wc, 10000) == 1, "message %u not received", *seq);
+		CHECK(wc.status == IBV_WC_SUCCESS && srq_same(buf + (size_t)slot_len * wc.wr_id, wc.byte_len, 0, *seq),
+		      "message %u: status %d", *seq, wc.status);
+	}
+}
+
+/*
+ * The limit. Ten receives posted, the limit armed at 4: six messages taken leave four, no event; the seventh leaves
+ * three: one event, and the limit reads 0. Two more: no event. Armed again at 2 with one receive left: the next
+ * receive taken fires it. A limit beyond the queue's size, and a resize, are refused.
+ */
+static void sc_srq_limit_a(void)
+{
+	static const uint32_t counts[] = { 6, 1, 2, 1 };
+	srq_sender_steps(4, counts, 512);
+}
+
+static void sc_srq_limit_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_srq_attr a;
+	uint32_t seq = 0;
+
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 64);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 10; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	memset(&a, 0, sizeof(a));
+	a.srq_limit = 65;
+	CHECK(ibv_modify_srq(srq, &a, IBV_SRQ_LIMIT) == EINVAL, "a limit beyond the queue's size must be refused");
+	a.max_wr = 128;
+	CHECK(ibv_modify_srq(srq, &a, IBV_SRQ_MAX_WR) == EINVAL, "a resize must be refused");
+	a.srq_limit = 4;
+	CHECK(ibv_modify_srq(srq, &a, IBV_SRQ_LIMIT) == 0, "arm the limit");
+	CHECK(ibv_query_srq(srq, &a) == 0 && a.srq_limit == 4 && a.max_wr >= 64, "query: limit %u", a.srq_limit);
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("send-0", 1);
+	srq_take_n(&l, buf, 4096, 6, &seq);
+	nap_ms(20);
+	ev_collect(&h);
+	CHECK(__atomic_load_n(&g_ev_limit, __ATOMIC_RELAXED) == 0, "the limit fired with four receives left");
+	oob_put("send-1", 1);
+	srq_take_n(&l, buf, 4096, 1, &seq);
+	for (uint64_t t0 = now_ms(); __atomic_load_n(&g_ev_limit, __ATOMIC_RELAXED) < 1; nap_ms(1)) {
+		CHECK(now_ms() - t0 < 2000, "the limit did not fire with three receives left");
+		ev_collect(&h);
+	}
+	CHECK(ibv_query_srq(srq, &a) == 0 && a.srq_limit == 0, "after the event the limit reads %u, not 0", a.srq_limit);
+	oob_put("send-2", 1);
+	srq_take_n(&l, buf, 4096, 2, &seq);
+	a.srq_limit = 2;
+	CHECK(ibv_modify_srq(srq, &a, IBV_SRQ_LIMIT) == 0, "arm the limit again");
+	nap_ms(20);
+	ev_collect(&h);
+	CHECK(__atomic_load_n(&g_ev_limit, __ATOMIC_RELAXED) == 1, "the limit fired %u times, not once",
+	      __atomic_load_n(&g_ev_limit, __ATOMIC_RELAXED));
+	oob_put("send-3", 1);
+	srq_take_n(&l, buf, 4096, 1, &seq);
+	for (uint64_t t0 = now_ms(); __atomic_load_n(&g_ev_limit, __ATOMIC_RELAXED) < 2; nap_ms(1)) {
+		CHECK(now_ms() - t0 < 2000, "the limit armed below the count did not fire at the next receive taken");
+		ev_collect(&h);
+	}
+	CHECK(__atomic_load_n(&g_ev_other, __ATOMIC_RELAXED) == 0 && ev_lastwqe_all() == 0, "other events");
+	oob_put("b-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * The application moves one of three attached queue pairs to the error state: one LAST_WQE_REACHED for it, and no
+ * receive of the shared queue is flushed; the two others go on taking messages. Reset and moved to the error state
+ * again, it is said again.
+ */
+static void sc_srq_lastwqe_a(void)
+{
+	struct host h;
+	struct link l[3];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0);
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, 3, cq, 5, 1000, 4);
+	oob_put("a-first", 1);
+	oob_get("b-erred", 20000);
+	srq_send_all(&h, l, 1, cq, 5, 1000, 4);         /* queue pair 0 again (the one moved to error is 1) */
+	oob_get("b-done", 30000);
+	for (int k = 0; k < 3; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void sc_srq_lastwqe_b(void)
+{
+	struct host h;
+	struct link l[3];
+	struct ibv_cq *cq;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr;
+
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 64);
+	CHECK((cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0)) != NULL, "create_cq");
+	uint8_t *buf = page_alloc(40 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 40 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 40; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 1, cq, srq, 4, 0);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_recv_all(l, 3, &cq, 1, srq, mr, buf, 4096, 5);
+	oob_get("a-first", 20000);
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_ERR;
+	CHECK(ibv_modify_qp(l[1].qp, &attr, IBV_QP_STATE) == 0, "to the error state");
+	CHECK(ev_wait_lastwqe(&h, NULL, l[1].qp->qp_num, 1, 2000), "no LAST_WQE_REACHED for the queue pair moved to the "
+	      "error state");
+	oob_put("b-erred", 1);
+	for (uint32_t got = 0; got < 5; got++) {       /* (numbered from 0 again: the sender's second call) */
+		CHECK(poll_one(&l[0], &wc, 10000) == 1, "queue pair 0's message %u", got);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.qp_num == l[0].qp->qp_num &&
+		      srq_same(buf + 4096 * wc.wr_id, wc.byte_len, 0, got), "queue pair 0's message %u: status %d", got,
+		      wc.status);
+		CHECK(srq_post(srq, mr, buf + 4096 * wc.wr_id, 4096, wc.wr_id) == 0, "post_srq_recv");
+	}
+	CHECK(poll_one(&l[0], &wc, 200) == 0, "a completion after the traffic (wr_id %llu, status %d): no receive of the "
+	      "shared queue may be flushed", (unsigned long long)wc.wr_id, wc.status);
+	/* verbs has no way from RESET to the error state but through INIT (the kernel's table refuses RESET to ERR) */
+	attr.qp_state = IBV_QPS_RESET;
+	CHECK(ibv_modify_qp(l[1].qp, &attr, IBV_QP_STATE) == 0, "reset");
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(l[1].qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
+	      "INIT after the reset");
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_ERR;
+	CHECK(ibv_modify_qp(l[1].qp, &attr, IBV_QP_STATE) == 0, "to the error state again");
+	CHECK(ev_wait_lastwqe(&h, NULL, l[1].qp->qp_num, 2, 2000), "no second LAST_WQE_REACHED after a reset");
+	nap_ms(20);
+	ev_collect(&h);
+	CHECK(ev_lastwqe(l[1].qp->qp_num) == 2 && ev_lastwqe_all() == 2 && !__atomic_load_n(&g_ev_other, __ATOMIC_RELAXED) &&
+	      !__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED),
+	      "LAST_WQE_REACHED: %u for that queue pair, %u in all", ev_lastwqe(l[1].qp->qp_num), ev_lastwqe_all());
+	oob_put("b-done", 1);
+	for (int k = 0; k < 3; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * rv-srq-drain-lastwqe (the review of 6c51239e, 2026-12-01): a queue pair attached to a shared receive queue has a
+ * message that arrived whole in its ring and not taken; the application moves it to the error state. InfiniBand had
+ * completed that message at its arrival, and IBV_EVENT_QP_LAST_WQE_REACHED comes after every completion of the queue
+ * pair (a consumer, UCX's rc_verbs, destroys the queue pair on that event). Here the drain completes it at a poll after
+ * the move, while the event is said at the move (qp_entered_error): the completion comes after the event, or, for a
+ * consumer that destroys on the event, never. Prints the order seen; fails when a completion of the queue pair comes
+ * after its LAST_WQE_REACHED.
+ */
+static void sl_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	link_create_on(&l, &h, 2, cq, NULL, 4, 4);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	fill(buf, 64, 3);
+	CHECK(post_send(&l, mr, buf, 64, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS, "the send: status %d", wc.status);
+	oob_put("sl-sent", 1);
+	oob_get("sl-done", 30000);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+static void sl_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr;
+
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 16);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	CHECK(srq && cq, "srq, cq");
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 4; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("sl-sent", 30000);
+	nap_ms(300);                                    /* the message in this end's ring; nothing polled */
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_ERR;
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE) == 0, "to the error state");
+	int after = 0, got = 0, ok = 0;
+	for (uint64_t end = now_ms() + 1000; now_ms() < end; nap_ms(1)) {
+		ev_collect(&h);
+		unsigned seen = ev_lastwqe(l.qp->qp_num);
+		int n = ibv_poll_cq(cq, 1, &wc);
+		if (n == 1 && wc.qp_num == l.qp->qp_num) {
+			got++;
+			ok += wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 && same(buf + 4096 * wc.wr_id, 64, 3);
+			after += seen > 0;
+		}
+	}
+	ev_collect(&h);
+	printf("  [rv-srq-drain-lastwqe] LAST_WQE_REACHED %u; completions of the queue pair %d (%d its message), %d of "
+	       "them after the event\n", ev_lastwqe(l.qp->qp_num), got, ok, after);
+	fflush(stdout);
+	oob_put("sl-done", 1);
+	CHECK(!after, "a completion of the queue pair after its LAST_WQE_REACHED");
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * A peer that destroys one of its three queue pairs, in order, in the middle of the traffic. At port 2 no receive of
+ * the shared queue is flushed, the other two queue pairs go on, the departed one fails and is said once
+ * (LAST_WQE_REACHED, for it alone), and nobody is stopped (nothing of port 2's was under way). Then a send on the
+ * departed queue pair: under the policy abort the process stops; under error, or with no policy, it is flushed (and
+ * the hook told once under error). Under either rule for a peer's orderly close (RDMANY_QUIET_CLOSE).
+ * RDMANY_TEST_SRQ_FLUSH_ON_CLOSE=1 must make it fail (srq-peer-leaves-flush-is-caught).
+ */
+static void sc_srq_leaves_a(void)
+{
+	struct host h;
+	struct link l[3];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0);
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, 3, cq, 10, 2000, 4);
+	oob_get("b-first", 20000);
+	CHECK(ibv_destroy_qp(l[0].qp) == 0, "destroy_qp 0");    /* in order: its close reaches port 2 */
+	oob_put("a-left", 1);
+	srq_send_all(&h, l + 1, 2, cq, 10, 2000, 4);            /* the two others go on */
+	if (policy_abort())
+		policy_wait_stopped(2, 20000);         /* port 2's send on the departed queue pair stops it */
+	else
+		oob_get("b-done", 30000);
+	for (int k = 1; k < 3; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void sc_srq_leaves_b(void)
+{
+	struct host h;
+	struct link l[3];
+	struct ibv_cq *cq;
+	struct ibv_wc wc;
+	uint32_t expect[3] = { 10, 10, 10 };
+
+	policy_install();
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 64);
+	CHECK((cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0)) != NULL, "create_cq");
+	uint8_t *buf = page_alloc(64 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 64 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 64; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 1, cq, srq, 4, 0);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_recv_all(l, 3, &cq, 1, srq, mr, buf, 4096, 10);
+	oob_put("b-first", 1);
+	oob_get("a-left", 20000);
+	/* the two others' twenty messages; no completion of any other kind, and none for the departed queue pair */
+	for (uint32_t got = 0; got < 20;) {
+		CHECK(poll_one(&l[1], &wc, 10000) == 1, "%u of 20 messages after the peer's departure", got);
+		int k = link_index(l, 3, wc.qp_num);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV && k >= 1,
+		      "after a peer's queue pair left: queue pair %d, wr_id %llu, status %d (no receive of the shared queue "
+		      "may be flushed)", k, (unsigned long long)wc.wr_id, wc.status);
+		CHECK(srq_same(buf + 4096 * wc.wr_id, wc.byte_len, (uint32_t)k - 1, expect[k] - 10), "payload");
+		expect[k]++;
+		got++;
+		CHECK(srq_post(srq, mr, buf + 4096 * wc.wr_id, 4096, wc.wr_id) == 0, "post_srq_recv");
+	}
+	CHECK(ev_wait_lastwqe(&h, cq, l[0].qp->qp_num, 1, 5000), "the departed queue pair did not fail (no LAST_WQE_REACHED)");
+	CHECK(poll_one(&l[1], &wc, 300) == 0, "a completion after the departure (queue pair %u, wr_id %llu, status %d): no "
+	      "receive of the shared queue may be flushed", wc.qp_num, (unsigned long long)wc.wr_id, wc.status);
+	ev_collect(&h);
+	CHECK(ev_lastwqe_all() == 1, "LAST_WQE_REACHED %u times (only the departed queue pair's, once)", ev_lastwqe_all());
+	CHECK(__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 0, "QP_FATAL for a peer's orderly close");
+	policy_told_check(0, 0);
+	/* a send on the departed queue pair: the policy's */
+	if (policy_abort())
+		policy_stop_expected();
+	CHECK(post_send(&l[0], mr, buf, 100, 99) == 0, "post_send on the departed queue pair");
+	CHECK(poll_one(&l[0], &wc, 5000) == 1 && wc.wr_id == 99 && wc.status == IBV_WC_WR_FLUSH_ERR,
+	      "the send on the departed queue pair (status %d)", wc.status);
+	CHECK(!policy_abort(), "the policy abort did not stop the process at a send toward a peer that closed in order");
+	policy_told_check(1, 0);
+	oob_put("b-done", 1);
+	for (int k = 0; k < 3; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * A peer sends two messages and closes in order. Port 2 has one receive posted: the first message takes it; the
+ * second lands on the next credit and waits, the shared queue empty, and the close behind it is not taken. A receive
+ * posted after the close takes it, whole; only then the queue pair fails (LAST_WQE_REACHED), with nothing flushed.
+ */
+static void sc_srq_closes_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < 2; i++) {
+		srq_fill(buf + 4096 * i, 700, 0, i);
+		CHECK(post_send(&l, mr, buf + 4096 * i, 700, i) == 0, "post_send");
+	}
+	for (uint32_t i = 0; i < 2; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u (status %d)", i, wc.status);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+	oob_put("a-closed", 1);
+}
+
+static void sc_srq_closes_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 8);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(srq_post(srq, mr, buf, 4096, 0) == 0, "post_srq_recv");
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && srq_same(buf, wc.byte_len, 0, 0),
+	      "first message (status %d)", wc.status);
+	oob_get("a-closed", 20000);
+	CHECK(poll_one(&l, &wc, 300) == 0, "a completion with the shared queue empty (wr_id %llu, status %d)",
+	      (unsigned long long)wc.wr_id, wc.status);
+	ev_collect(&h);
+	CHECK(ev_lastwqe_all() == 0, "the queue pair failed with a message of its peer still to take");
+	CHECK(srq_post(srq, mr, buf + 4096, 4096, 1) == 0, "post_srq_recv after the peer's close");
+	CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 &&
+	      srq_same(buf + 4096, wc.byte_len, 0, 1), "the message that came before the close (status %d)", wc.status);
+	CHECK(ev_wait_lastwqe(&h, cq, l.qp->qp_num, 1, 5000), "the queue pair did not fail after the close");
+	CHECK(__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 0, "QP_FATAL for a peer's orderly close");
+	policy_told_check(0, 0);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * A peer killed (no close) with three queue pairs toward port 2's shared queue: all three fail, each said once, and
+ * no receive of the shared queue is flushed. No policy, or the policy error (abort would stop the process at the
+ * loss of the link, the existing rule).
+ */
+static void sc_srq_killed_a(void)
+{
+	struct host h;
+	struct link l[3];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0);
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, 3, cq, 5, 1000, 4);
+	oob_get("b-first", 20000);
+	nap_ms(20);
+	_exit(0);                               /* no close: as a process that dies */
+}
+
+static void sc_srq_killed_b(void)
+{
+	struct host h;
+	struct link l[3];
+	struct ibv_cq *cq;
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 64);
+	CHECK((cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0)) != NULL, "create_cq");
+	uint8_t *buf = page_alloc(32 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 32 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 32; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	for (int k = 0; k < 3; k++)
+		link_create_on(&l[k], &h, 1, cq, srq, 4, 0);
+	for (int k = 0; k < 3; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_recv_all(l, 3, &cq, 1, srq, mr, buf, 4096, 5);
+	oob_put("b-first", 1);
+	for (int k = 0; k < 3; k++)
+		CHECK(ev_wait_lastwqe(&h, cq, l[k].qp->qp_num, 1, 15000), "queue pair %d did not fail after its peer was "
+		      "killed", k);
+	/* a peer lost: each queue pair's affiliated error, before its LAST_WQE_REACHED */
+	CHECK(ev_wait_fatal(&h, 3, 5000) && __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 3, "QP_FATAL %u times for "
+	      "three queue pairs whose peer was killed", __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED));
+	CHECK(poll_one(&l[0], &wc, 200) == 0, "a completion after the peer was killed (wr_id %llu, status %d): no "
+	      "receive of the shared queue may be flushed", (unsigned long long)wc.wr_id, wc.status);
+	for (int k = 0; k < 3; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * Lengths. Receives of 4096 bytes: a message of 8000 is refused at the sender (remote invalid request) and takes the
+ * shared queue's head at the receiver with a local length error. Then three receives of 4096 and one of 512: four
+ * messages of 2000 fill the first three; the fourth fits its credit (the largest receive posted) but not the receive
+ * it takes: a local length error at the receiver, a success at the sender (the engine's rule for any receive).
+ */
+static void sc_srq_len_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 4, 64);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("b-ready", 20000);
+	CHECK(post_send(&l, mr, buf, 8000, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_REM_INV_REQ_ERR, "a message larger than the peer's "
+	      "credit: status %d", wc.status);
+	oob_get("b-ready-2", 20000);
+	for (uint32_t i = 0; i < 4; i++) {
+		srq_fill(buf, 2000, 0, i);
+		CHECK(post_send(&l, mr, buf, 2000, 10 + i) == 0, "post_send");
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", i, wc.status);
+	}
+	oob_get("b-done", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_srq_len_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 16);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(8 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(srq_post(srq, mr, buf, 4096, 0) == 0, "post_srq_recv");
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("b-ready", 1);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_LOC_LEN_ERR && wc.wr_id == 0 && wc.byte_len == 8000,
+	      "a message larger than its credit: wr_id %llu, status %d, %u bytes", (unsigned long long)wc.wr_id, wc.status,
+	      wc.byte_len);
+	for (uint32_t i = 1; i <= 3; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	CHECK(srq_post(srq, mr, buf + 4096 * 4, 512, 4) == 0, "post_srq_recv");
+	oob_put("b-ready-2", 1);
+	for (uint32_t i = 1; i <= 3; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i &&
+		      srq_same(buf + 4096 * i, 2000, 0, i - 1), "message %u: status %d", i, wc.status);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_LOC_LEN_ERR && wc.wr_id == 4, "a message longer than "
+	      "the receive it takes: wr_id %llu, status %d", (unsigned long long)wc.wr_id, wc.status);
+	oob_put("b-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* What is refused, in one process: sizes at creation, a full queue, a bad key, a chain whose second request is bad
+ * (the first is queued), a receive posted to an attached queue pair, the destruction of a queue in use, a resize. */
+static void sc_srq_refusals(void)
+{
+	struct host h;
+	struct ibv_device_attr da;
+	struct ibv_srq_init_attr init;
+	struct ibv_srq_attr a;
+	struct ibv_sge sge[2];
+	struct ibv_recv_wr wr[2], *bad;
+
+	host_open(&h);
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	CHECK(da.max_srq == 1024 && da.max_srq_wr == 4096 && da.max_srq_sge >= 1, "max_srq %d, max_srq_wr %d, "
+	      "max_srq_sge %d", da.max_srq, da.max_srq_wr, da.max_srq_sge);
+	memset(&init, 0, sizeof(init));
+	init.attr.max_wr = 0;
+	init.attr.max_sge = 1;
+	CHECK(ibv_create_srq(h.pd, &init) == NULL, "max_wr 0 must be refused");
+	init.attr.max_wr = (uint32_t)da.max_srq_wr + 1;
+	CHECK(ibv_create_srq(h.pd, &init) == NULL, "max_wr beyond max_srq_wr must be refused");
+	init.attr.max_wr = 4;
+	init.attr.max_sge = (uint32_t)da.max_srq_sge + 1;
+	CHECK(ibv_create_srq(h.pd, &init) == NULL, "max_sge beyond max_srq_sge must be refused");
+	struct ibv_srq *srq = srq_make(&h, 4);
+	CHECK(ibv_query_srq(srq, &a) == 0 && a.max_wr >= 4 && a.max_sge >= 1 && a.srq_limit == 0, "query");
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	memset(sge, 0, sizeof(sge));
+	memset(wr, 0, sizeof(wr));
+	sge[0] = (struct ibv_sge){ .addr = (uintptr_t)buf, .length = 4096, .lkey = mr->lkey };
+	sge[1] = (struct ibv_sge){ .addr = (uintptr_t)buf, .length = 4096, .lkey = mr->lkey + 1000 };
+	wr[0] = (struct ibv_recv_wr){ .wr_id = 1, .next = &wr[1], .sg_list = &sge[0], .num_sge = 1 };
+	wr[1] = (struct ibv_recv_wr){ .wr_id = 2, .sg_list = &sge[1], .num_sge = 1 };
+	bad = NULL;
+	CHECK(ibv_post_srq_recv(srq, &wr[0], &bad) == EINVAL && bad == &wr[1], "a bad key must be refused at the post, "
+	      "the first request of the chain queued");
+	uint32_t n = 1;
+	while (srq_post(srq, mr, buf, 4096, 10 + n) == 0)
+		CHECK(++n <= a.max_wr, "more receives queued than the queue holds");
+	CHECK(n == a.max_wr, "%u receives queued, the queue holds %u", n, a.max_wr);
+	bad = NULL;
+	wr[0].next = NULL;
+	CHECK(ibv_post_srq_recv(srq, &wr[0], &bad) == ENOMEM && bad == &wr[0], "a full queue: ENOMEM and bad_wr");
+	memset(&a, 0, sizeof(a));
+	a.max_wr = 8;
+	CHECK(ibv_modify_srq(srq, &a, IBV_SRQ_MAX_WR) == EINVAL, "a resize must be refused");
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	struct link l;
+	link_create_on(&l, &h, 2, cq, srq, 4, 0);
+	bad = NULL;
+	CHECK(ibv_post_recv(l.qp, &wr[0], &bad) == EINVAL && bad == &wr[0], "a receive posted to a queue pair attached to "
+	      "a shared receive queue must be refused");
+	CHECK(ibv_destroy_srq(srq) == EBUSY, "a shared receive queue in use must not be destroyed");
+	CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0, "destroy_srq");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* srq-prot-recv-noflag (protection review, L4, for shared receive queues): a receive whose entry lies in a region
+ * registered without IBV_ACCESS_LOCAL_WRITE (no flag at all, or remote read alone) is refused at ibv_post_srq_recv
+ * (EINVAL, bad_wr naming it) and nothing of it, or after it, is queued: the queue's room shows it. A second entry in
+ * such a region is refused too; receives in a region with local write are taken. One process. */
+static void sc_srq_prot_recv_noflag(void)
+{
+	struct host h;
+	struct ibv_srq_init_attr init;
+	struct ibv_sge sg[2];
+	struct ibv_recv_wr w0, w1, *bad;
+	const char *what[2] = { "a region with no access flag", "a region with remote read alone" };
+
+	host_open(&h);
+	uint8_t *buf = page_alloc(3 * 4096);
+	struct ibv_mr *no[2];
+	no[0] = ibv_reg_mr(h.pd, buf, 4096, 0);
+	no[1] = ibv_reg_mr(h.pd, buf + 4096, 4096, IBV_ACCESS_REMOTE_READ);
+	struct ibv_mr *rw = ibv_reg_mr(h.pd, buf + 2 * 4096, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(no[0] && no[1] && rw, "reg_mr: %s", strerror(errno));
+	memset(&init, 0, sizeof(init));
+	init.attr.max_wr = 2;
+	init.attr.max_sge = 2;
+	struct ibv_srq *srq = ibv_create_srq(h.pd, &init);
+	CHECK(srq && init.attr.max_wr == 2, "create_srq: %s, max_wr %u", srq ? "made" : strerror(errno), init.attr.max_wr);
+	for (int c = 0; c < 2; c++) {
+		uint8_t *nb = c ? buf + 4096 : buf;
+		/* alone */
+		sg[0] = (struct ibv_sge){ .addr = (uintptr_t)nb, .length = 256, .lkey = no[c]->lkey };
+		w0 = (struct ibv_recv_wr){ .wr_id = 1, .sg_list = sg, .num_sge = 1 };
+		bad = NULL;
+		int rc = ibv_post_srq_recv(srq, &w0, &bad);
+		CHECK(rc == EINVAL && bad == &w0, "a shared receive in %s was %s (%d)", what[c],
+		      rc ? "refused, but not as it should be" : "taken", rc);
+		/* as the second entry of a receive whose first is in a region with local write */
+		sg[0] = (struct ibv_sge){ .addr = (uintptr_t)(buf + 2 * 4096), .length = 256, .lkey = rw->lkey };
+		sg[1] = (struct ibv_sge){ .addr = (uintptr_t)nb, .length = 256, .lkey = no[c]->lkey };
+		w0.num_sge = 2;
+		bad = NULL;
+		rc = ibv_post_srq_recv(srq, &w0, &bad);
+		CHECK(rc == EINVAL && bad == &w0, "a shared receive whose second entry lies in %s was %s (%d)", what[c],
+		      rc ? "refused, but not as it should be" : "taken", rc);
+	}
+	/* a chain: a good receive, then one in a region without local write: the first is queued, the second and what
+	 * follows are not. The queue holds two: one more good receive fits, and then nothing */
+	struct ibv_sge good = { .addr = (uintptr_t)(buf + 2 * 4096), .length = 256, .lkey = rw->lkey };
+	sg[0] = (struct ibv_sge){ .addr = (uintptr_t)buf, .length = 256, .lkey = no[0]->lkey };
+	struct ibv_recv_wr w2 = { .wr_id = 3, .sg_list = &good, .num_sge = 1 };
+	w1 = (struct ibv_recv_wr){ .wr_id = 2, .next = &w2, .sg_list = sg, .num_sge = 1 };
+	w0 = (struct ibv_recv_wr){ .wr_id = 1, .next = &w1, .sg_list = &good, .num_sge = 1 };
+	bad = NULL;
+	CHECK(ibv_post_srq_recv(srq, &w0, &bad) == EINVAL && bad == &w1, "a chain whose second receive lies in a region "
+	      "without local write: EINVAL with bad_wr naming it expected");
+	w2.next = NULL;
+	bad = NULL;
+	CHECK(ibv_post_srq_recv(srq, &w2, &bad) == 0, "after the refused chain, room for one more receive: refused (%s)",
+	      strerror(errno));
+	bad = NULL;
+	CHECK(ibv_post_srq_recv(srq, &w2, &bad) == ENOMEM && bad == &w2, "the queue of two holds the chain's first receive "
+	      "and one more: a third must find it full (the refused receive or the one after it was queued)");
+	CHECK(ibv_destroy_srq(srq) == 0, "destroy_srq");
+	ibv_dereg_mr(no[0]);
+	ibv_dereg_mr(no[1]);
+	ibv_dereg_mr(rw);
+	free(buf);
+	host_close(&h);
+}
+
+/* srq-prot-recv-dereg (protection review, N3, for shared receive queues): a receive of a shared queue dies with its
+ * region. The receiver posts three receives to its queue, the first and the third in a region it then deregisters
+ * (the memory stays allocated, filled with a canary), the second in a live one; a reliable and an unreliable queue
+ * pair are attached. The sender's messages take them in order: the reliable queue pair's takes the first and
+ * completes IBV_WC_LOC_PROT_ERR, that queue pair goes to the error state; the unreliable one's first message takes
+ * the live receive and arrives whole, its second takes the third receive and fails as the first did. Nothing is
+ * written into the deregistered memory, each failed queue pair says LAST_WQE_REACHED once and no affiliated error
+ * (the application's own doing, as its own move to the error state is), no policy is told at either end, and the
+ * sender's sends complete with success (its messages reached the peer, which failed them locally). */
+static void sc_srq_prot_recv_dereg_a(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr: %s", strerror(errno));
+	for (int i = 0; i < 2; i++) {
+		g_qp_type = i ? IBV_QPT_UC : IBV_QPT_RC;
+		link_create(&l[i], &h, 2, 4, 4, 16);
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	}
+	oob_get("srd-ready", 30000);
+	const int qp_of[3] = { 0, 1, 1 };
+	for (int m = 0; m < 3; m++) {
+		fill(buf, 64, 5 + m);
+		CHECK(post_send(&l[qp_of[m]], mr, buf, 64, 10 + m) == 0, "post_send %d", m);
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l[qp_of[m]], &wc, 30000) == 1 && wc.wr_id == (uint64_t)(10 + m) && wc.status == IBV_WC_SUCCESS,
+		      "message %d, toward a receive its peer %s: status %d (%s)", m, m == 1 ? "kept" : "deregistered",
+		      wc.status, ibv_wc_status_str(wc.status));
+		char key[16];
+		snprintf(key, sizeof(key), "srd-%d", m);
+		oob_get(key, 30000);            /* the receiver saw it: the next message takes the next receive */
+	}
+	oob_get("srd-end", 30000);
+	policy_told_check(0, 0);
+	for (int i = 0; i < 2; i++)
+		link_destroy(&l[i]);
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_srq_prot_recv_dereg_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	ev_install(&h);
+	struct ibv_srq *srq = srq_make(&h, 8);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	CHECK(cq, "create_cq");
+	uint8_t *dbuf = page_alloc(8192), *abuf = page_alloc(4096);
+	struct ibv_mr *dmr = ibv_reg_mr(h.pd, dbuf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *amr = ibv_reg_mr(h.pd, abuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(dmr && amr, "reg_mr: %s", strerror(errno));
+	CHECK(srq_post(srq, dmr, dbuf + 8, 256, 100) == 0 && srq_post(srq, amr, abuf, 256, 101) == 0 &&
+	      srq_post(srq, dmr, dbuf + 4096, 256, 102) == 0, "post_srq_recv");
+	for (int i = 0; i < 2; i++) {
+		g_qp_type = i ? IBV_QPT_UC : IBV_QPT_RC;
+		link_create_on(&l[i], &h, 1, cq, srq, 4, 0);
+	}
+	CHECK(ibv_dereg_mr(dmr) == 0, "dereg_mr");
+	fill(dbuf, 8192, 99);
+	for (int i = 0; i < 2; i++) {
+		g_qp_type = i ? IBV_QPT_UC : IBV_QPT_RC;
+		CHECK(link_connect(&l[i], i) == 0, "connect %d", i);
+	}
+	oob_put("srd-ready", 1);
+	const int qp_of[3] = { 0, 1, 1 };
+	for (int m = 0; m < 3; m++) {
+		struct link *q = &l[qp_of[m]];
+		memset(&wc, 0, sizeof(wc));
+		int n = poll_one(q, &wc, 30000);
+		if (m == 1)
+			CHECK(n == 1 && wc.wr_id == 101 && wc.status == IBV_WC_SUCCESS && wc.qp_num == q->qp->qp_num &&
+			      wc.byte_len == 64 && same(abuf, 64, 6), "the message into the live receive: wr_id %llu, status %d "
+			      "(%s), %u bytes", (unsigned long long)wc.wr_id, wc.status, ibv_wc_status_str(wc.status), wc.byte_len);
+		else
+			CHECK(n == 1 && wc.wr_id == (uint64_t)(100 + m) && wc.status == IBV_WC_LOC_PROT_ERR &&
+			      wc.qp_num == q->qp->qp_num, "message %d into a shared receive whose region was deregistered: wr_id "
+			      "%llu, status %d (%s), IBV_WC_LOC_PROT_ERR expected", m, (unsigned long long)wc.wr_id, wc.status,
+			      ibv_wc_status_str(wc.status));
+		if (m != 1)
+			CHECK(q->qp->state == IBV_QPS_ERR, "the %s queue pair is not in the error state after its receive failed",
+			      qp_of[m] ? "unreliable" : "reliable");
+		char key[16];
+		snprintf(key, sizeof(key), "srd-%d", m);
+		oob_put(key, 1);
+	}
+	nap_ms(100);
+	CHECK(same(dbuf, 8192, 99), "a message landed in memory deregistered under a shared receive");
+	for (int i = 0; i < 2; i++)
+		CHECK(ev_wait_lastwqe(&h, NULL, l[i].qp->qp_num, 1, 5000) && ev_lastwqe(l[i].qp->qp_num) == 1,
+		      "queue pair %d: LAST_WQE_REACHED %u times, once expected", i, ev_lastwqe(l[i].qp->qp_num));
+	ev_collect(&h);
+	CHECK(__atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED) == 0 && __atomic_load_n(&g_ev_other, __ATOMIC_RELAXED) == 0,
+	      "an affiliated error, or another event, for a receive the application's deregistration failed (%u, %u)",
+	      __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED), __atomic_load_n(&g_ev_other, __ATOMIC_RELAXED));
+	policy_told_check(0, 0);
+	oob_put("srd-end", 1);
+	CHECK(ibv_destroy_qp(l[0].qp) == 0 && ibv_destroy_qp(l[1].qp) == 0 && ibv_destroy_srq(srq) == 0 &&
+	      ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(amr);
+	free(dbuf);
+	free(abuf);
+	host_close(&h);
+}
+
+/* srq-prot-recv-dereg-alias (N7, for shared receive queues): a receive of a shared queue dies with the region its key
+ * names, not with every region over its memory. Regions 1 and 2 cover the same buffer; the receiver posts a receive
+ * with region 2's key, then one with region 1's, and deregisters region 1. The sender's first message takes the first
+ * receive and arrives whole, in the memory region 2 still covers (as on InfiniBand: a registration cache registers the
+ * same memory more than once); its second takes the receive of region 1's key and completes IBV_WC_LOC_PROT_ERR, with
+ * nothing of it stored; that queue pair goes to the error state. No policy is told at either end. */
+static void sc_srq_prot_recv_alias_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr: %s", strerror(errno));
+	g_qp_type = IBV_QPT_RC;
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("sra-ready", 30000);
+	for (int m = 0; m < 2; m++) {
+		fill(buf, 64, 31 + m);
+		CHECK(post_send(&l, mr, buf, 64, 10 + m) == 0, "post_send %d", m);
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == (uint64_t)(10 + m) && wc.status == IBV_WC_SUCCESS,
+		      "message %d: status %d (%s)", m, wc.status, ibv_wc_status_str(wc.status));
+	}
+	oob_get("sra-end", 30000);
+	policy_told_check(0, 0);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_srq_prot_recv_alias_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	policy_install();
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 8);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	CHECK(cq, "create_cq");
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr1 = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *mr2 = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr1 && mr2 && mr1->lkey != mr2->lkey, "two regions over one buffer: %s", strerror(errno));
+	fill(buf, 4096, 98);
+	fill(buf + 4096, 4096, 99);             /* the canary under the receive of region 1's key */
+	CHECK(srq_post(srq, mr2, buf + 8, 256, 100) == 0 && srq_post(srq, mr1, buf + 4096, 256, 101) == 0, "post_srq_recv");
+	g_qp_type = IBV_QPT_RC;
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(ibv_dereg_mr(mr1) == 0, "dereg_mr of region 1");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("sra-ready", 1);
+	memset(&wc, 0, sizeof(wc));
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 100 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 64 &&
+	      same(buf + 8, 64, 31), "the receive posted with region 2's key, region 1 over the same memory deregistered: "
+	      "wr_id %llu, status %d (%s), %u bytes (success with its data expected)", (unsigned long long)wc.wr_id, wc.status,
+	      ibv_wc_status_str(wc.status), wc.byte_len);
+	memset(&wc, 0, sizeof(wc));
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 101 && wc.status == IBV_WC_LOC_PROT_ERR, "the receive posted with "
+	      "region 1's key: wr_id %llu, status %d (%s), IBV_WC_LOC_PROT_ERR expected", (unsigned long long)wc.wr_id,
+	      wc.status, ibv_wc_status_str(wc.status));
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair is not in the error state after its receive failed");
+	nap_ms(100);
+	CHECK(same(buf + 4096, 4096, 99), "a message landed under the receive of the deregistered region's key");
+	policy_told_check(0, 0);
+	oob_put("sra-end", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr2);
+	free(buf);
+	host_close(&h);
+}
+
+/*
+ * Fairness when receives are scarce: four queue pairs send as fast as they can, the shared queue holds two receives
+ * and gets one back per message taken. By the time half the messages are in, every queue pair has had at least a
+ * quarter of its share.
+ */
+#define FAIR_QPS 4
+#define FAIR_MSGS 400
+static void sc_srq_fair_a(void)
+{
+	struct host h;
+	struct link l[FAIR_QPS];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0);
+	for (int k = 0; k < FAIR_QPS; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < FAIR_QPS; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, FAIR_QPS, cq, FAIR_MSGS, 64, 8);
+	oob_get("b-done", 30000);
+	for (int k = 0; k < FAIR_QPS; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void sc_srq_fair_b(void)
+{
+	struct host h;
+	struct link l[FAIR_QPS];
+	struct ibv_wc wc;
+	uint32_t got[FAIR_QPS] = { 0 }, total = 0;
+
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 8);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 2; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * i, 4096, i) == 0, "post_srq_recv");
+	for (int k = 0; k < FAIR_QPS; k++)
+		link_create_on(&l[k], &h, 1, cq, srq, 4, 0);
+	for (int k = 0; k < FAIR_QPS; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	for (uint64_t t0 = now_ms(); total < FAIR_QPS * FAIR_MSGS;) {
+		CHECK(now_ms() - t0 < 60000, "%u messages in 60 s", total);
+		if (poll_one(&l[0], &wc, 50) != 1)
+			continue;
+		int k = link_index(l, FAIR_QPS, wc.qp_num);
+		CHECK(k >= 0 && wc.status == IBV_WC_SUCCESS && srq_same(buf + 4096 * wc.wr_id, wc.byte_len, (uint32_t)k, got[k]),
+		      "queue pair %d, message %u: status %d", k, k >= 0 ? got[k] : 0, wc.status);
+		got[k]++;
+		total++;
+		CHECK(srq_post(srq, mr, buf + 4096 * wc.wr_id, 4096, wc.wr_id) == 0, "post_srq_recv");
+		if (total == FAIR_QPS * FAIR_MSGS / 2)
+			for (int j = 0; j < FAIR_QPS; j++)
+				CHECK(got[j] >= FAIR_MSGS / 2 / 4, "at half the traffic queue pair %d had %u messages of %u "
+				      "(%u %u %u %u)", j, got[j], FAIR_MSGS / 2, got[0], got[1], got[2], got[3]);
+	}
+	oob_put("b-done", 1);
+	for (int k = 0; k < FAIR_QPS; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* Large messages through the arena: receives of 512 KiB, messages of every size up to that, payload checked. The
+ * credits of one queue pair do not all fit the arena at once; those that do not are offered as extents free up. */
+#define LARGE_SLOT (512u * 1024u)
+static void sc_srq_large_a(void)
+{
+	struct host h;
+	struct link l;
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	link_create_on(&l, &h, 2, cq, NULL, 8, 4);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	srq_send_all(&h, &l, 1, cq, 60, LARGE_SLOT, 4);
+	oob_get("b-done", 30000);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	host_close(&h);
+}
+
+static void sc_srq_large_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_cq *cq;
+
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 16);
+	CHECK((cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0)) != NULL, "create_cq");
+	uint8_t *buf = page_alloc(8 * (size_t)LARGE_SLOT);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8 * (size_t)LARGE_SLOT, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 8; i++)
+		CHECK(srq_post(srq, mr, buf + (size_t)LARGE_SLOT * i, LARGE_SLOT, i) == 0, "post_srq_recv");
+	link_create_on(&l, &h, 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	srq_recv_all(&l, 1, &cq, 1, srq, mr, buf, LARGE_SLOT, 60);
+	oob_put("b-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* A queue pair attached to a shared receive queue and a plain one toward the same peer, both carrying traffic at
+ * once: the plain one keeps its own receives (direct placement, eager credits where on), both deliver all. */
+static void sc_srq_mixed_a(void)
+{
+	struct host h;
+	struct link l[2];
+
+	host_open(&h);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 256, NULL, NULL, 0);
+	for (int k = 0; k < 2; k++)
+		link_create_on(&l[k], &h, 2, cq, NULL, 16, 4);
+	for (int k = 0; k < 2; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	srq_send_all(&h, l, 2, cq, 600, 65536, 8);
+	oob_get("b-done", 30000);
+	for (int k = 0; k < 2; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_cq(cq) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void sc_srq_mixed_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_cq *cq;
+	struct ibv_wc wc;
+	const uint32_t slots = 16, slot_len = 65536;
+	uint32_t expect[2] = { 0, 0 };
+
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 32);
+	CHECK((cq = ibv_create_cq(h.ctx, 128, NULL, NULL, 0)) != NULL, "create_cq");
+	/* the shared queue's slots, then the plain queue pair's */
+	uint8_t *buf = page_alloc(2 * (size_t)slots * slot_len);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * (size_t)slots * slot_len, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < slots; i++)
+		CHECK(srq_post(srq, mr, buf + (size_t)slot_len * i, slot_len, i) == 0, "post_srq_recv");
+	link_create_on(&l[0], &h, 1, cq, srq, 4, 0);
+	link_create_on(&l[1], &h, 1, cq, NULL, 4, (int)slots);
+	for (uint32_t i = 0; i < slots; i++)
+		CHECK(post_recv(&l[1], mr, buf + (size_t)slot_len * (slots + i), slot_len, slots + i) == 0, "post_recv");
+	for (int k = 0; k < 2; k++)
+		CHECK(link_connect(&l[k], k) == 0, "connect %d", k);
+	for (uint64_t t0 = now_ms(); expect[0] + expect[1] < 1200;) {
+		CHECK(now_ms() - t0 < 60000, "%u + %u messages in 60 s", expect[0], expect[1]);
+		if (poll_one(&l[0], &wc, 50) != 1)
+			continue;
+		int k = link_index(l, 2, wc.qp_num);
+		CHECK(k >= 0 && wc.status == IBV_WC_SUCCESS, "queue pair %d: status %d", k, wc.status);
+		CHECK((k == 0) == (wc.wr_id < slots), "queue pair %d took receive %llu", k, (unsigned long long)wc.wr_id);
+		CHECK(srq_same(buf + (size_t)slot_len * wc.wr_id, wc.byte_len, (uint32_t)k, expect[k]), "queue pair %d, "
+		      "message %u: payload", k, expect[k]);
+		expect[k]++;
+		if (k == 0)
+			CHECK(srq_post(srq, mr, buf + (size_t)slot_len * wc.wr_id, slot_len, wc.wr_id) == 0, "post_srq_recv");
+		else
+			CHECK(post_recv(&l[1], mr, buf + (size_t)slot_len * wc.wr_id, slot_len, wc.wr_id) == 0, "post_recv");
+	}
+	oob_put("b-done", 1);
+	for (int k = 0; k < 2; k++)
+		CHECK(ibv_destroy_qp(l[k].qp) == 0, "destroy_qp");
+	CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * The end of rdma-core's ibv_srq_pingpong: both ends on a shared receive queue with many receives posted, a reliable
+ * queue pair, round trips; the end that finishes first destroys its queue pair and closes. The other must see its
+ * last send complete with success and then nothing at all (no receive of its shared queue flushed), and is not
+ * stopped under the policy abort. Under the quiet rule (the scenario sets RDMANY_QUIET_CLOSE=1), as the provider's
+ * default.
+ */
+#define PP_ROUNDS 200
+static void srq_pp_side(int first)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t rounds = 0, rx_left = 20, sent = 0, sdone = 0;
+
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	struct ibv_srq *srq = srq_make(&h, 32);
+	struct ibv_cq *cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+	uint8_t *buf = page_alloc(21 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 21 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 20; i++)
+		CHECK(srq_post(srq, mr, buf + 4096 * (i + 1), 4096, i + 1) == 0, "post_srq_recv");
+	link_create_on(&l, &h, first ? 2 : 1, cq, srq, 4, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (first) {
+		CHECK(post_send(&l, mr, buf, 64, 0) == 0, "post_send");
+		sent++;
+	}
+	while (rounds < PP_ROUNDS) {
+		CHECK(poll_one(&l, &wc, 10000) == 1, "round %u: no completion", rounds);
+		CHECK(wc.status == IBV_WC_SUCCESS, "round %u: wr_id %llu, status %d", rounds, (unsigned long long)wc.wr_id,
+		      wc.status);
+		if (wc.opcode != IBV_WC_RECV) {
+			sdone++;
+			continue;
+		}
+		rounds++;
+		if (--rx_left <= 1) {           /* reposted when one is left, as the example does */
+			for (uint32_t i = 0; i < 19; i++)
+				CHECK(srq_post(srq, mr, buf + 4096 * (i + 1), 4096, i + 1) == 0, "post_srq_recv");
+			rx_left += 19;
+		}
+		if (first && rounds == PP_ROUNDS)
+			break;
+		CHECK(post_send(&l, mr, buf, 64, rounds) == 0, "post_send");
+		sent++;
+	}
+	/* the sends' completions still to come, the last one's included: each a success (on the first end the peer took
+	 * its last message before its own last reply came back) */
+	while (sdone < sent) {
+		CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND, "send %u of %u "
+		      "(status %d)", sdone, sent, wc.status);
+		sdone++;
+	}
+	if (first) {
+		CHECK(ibv_destroy_qp(l.qp) == 0, "destroy_qp");
+		CHECK(ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+		ibv_dereg_mr(mr);
+		host_close(&h);
+		oob_put("first-gone", 1);
+		return;
+	}
+	/* the second end: then nothing */
+	oob_get("first-gone", 20000);
+	CHECK(poll_one(&l, &wc, 300) == 0, "a completion after the peer left (wr_id %llu, status %d)",
+	      (unsigned long long)wc.wr_id, wc.status);
+	policy_told_check(0, 0);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_srq(srq) == 0 && ibv_destroy_cq(cq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_srq_pp_a(void) { srq_pp_side(1); }
+static void sc_srq_pp_b(void) { srq_pp_side(0); }
+
+/* The receiver with RDMANY_SRQ=0: its library implements no shared receive queue (srq-off-is-caught must fail). */
+static void sc_srq_off_b(void)
+{
+	setenv("RDMANY_SRQ", "0", 1);
+	srq_many_b(IBV_QPT_UC);
+}
+
+/* ---- the extended queue pair (qpex-*: ibv_create_qp_ex and ibv_wr_*, the engine's design notes, section 27) -------- */
+
+/* A queue pair made by ibv_create_qp_ex with the send operations `ops` (0: no ibv_qp_ex asked for), on a queue of its
+ * own; INIT. Its struct ibv_qp_ex, or NULL. */
+static struct ibv_qp_ex *qrdmany_create(struct link *l, struct host *h, uint32_t peer, int sq, int rq, uint64_t ops)
+{
+	struct ibv_qp_init_attr_ex init;
+	struct ibv_qp_attr attr;
+
+	l->h = h;
+	l->peer = peer;
+	l->cq = ibv_create_cq(h->ctx, 256, NULL, NULL, 0);
+	CHECK(l->cq != NULL, "create_cq");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = l->cq;
+	init.recv_cq = l->cq;
+	init.cap.max_send_wr = (uint32_t)sq;
+	init.cap.max_recv_wr = (uint32_t)rq;
+	init.cap.max_send_sge = 2;
+	init.cap.max_recv_sge = 2;
+	init.qp_type = g_qp_type;
+	init.comp_mask = IBV_QP_INIT_ATTR_PD | (ops ? IBV_QP_INIT_ATTR_SEND_OPS_FLAGS : 0);
+	init.pd = h->pd;
+	init.send_ops_flags = ops;
+	l->qp = ibv_create_qp_ex(h->ctx, &init);
+	CHECK(l->qp != NULL, "create_qp_ex: %s", strerror(errno));
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	return ibv_qp_to_qp_ex(l->qp);
+}
+
+/* One message of `len` bytes numbered `n`, in its own region: through a scatter entry, a list of two, inline data in
+ * one buffer, or a list of two inline buffers (by n % 4; inline forms only up to 256 bytes). */
+static void qrdmany_build(struct ibv_qp_ex *qx, struct ibv_mr *mr, uint8_t *buf, uint32_t len, uint32_t n)
+{
+	uint32_t half = len / 2;
+
+	fill(buf, len, n);
+	qx->wr_id = n;
+	qx->wr_flags = IBV_SEND_SIGNALED;
+	ibv_wr_send(qx);
+	switch (len <= 256 ? n % 4 : n % 2) {
+	case 0:
+		ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)buf, len);
+		break;
+	case 1: {
+		struct ibv_sge sl[2] = { { .addr = (uintptr_t)buf, .length = half, .lkey = mr->lkey },
+					 { .addr = (uintptr_t)buf + half, .length = len - half, .lkey = mr->lkey } };
+		ibv_wr_set_sge_list(qx, 2, sl);
+		break;
+	}
+	case 2:
+		ibv_wr_set_inline_data(qx, buf, len);
+		break;
+	default: {
+		struct ibv_data_buf dl[2] = { { .addr = buf, .length = half }, { .addr = buf + half, .length = len - half } };
+		ibv_wr_set_inline_data_list(qx, 2, dl);
+		break;
+	}
+	}
+}
+
+/*
+ * A ping-pong through ibv_wr_* (both ends' queue pairs made by ibv_create_qp_ex with IBV_QP_EX_WITH_SEND): one message
+ * per region, of every form (a scatter entry, a list, inline data, an inline list), sizes up to 4 KiB; then port 1
+ * sends batches of four per region, port 2 checking every message's order and payload.
+ */
+#define QRDMANY_ROUNDS 300
+static void qrdmany_pp(int first, enum ibv_qp_type type)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t seed = 5, sent = 0, got = 0;
+
+	g_qp_type = type;
+	host_open(&h);
+	struct ibv_qp_ex *qx = qrdmany_create(&l, &h, first ? 2 : 1, 16, 32, IBV_QP_EX_WITH_SEND);
+	CHECK(qx != NULL && qx->wr_send && qx->wr_start && qx->wr_complete && qx->wr_abort, "no ibv_qp_ex");
+	uint8_t *buf = page_alloc(48 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 48 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 32; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * (16 + i), 4096, 1000 + i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t r = 0; r < QRDMANY_ROUNDS; r++) {
+		uint32_t len = 1 + lcg(&seed) % 4096;   /* the same sizes at both ends */
+
+		if (first == (r % 2 == 0)) {
+			ibv_wr_start(qx);
+			qrdmany_build(qx, mr, buf + 4096 * (r % 16), len, r);
+			CHECK(ibv_wr_complete(qx) == 0, "round %u: wr_complete", r);
+			sent++;
+		} else {
+			for (;;) {
+				CHECK(poll_one(&l, &wc, 10000) == 1, "round %u: nothing received", r);
+				CHECK(wc.status == IBV_WC_SUCCESS, "round %u: wr_id %llu, status %d", r,
+				      (unsigned long long)wc.wr_id, wc.status);
+				if (wc.opcode == IBV_WC_RECV)
+					break;
+				got++;          /* a send's completion */
+			}
+			CHECK(wc.byte_len == len && same(buf + 4096 * (16 + (wc.wr_id - 1000)), len, r), "round %u: payload "
+			      "(%u bytes, %u expected)", r, wc.byte_len, len);
+			CHECK(post_recv(&l, mr, buf + 4096 * (16 + (wc.wr_id - 1000)), 4096, wc.wr_id) == 0, "post_recv");
+		}
+	}
+	/* batches of four: port 1 sends, port 2 checks */
+	if (first) {
+		for (uint32_t b = 0; b < 50; b++) {
+			ibv_wr_start(qx);
+			for (uint32_t k = 0; k < 4; k++)
+				qrdmany_build(qx, mr, buf + 4096 * ((4 * b + k) % 16), 64 + 33 * k, 10000 + 4 * b + k);
+			CHECK(ibv_wr_complete(qx) == 0, "batch %u: wr_complete", b);
+			sent += 4;
+			while (sent - got > 12) {
+				CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_SEND,
+				      "batch %u: a send's completion (status %d)", b, wc.status);
+				got++;
+			}
+		}
+		while (got < sent) {
+			CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "a send's completion (status %d)",
+			      wc.status);
+			got++;
+		}
+		oob_get("pp-batches-in", 20000);
+	} else {
+		for (uint32_t m = 0; m < 200; m++) {
+			do
+				CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "batch message %u (status %d)",
+				      m, wc.status);
+			while (wc.opcode != IBV_WC_RECV);
+			CHECK(wc.byte_len == 64 + 33 * (m % 4) && same(buf + 4096 * (16 + (wc.wr_id - 1000)), wc.byte_len, 10000 + m),
+			      "batch message %u: order or payload", m);
+			CHECK(post_recv(&l, mr, buf + 4096 * (16 + (wc.wr_id - 1000)), 4096, wc.wr_id) == 0, "post_recv");
+		}
+		oob_put("pp-batches-in", 1);
+	}
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_qrdmany_pp_a(void) { qrdmany_pp(1, IBV_QPT_UC); }
+static void sc_qrdmany_pp_b(void) { qrdmany_pp(0, IBV_QPT_UC); }
+static void sc_qrdmany_pp_rc_a(void) { qrdmany_pp(1, IBV_QPT_RC); }
+static void sc_qrdmany_pp_rc_b(void) { qrdmany_pp(0, IBV_QPT_RC); }
+
+/* The receiver of the fault scenarios: receives posted, then the messages port 1 says are coming, in order. */
+static void qrdmany_expect(struct link *l, struct ibv_mr *mr, uint8_t *buf, const uint32_t *ids, int n, const char *what)
+{
+	struct ibv_wc wc;
+
+	for (int i = 0; i < n; i++) {
+		CHECK(poll_one(l, &wc, 10000) == 1, "%s: message %u not received", what, ids[i]);
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV && same(buf + 4096 * (wc.wr_id - 1000), 100,
+		      ids[i]), "%s: expected message %u (status %d; a request of a batch that failed was posted?)", what,
+		      ids[i], wc.status);
+		CHECK(post_recv(l, mr, buf + 4096 * (wc.wr_id - 1000), 4096, wc.wr_id) == 0, "post_recv");
+	}
+}
+
+/*
+ * Faults. Each failed region must post nothing: port 2 then receives exactly the messages of the regions that
+ * succeeded, in order (the next good message right after the last good one). A batch whose third request names a bad
+ * key (EINVAL); a region aborted; a batch longer than the send queue (ENOMEM); a setter with no request (EINVAL);
+ * inline data longer than 256 bytes (EINVAL); a scatter list longer than max_send_sge (EINVAL). Creation refused for
+ * an operation not carried (RDMA Write) and an unknown comp_mask bit; ibv_qp_to_qp_ex of a queue pair made without
+ * send operations answers NULL. RDMANY_TEST_QRDMANY_PARTIAL=1 must make it fail (qpex-partial-is-caught).
+ */
+static void sc_qrdmany_faults_a(void)
+{
+	struct host h;
+	struct link l, plain;
+	struct ibv_wc wc;
+	struct ibv_qp_init_attr_ex ex;
+	uint32_t sent = 0, got = 0;
+
+	host_open(&h);
+	memset(&ex, 0, sizeof(ex));
+	plain.cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);
+	ex.send_cq = ex.recv_cq = plain.cq;
+	ex.cap.max_send_wr = ex.cap.max_recv_wr = 4;
+	ex.cap.max_send_sge = ex.cap.max_recv_sge = 1;
+	ex.qp_type = IBV_QPT_UC;
+	ex.pd = h.pd;
+	ex.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
+	ex.send_ops_flags = IBV_QP_EX_WITH_SEND | IBV_QP_EX_WITH_BIND_MW;
+	errno = 0;
+	CHECK(ibv_create_qp_ex(h.ctx, &ex) == NULL && errno == EOPNOTSUPP, "an operation not carried must be refused at "
+	      "creation (errno %d)", errno);
+	/* the one-sided ones only where the device does them (a cable back end with them on: RDMANY_RMA) */
+	struct ibv_device_attr da;
+	CHECK(ibv_query_device(h.ctx, &da) == 0, "query_device");
+	ex.send_ops_flags = IBV_QP_EX_WITH_SEND | IBV_QP_EX_WITH_RDMA_WRITE;
+	errno = 0;
+	struct ibv_qp *w = ibv_create_qp_ex(h.ctx, &ex);
+	CHECK(da.max_qp_rd_atom ? w != NULL : w == NULL && errno == EOPNOTSUPP, "a queue pair asking for RDMA write on a "
+	      "device that %s does them: %s (errno %d)", da.max_qp_rd_atom ? "" : "never", w ? "made" : "refused", errno);
+	if (w)
+		CHECK(ibv_destroy_qp(w) == 0, "destroy");
+	/* a datagram queue pair gets no ibv_qp_ex yet (its sends do not go through the batch) */
+	ex.qp_type = IBV_QPT_UD;
+	ex.send_ops_flags = IBV_QP_EX_WITH_SEND;
+	errno = 0;
+	w = ibv_create_qp_ex(h.ctx, &ex);
+	CHECK(w == NULL && errno == EOPNOTSUPP, "a datagram queue pair with send operations: %s (errno %d), refused with "
+	      "EOPNOTSUPP expected", w ? "made" : "refused", errno);
+	if (w)
+		ibv_destroy_qp(w);
+	ex.qp_type = IBV_QPT_UC;
+	ex.send_ops_flags = IBV_QP_EX_WITH_SEND;
+	ex.comp_mask |= IBV_QP_INIT_ATTR_CREATE_FLAGS;
+	errno = 0;
+	CHECK(ibv_create_qp_ex(h.ctx, &ex) == NULL && errno == EOPNOTSUPP, "an unknown comp_mask bit must be refused (errno "
+	      "%d)", errno);
+	ex.comp_mask = IBV_QP_INIT_ATTR_PD;     /* no send operations: a queue pair, and no ibv_qp_ex */
+	plain.qp = ibv_create_qp_ex(h.ctx, &ex);
+	CHECK(plain.qp != NULL && ibv_qp_to_qp_ex(plain.qp) == NULL, "a queue pair made without send operations has no "
+	      "ibv_qp_ex");
+	CHECK(ibv_destroy_qp(plain.qp) == 0 && ibv_destroy_cq(plain.cq) == 0, "destroy");
+
+	struct ibv_qp_ex *qx = qrdmany_create(&l, &h, 2, 8, 4, IBV_QP_EX_WITH_SEND);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < 16; i++)
+		fill(buf + 4096 * i, 100, i);
+#define QX_SEND(i, key) do { qx->wr_id = (i); qx->wr_flags = IBV_SEND_SIGNALED; ibv_wr_send(qx); \
+		ibv_wr_set_sge(qx, (key), (uintptr_t)(buf + 4096 * (i)), 100); } while (0)
+	/* a good batch of two: 0, 1 */
+	ibv_wr_start(qx);
+	QX_SEND(0, mr->lkey);
+	QX_SEND(1, mr->lkey);
+	CHECK(ibv_wr_complete(qx) == 0, "a good batch");
+	sent += 2;
+	/* a bad key in the third request: nothing of 2, 3, 4, 5 */
+	ibv_wr_start(qx);
+	QX_SEND(2, mr->lkey);
+	QX_SEND(3, mr->lkey);
+	QX_SEND(4, mr->lkey + 1000);
+	QX_SEND(5, mr->lkey);
+	CHECK(ibv_wr_complete(qx) == EINVAL, "a batch with a bad key must fail as a whole with EINVAL");
+	/* aborted: nothing of 6 */
+	ibv_wr_start(qx);
+	QX_SEND(6, mr->lkey);
+	ibv_wr_abort(qx);
+	/* nine requests for a send queue of eight: nothing */
+	ibv_wr_start(qx);
+	for (uint32_t i = 0; i < 9; i++)
+		QX_SEND(7, mr->lkey);
+	CHECK(ibv_wr_complete(qx) == ENOMEM, "a batch longer than the send queue must fail with ENOMEM");
+	/* a setter with no request; inline data too long; too many entries */
+	ibv_wr_start(qx);
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)buf, 100);
+	CHECK(ibv_wr_complete(qx) == EINVAL, "a setter with no request");
+	ibv_wr_start(qx);
+	qx->wr_id = 8;
+	ibv_wr_send(qx);
+	ibv_wr_set_inline_data(qx, buf, 257);
+	CHECK(ibv_wr_complete(qx) == EINVAL, "inline data longer than 256 bytes");
+	ibv_wr_start(qx);
+	{
+		struct ibv_sge sl[3] = { { (uintptr_t)buf, 10, mr->lkey }, { (uintptr_t)buf, 10, mr->lkey },
+					 { (uintptr_t)buf, 10, mr->lkey } };
+		qx->wr_id = 9;
+		ibv_wr_send(qx);
+		ibv_wr_set_sge_list(qx, 3, sl);
+	}
+	CHECK(ibv_wr_complete(qx) == EINVAL, "a scatter list longer than max_send_sge");
+	/* and the next good batch: 10, 11 */
+	ibv_wr_start(qx);
+	QX_SEND(10, mr->lkey);
+	QX_SEND(11, mr->lkey);
+	CHECK(ibv_wr_complete(qx) == 0, "the good batch after the faults");
+	sent += 2;
+#undef QX_SEND
+	while (got < sent) {
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send completions: %u of %u (status %d)",
+		      got, sent, wc.status);
+		got++;
+	}
+	oob_get("faults-checked", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_qrdmany_faults_b(void)
+{
+	static const uint32_t ids[] = { 0, 1, 10, 11 };
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 16, 64);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < 16; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * i, 4096, 1000 + i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	qrdmany_expect(&l, mr, buf, ids, 4, "after the faults");
+	CHECK(poll_one(&l, &wc, 200) == 0, "a message more than the good regions sent (wr_id %llu)",
+	      (unsigned long long)wc.wr_id);
+	oob_put("faults-checked", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/*
+ * The one way a batch stops part-way: inline data that must wait behind a send keeps a copy, and with no memory for it
+ * the batch stops there with ENOMEM, the requests before it posted (RDMANY_TEST_INLINE_NOMEM_AT=3: the third such
+ * copy fails; a test build's switch). Port 2 has no receive posted at first, so the first send waits (its copy is the
+ * first); a batch of four inline requests behind it: the first is copied and queued, the second's copy fails. Then port 2 posts its receives:
+ * it gets the first send and the batch's first request, nothing more.
+ */
+static void sc_qrdmany_nomem_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	/* the first copy is the first send's, the second the batch's first request's, the third fails */
+	setenv("RDMANY_TEST_INLINE_NOMEM_AT", "3", 1);
+	host_open(&h);
+	struct ibv_qp_ex *qx = qrdmany_create(&l, &h, 2, 8, 4, IBV_QP_EX_WITH_SEND);
+	uint8_t *buf = page_alloc(8 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < 8; i++)
+		fill(buf + 4096 * i, 100, i);
+	ibv_wr_start(qx);
+	qx->wr_id = 0;
+	qx->wr_flags = IBV_SEND_SIGNALED;
+	ibv_wr_send(qx);
+	ibv_wr_set_inline_data(qx, buf, 100);
+	CHECK(ibv_wr_complete(qx) == 0, "the first send");      /* waits for the peer's receive: copied */
+	ibv_wr_start(qx);
+	for (uint32_t i = 1; i <= 4; i++) {
+		qx->wr_id = i;
+		ibv_wr_send(qx);
+		ibv_wr_set_inline_data(qx, buf + 4096 * i, 100);
+	}
+	CHECK(ibv_wr_complete(qx) == ENOMEM, "the batch whose second inline copy found no memory must stop with ENOMEM");
+	oob_put("batch-stopped", 1);
+	for (uint32_t i = 0; i < 2; i++)
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u (status %d)", i,
+		      wc.status);
+	oob_get("nomem-checked", 20000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_qrdmany_nomem_b(void)
+{
+	static const uint32_t ids[] = { 0, 1 };
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 16, 64);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("batch-stopped", 20000);
+	for (uint32_t i = 0; i < 16; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * i, 4096, 1000 + i) == 0, "post_recv");
+	qrdmany_expect(&l, mr, buf, ids, 2, "a batch stopped part-way");
+	CHECK(poll_one(&l, &wc, 200) == 0, "a request after the one whose copy failed was posted (wr_id %llu)",
+	      (unsigned long long)wc.wr_id);
+	oob_put("nomem-checked", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+/* qpex-onesided: the one-sided builders (section 22's operations through ibv_wr_*). One batch on a reliable queue pair:
+ * a write, a write with immediate, a send with immediate, a read of what the write left, a fetch-and-add and a
+ * compare-and-swap on one word; each completes with its opcode, the read and the atomics bring back what they should,
+ * and the target finds its two receives (which it polls: a reliable send or write with immediate completes once its
+ * receive is taken) and its memory as ibv_post_send's requests leave them. On the cable back ends (the one-sided
+ * operations need one). */
+static void sc_qrdmany_onesided_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	const uint64_t ops = IBV_QP_EX_WITH_SEND | IBV_QP_EX_WITH_SEND_WITH_IMM | IBV_QP_EX_WITH_RDMA_WRITE |
+			     IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM | IBV_QP_EX_WITH_RDMA_READ | IBV_QP_EX_WITH_ATOMIC_CMP_AND_SWP |
+			     IBV_QP_EX_WITH_ATOMIC_FETCH_AND_ADD;
+	static const enum ibv_wc_opcode want[6] = { IBV_WC_RDMA_WRITE, IBV_WC_RDMA_WRITE, IBV_WC_SEND, IBV_WC_RDMA_READ,
+						    IBV_WC_FETCH_ADD, IBV_WC_COMP_SWAP };
+
+	g_qp_type = IBV_QPT_RC;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(4096);
+	uint64_t *res = (uint64_t *)(void *)(buf + 2048);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr, "reg_mr");
+	struct ibv_qp_ex *qx = qrdmany_create(&l, &h, 2, 16, 4, ops);
+	CHECK(qx != NULL, "ibv_qp_to_qp_ex");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("qx");
+	fill(buf, 64, 21);
+	fill(buf + 64, 32, 22);
+	fill(buf + 128, 16, 23);
+	memset(buf + 256, 0, 64);
+	res[0] = res[1] = 0x5A5A5A5A5A5A5A5Aull;
+	ibv_wr_start(qx);
+	qx->wr_flags = IBV_SEND_SIGNALED;
+	qx->wr_id = 0;
+	ibv_wr_rdma_write(qx, r.rkey, r.addr);
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)buf, 64);
+	qx->wr_id = 1;
+	ibv_wr_rdma_write_imm(qx, r.rkey, r.addr + 64, htonl(0x11223344));
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)(buf + 64), 32);
+	qx->wr_id = 2;
+	ibv_wr_send_imm(qx, htonl(0x55667788));
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)(buf + 128), 16);
+	qx->wr_id = 3;
+	ibv_wr_rdma_read(qx, r.rkey, r.addr);
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)(buf + 256), 64);
+	qx->wr_id = 4;
+	ibv_wr_atomic_fetch_add(qx, r.rkey, r.addr + 512, 5);
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)&res[0], 8);
+	qx->wr_id = 5;
+	ibv_wr_atomic_cmp_swp(qx, r.rkey, r.addr + 512, 1005, 7);
+	ibv_wr_set_sge(qx, mr->lkey, (uintptr_t)&res[1], 8);
+	CHECK(ibv_wr_complete(qx) == 0, "wr_complete of the one-sided batch");
+	for (uint64_t k = 0; k < 6; k++) {
+		memset(&wc, 0, sizeof(wc));
+		CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == k && wc.status == IBV_WC_SUCCESS && wc.opcode == want[k],
+		      "request %llu of the batch: wr_id %llu, status %d (%s), opcode %d (%d expected)", (unsigned long long)k,
+		      (unsigned long long)wc.wr_id, wc.status, ibv_wc_status_str(wc.status), wc.opcode, want[k]);
+	}
+	CHECK(same(buf + 256, 64, 21), "the read did not bring back what the write before it left");
+	CHECK(res[0] == 1000 && res[1] == 1005, "the fetch-and-add found %llu (1000), the compare-and-swap %llu (1005)",
+	      (unsigned long long)res[0], (unsigned long long)res[1]);
+	oob_put("qx-done", 1);
+	oob_get("qx-checked", 30000);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	free(buf);
+	host_close(&h);
+}
+
+static void sc_qrdmany_onesided_b(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *rbuf = page_alloc(4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rbuf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(rmr, "reg_mr");
+	CHECK(post_recv(&l, rmr, rbuf, 256, 100) == 0 && post_recv(&l, rmr, rbuf + 256, 256, 101) == 0, "post_recv");
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "qx");
+	((uint64_t *)(void *)(m.buf + 512))[0] = 1000;
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	memset(&wc, 0, sizeof(wc));
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 100 && wc.status == IBV_WC_SUCCESS &&
+	      wc.opcode == IBV_WC_RECV_RDMA_WITH_IMM && (wc.wc_flags & IBV_WC_WITH_IMM) && wc.imm_data == htonl(0x11223344) &&
+	      wc.byte_len == 32, "the write with immediate's receive: wr_id %llu, status %d, opcode %d, flags 0x%x, immediate "
+	      "0x%x, %u bytes", (unsigned long long)wc.wr_id, wc.status, wc.opcode, wc.wc_flags, ntohl(wc.imm_data),
+	      wc.byte_len);
+	memset(&wc, 0, sizeof(wc));
+	CHECK(poll_one(&l, &wc, 30000) == 1 && wc.wr_id == 101 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV &&
+	      (wc.wc_flags & IBV_WC_WITH_IMM) && wc.imm_data == htonl(0x55667788) && wc.byte_len == 16 &&
+	      same(rbuf + 256, 16, 23), "the send with immediate's receive: wr_id %llu, status %d, opcode %d, flags 0x%x, "
+	      "immediate 0x%x, %u bytes", (unsigned long long)wc.wr_id, wc.status, wc.opcode, wc.wc_flags, ntohl(wc.imm_data),
+	      wc.byte_len);
+	oob_get("qx-done", 60000);              /* the requester has every completion: the atomics are done */
+	CHECK(same(m.buf, 64, 21) && same(m.buf + 64, 32, 22), "the writes did not land whole");
+	CHECK(((uint64_t *)(void *)(m.buf + 512))[0] == 7, "the word the atomics worked on holds %llu (7)",
+	      (unsigned long long)((uint64_t *)(void *)(m.buf + 512))[0]);
+	oob_put("qx-checked", 1);
+	ibv_dereg_mr(m.mr);
+	ibv_dereg_mr(rmr);
+	link_destroy(&l);
+	free(m.buf);
+	free(rbuf);
+	host_close(&h);
+}
+
+/* ---- completion events: the link helper while a queue is armed, and commit at post (events-*) --------------------
+ *
+ * The engine's side of the provider's completion events (glue.h: rdmany_link_armed, rdmany_verbs_qp_commit_at_post), engine
+ * scenarios only: the provider keeps the armed count itself, and through it these names are not the program's. On a
+ * cable backend (a link helper runs).
+ */
+#ifndef main
+static uint64_t ev_naps(uint64_t *naps, uint64_t *naps_short)
+{
+	struct rdmany_helper_stats st;
+
+	rdmany_debug_helper_stats(&st, 1);
+	*naps = st.naps;
+	*naps_short = st.naps_short;
+	return st.naps_woken;
+}
+
+/* The helpers' counts since the last ev_naps (taken, not reset). */
+static void ev_look(struct rdmany_helper_stats *st)
+{
+	rdmany_debug_helper_stats(st, 0);
+}
+
+/* Wait until the helper has made a short nap (1 when it has, 0 after ms milliseconds). For a condition the code
+ * guarantees (an armed queue puts the helper in short naps at its next turn), not for a bound on when: on a loaded host
+ * the helper's next turn may be late. */
+static int ev_wait_short(int ms)
+{
+	struct rdmany_helper_stats st;
+
+	for (uint64_t end = now_ms() + (uint64_t)ms;; ) {
+		ev_look(&st);
+		if (st.naps_short >= 1)
+			return 1;
+		if (now_ms() >= end)
+			return 0;
+		for (int i = 0; i < 64; i++)
+			rdmany_arch_pause();
+	}
+}
+
+/* Nothing armed: the helper wakes at its period only (no short nap at all). Armed: its naps are short ones, never one
+ * of its period, once the arm has been seen. Disarmed: within the hold (RDMANY_LINK_EVENT_HOLD_MS, 1 s here unless the
+ * scenario's own setting says) the naps stay short; after it, back to the period, no short nap. What is asserted is
+ * what the code guarantees whatever the host's load (which kind of nap, never how many in a given time); the rate of
+ * short naps is printed as a figure. RDMANY_LINK_EVENT_US=0 must make it fail (events-short-naps-off-is-caught), and so
+ * must RDMANY_LINK_EVENT_HOLD_MS=0 (events-hold-off-is-caught). */
+static void sc_events_naps_a(void)
+{
+	struct host h;
+	struct link l;
+	struct rdmany_helper_stats st;
+	uint64_t naps, naps_short;
+
+	if (!getenv("RDMANY_LINK_EVENT_HOLD_MS"))
+		setenv("RDMANY_LINK_EVENT_HOLD_MS", "1000", 1);  /* a hold the test's own steps fit in, loaded or not */
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	nap_ms(50);
+	ev_naps(&naps, &naps_short);
+	nap_ms(300);
+	ev_naps(&naps, &naps_short);
+	CHECK(naps_short == 0 && naps <= 600, "nothing armed: %llu short naps (none expected), %llu naps of the period in "
+	      "300 ms", (unsigned long long)naps_short, (unsigned long long)naps);
+	__atomic_store_n(&rdmany_link_armed, 1, __ATOMIC_RELAXED);
+	CHECK(ev_wait_short(5000), "a queue armed: no short nap in 5 s");
+	ev_naps(&naps, &naps_short);            /* from here on the arm has been seen */
+	uint64_t t0 = now_ms();
+	nap_ms(300);
+	ev_naps(&naps, &naps_short);
+	uint64_t armed_ms = now_ms() - t0;
+	__atomic_store_n(&rdmany_link_armed, 0, __ATOMIC_RELAXED);
+	CHECK(naps == 0 && naps_short >= 1, "a queue armed: %llu naps of the period (none expected) and %llu short naps",
+	      (unsigned long long)naps, (unsigned long long)naps_short);
+	printf("  [port %u] armed: %llu short naps in %llu ms (RDMANY_LINK_EVENT_US 50 us: about %llu on a quiet host)\n",
+	       g_port, (unsigned long long)naps_short, (unsigned long long)armed_ms, (unsigned long long)armed_ms * 19);
+	nap_ms(300);                            /* within the hold */
+	ev_naps(&naps, &naps_short);
+	CHECK(naps == 0 && naps_short >= 1, "disarmed, within the hold: %llu naps of the period (none expected), %llu "
+	      "short naps", (unsigned long long)naps, (unsigned long long)naps_short);
+	/* the hold ends: wait until a nap of the period is seen (bounded: the hold is 1 s) */
+	for (uint64_t end = now_ms() + 10000;; nap_ms(10)) {
+		ev_look(&st);
+		if (st.naps >= 1)
+			break;
+		CHECK(now_ms() < end, "disarmed: no nap of the period 10 s after the arm went");
+	}
+	ev_naps(&naps, &naps_short);
+	nap_ms(300);
+	ev_naps(&naps, &naps_short);
+	CHECK(naps_short == 0 && naps <= 600, "after the hold: %llu short naps (none expected), %llu naps of the period "
+	      "in 300 ms", (unsigned long long)naps_short, (unsigned long long)naps);
+	oob_put("naps-done", 1);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_events_naps_b(void)
+{
+	struct host h;
+	struct link l;
+
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("naps-done", 60000);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+#if defined(__linux__)
+/* An arm cuts a nap of the period short (Linux; rdmany_link_arm). With RDMANY_LINK_EVENT_HOLD_MS=1 the helper is back in
+ * naps of its period (1 ms) a few milliseconds after the last disarm. Twenty times a queue is armed; each time the
+ * helper must reach its short naps (the code's guarantee, waited for: on a loaded host its turn may come late), and
+ * over the twenty at least one arm must have cut a nap of the period short (naps_woken: the futex wait ended by the
+ * arm, never by its time-out; a helper whose naps an arm cannot cut shows none). How soon, and how many of the twenty
+ * were cut short, are figures, printed: they depend on the host's load, not on the code. With the arm's wake taken
+ * away (RDMANY_TEST_NO_ARM_WAKE=1, the suite's build only) it must fail at that check
+ * (events-arm-wakes-off-is-caught). Not with RDMANY_LINK_EVENT_US=0: there is then no short nap to reach, and the
+ * scenario stops at its first check, which is events-short-naps-off-is-caught's. */
+static void sc_events_wake_a(void)
+{
+	struct host h;
+	struct link l;
+	struct rdmany_helper_stats st;
+	uint64_t naps, naps_short, lat[20];
+	int woken = 0;
+
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	nap_ms(50);
+	for (int i = 0; i < 20; i++) {
+		nap_ms(5);                      /* past the hold (1 ms), into a nap of the period */
+		ev_naps(&naps, &naps_short);
+		uint64_t t0 = now_ns_t();
+		rdmany_link_arm();
+		int reached = ev_wait_short(2000);
+		lat[i] = now_ns_t() - t0;
+		ev_look(&st);
+		rdmany_link_disarm();
+		CHECK(reached, "round %d: a queue armed and no short nap in 2 s", i);
+		woken += st.naps_woken >= 1;
+	}
+	CHECK(woken >= 1, "no arm of twenty cut the helper's nap of the period short (naps_woken 0 each time)");
+	for (int i = 1; i < 20; i++)            /* sorted, for the figures */
+		for (int j = i; j > 0 && lat[j] < lat[j - 1]; j--) {
+			uint64_t x = lat[j];
+			lat[j] = lat[j - 1];
+			lat[j - 1] = x;
+		}
+	printf("  [port %u] an arm cut a nap of the period short %d times of 20; from the arm to the first short nap: "
+	       "median %.0f us, longest %.0f us\n", g_port, woken, (double)lat[10] / 1e3, (double)lat[19] / 1e3);
+	oob_put("wake-done", 1);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_events_wake_b(void)
+{
+	struct host h;
+	struct link l;
+
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("wake-done", 60000);
+	link_destroy(&l);
+	host_close(&h);
+}
+#endif
+
+/* Has the peer's credit number seq for this end's queue pair of l reached this end's memory (its slot of the window's
+ * table)? A test's look at the transport's state, as win_credit takes it (engine scenarios only). */
+static int ev_credit_here(struct link *l, uint64_t seq)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	struct ibv_device_attr da;
+
+	if (rdmany_debug_qp_area(l->qp, &area, &len, &bus) != 0 || ibv_query_device(l->h->ctx, &da) != 0)
+		return 0;
+	uint32_t idx = l->qp->qp_num & (uint32_t)(da.max_qp + 2);
+	const uint8_t *slot = (const uint8_t *)area + RDMANY_TABLE + (size_t)idx * RDMANY_SLOT_SIZE;
+	if (__atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) != RDMANY_CH_OPEN ||
+	    __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_DST_QPN), __ATOMIC_RELAXED) != l->qp->qp_num)
+		return 0;
+	uint64_t v = __atomic_load_n((const uint64_t *)(const void *)(slot + RDMANY_CH_CRED + 8 * (seq % RDMANY_RING_LEN)),
+				     __ATOMIC_ACQUIRE);
+	return (v & RDMANY_CRED_VALID) && RDMANY_CRED_SEQ(v) == (seq & RDMANY_CRED_SEQ_MASK);
+}
+
+/* Is the peer's slot for this end's queue pair of l open in this end's memory (the peer bound and its slot came)? */
+static int ev_peer_slot_here(struct link *l)
+{
+	void *area = NULL;
+	size_t len = 0;
+	uint64_t bus = 0;
+	struct ibv_device_attr da;
+
+	if (rdmany_debug_qp_area(l->qp, &area, &len, &bus) != 0 || ibv_query_device(l->h->ctx, &da) != 0)
+		return 0;
+	uint32_t idx = l->qp->qp_num & (uint32_t)(da.max_qp + 2);
+	const uint8_t *slot = (const uint8_t *)area + RDMANY_TABLE + (size_t)idx * RDMANY_SLOT_SIZE;
+	return __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_STATE), __ATOMIC_ACQUIRE) == RDMANY_CH_OPEN &&
+	       __atomic_load_n((const uint32_t *)(const void *)(slot + RDMANY_CH_DST_QPN), __ATOMIC_RELAXED) == l->qp->qp_num;
+}
+
+/* Wait for an out-of-band key without any call into the library (1 when it came, 0 after ms milliseconds). */
+static int ev_oob_wait(const char *key, int ms)
+{
+	for (uint64_t end = now_ms() + (uint64_t)ms; !oob_exists(key); nap_ms(1))
+		if (now_ms() >= end)
+			return 0;
+	return 1;
+}
+
+/* Commit at post: port 1 runs with no helper thread (RDMANY_TB_HELPER_US=0), posts one send on a queue pair marked
+ * to commit at post, and then calls nothing until port 2 says it has the message: it must come. Without the mark
+ * (events-commit-off-is-caught: RDMANY_TEST_COMMIT_AT_POST=0, a setting of this program) the message waits for port
+ * 1's next call and the scenario fails.
+ * What the scenario waits for are conditions, not times (2026-12-01, after a run on a loaded Mac failed): port 1
+ * posts only once port 2's credit for the message is in its memory (else the send waits for a credit, which with no
+ * helper only this end's next call would apply; a real program's helper applies it and pushes the send), and it then
+ * waits, calling nothing, for port 2's word, up to 5 s (a failure detector: the message comes in microseconds). The
+ * keep-alive's time-out is set long at both ends: port 1 is silent on purpose, and on a routed link port 2 would
+ * otherwise take it for lost after a second and flush the receive. RDMANY_TEST_EVCOMMIT_PEER_NAP_MS delays port 2's
+ * first call after it is ready (events-commit-at-post-late-peer: the credit comes late, as on a loaded host).
+ * The echoed generation (transport.c, RDMANY_CH_ECHO_GEN): a channel is up only once its peer's slot echoes its own, and
+ * this end's slot leaves only at its own first call (no helper). The credit, written with the peer's slot at the
+ * peer's binding, can be here before the peer has seen this end's slot: posting then, the send could not leave (it
+ * waited for a call that never comes: 9 runs of 10 on sim). Port 1 also waits, calling nothing, for port 2's word
+ * that it has taken port 1's slot (its look, with its echo committed), and gives the echo's frames time to reach its
+ * link: its post itself then applies what arrived, takes the echo, comes up and commits the message. A post that did
+ * not look at a channel not yet up, or did not commit, fails here. The first message's departure when the echo comes
+ * after the post is events-first-message-late-echo's. */
+static void sc_events_commit_a(void)
+{
+	const char *v = getenv("RDMANY_TEST_COMMIT_AT_POST");
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	rdmany_verbs_qp_commit_at_post(l.qp, !(v && *v && !atoi(v)));
+	oob_get("b-ready", 20000);
+	for (uint64_t end = now_ms() + 20000; !ev_credit_here(&l, 1);) {
+		CHECK(ibv_poll_cq(l.cq, 1, &wc) == 0, "a completion before the send");    /* the set-up, the credit */
+		CHECK(now_ms() < end, "no credit from the peer in 20 s");
+	}
+	/* calls until port 2 has this end's slot (this end's slot leaves at one of its calls), then none. Port 2's
+	 * helper echoes the slot as it comes, so this end takes the echo either in one of these calls or, if it came
+	 * after them, in the post itself (chan_send's look: transport.c, chan_slow): either way the message must leave
+	 * at its post, with no later call */
+	for (uint64_t end = now_ms() + 20000; !oob_exists("b-saw"); nap_ms(1)) {
+		CHECK(ibv_poll_cq(l.cq, 1, &wc) == 0, "a completion before the send");
+		CHECK(now_ms() < end, "port 2 never saw this end's slot");
+	}
+	oob_put("a-quiet", 1);
+	CHECK(ev_oob_wait("b-took", 20000), "port 2 never took this end's slot");     /* no call meanwhile */
+	nap_ms(200);                            /* the echo's frames reach this end's link (no call: not applied yet) */
+	fill(buf, 500, 7);
+	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");
+	int got = ev_oob_wait("b-got", 5000);   /* no call into the library meanwhile */
+	oob_put("a-end", 1);
+	CHECK(got, "the message did not leave at its post (it waited for this end's next call)");
+	CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS, "the send's completion (status %d)", wc.status);
+	oob_put("a-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_events_commit_b(void)
+{
+	const char *nap = getenv("RDMANY_TEST_EVCOMMIT_PEER_NAP_MS");
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	int n = 0;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_put("b-ready", 1);
+	if (nap && *nap)
+		nap_ms(atol(nap));
+	/* port 1's slot here (its first call sent it), then a look that takes it (an echo, committed by the call) */
+	for (uint64_t end = now_ms() + 20000; !ev_peer_slot_here(&l); nap_ms(1))
+		CHECK(now_ms() < end, "port 1's slot never came");
+	oob_put("b-saw", 1);
+	oob_get("a-quiet", 20000);              /* port 1 calls nothing from here on */
+	CHECK(ibv_poll_cq(l.cq, 1, &wc) == 0, "a completion before the message"); /* the look that takes port 1's slot */
+	oob_put("b-took", 1);
+	/* polls until the message comes, or until port 1 stopped waiting for it */
+	for (uint64_t end = now_ms() + 60000; !(n = poll_one(&l, &wc, 50)) && !oob_exists("a-end");)
+		CHECK(now_ms() < end, "neither the message nor port 1's end in 60 s");
+	CHECK(n == 1 && wc.status == IBV_WC_SUCCESS && same(buf, 500, 7),
+	      "the message posted while its sender calls nothing (%s, status %d)", n ? "a completion" : "none",
+	      n ? (int)wc.status : -1);
+	oob_put("b-got", 1);
+	oob_get("a-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * events-first-message-late-echo: the first message after binding, posted before the peer has taken this end's slot,
+ * leaves once the peer's echo arrives, by the link's helper (verbs_front.c, verbs_pass: the queued-send pass and the g_unsettled
+ * walk bring the queue pair up and push the send queued meanwhile), the application calling nothing: a program that posts and then sleeps on its
+ * completion channel is never left with a message that waits for ever. Port 1 binds first and has a helper; port 2
+ * binds second and runs with no settle pass (the suite's build: RDMANY_TEST_NO_SETTLE_PASS=1), calling nothing, so
+ * that it takes port 1's slot only when told. Port 1 posts once port 2's credit is here, then calls nothing; port
+ * 2 then looks once and polls for the message. It must come within 2 s (in practice within a helper period).
+ * events-first-message-late-echo-off-is-caught: the same with no helper at all (RDMANY_TB_HELPER_US=0): port 1's
+ * post applies port 2's slot and credit, sends its own slot and commits, but the echo comes after it and nothing
+ * looks again (neither the queued-send pass nor the settle pass runs without the helper): the message never leaves,
+ * the scenario fails. With the helper, both passes run (verbs_front.c, verbs_pass: queued_progress, send_progress, the
+ * g_unsettled walk), so RDMANY_TEST_NO_SETTLE_PASS alone would not stop it.
+ */
+static void sc_events_late_echo_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char key[64];
+
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	key2(key, sizeof(key), "qpn", g_port, 2, 0);
+	oob_put(key, l.qp->qp_num);
+	key2(key, sizeof(key), "qpn", 2, g_port, 0);
+	uint32_t remote = oob_get(key, 20000);
+	rb_bind(&l, remote);                            /* first: port 2's page not known yet */
+	rdmany_verbs_qp_commit_at_post(l.qp, 1);
+	oob_put("le-a-bound", 1);
+	const char *hu = getenv("RDMANY_TB_HELPER_US");
+	if (hu && !strcmp(hu, "0"))
+		nap_ms(200);    /* the must-fail run: no helper applies the credit; the post's own look takes it */
+	else
+		for (uint64_t end = now_ms() + 20000; !ev_credit_here(&l, 1); nap_ms(1))  /* its helper applies it */
+			CHECK(now_ms() < end, "no credit from the peer in 20 s");
+	fill(buf, 500, 7);
+	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");       /* port 2 has not taken this end's slot */
+	oob_put("le-a-posted", 1);
+	int got = ev_oob_wait("le-b-got", 5000);        /* no call into the library meanwhile */
+	oob_put("le-a-end", 1);
+	CHECK(got, "the first message, posted before the peer's echo, did not leave once it came (nothing brought the "
+	      "queue pair up)");
+	CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS, "the send's completion (status %d)", wc.status);
+	oob_put("le-a-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_events_late_echo_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char key[64];
+	int n = 0;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	setenv("RDMANY_TEST_NO_SETTLE_PASS", "1", 1);  /* it looks only at its own calls */
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	key2(key, sizeof(key), "qpn", g_port, 1, 0);
+	oob_put(key, l.qp->qp_num);
+	key2(key, sizeof(key), "qpn", 1, g_port, 0);
+	uint32_t remote = oob_get(key, 20000);
+	oob_get("le-a-bound", 20000);
+	rb_bind(&l, remote);                            /* its slot and credit written: port 1's not here, nothing
+	                                                 * taken */
+	oob_get("le-a-posted", 20000);                  /* no call meanwhile (its helper sends what it stored) */
+	nap_ms(50);
+	uint64_t t0 = now_ns_t();
+	for (uint64_t end = now_ms() + 60000; !(n = poll_one(&l, &wc, 50)) && !oob_exists("le-a-end");)
+		CHECK(now_ms() < end, "neither the message nor port 1's end in 60 s");
+	CHECK(n == 1 && wc.status == IBV_WC_SUCCESS && same(buf, 500, 7),
+	      "the first message (%s, status %d)", n ? "a completion" : "none", n ? (int)wc.status : -1);
+	printf("  [port 2] the first message came %.1f ms after this end took port 1's slot\n",
+	       (double)(now_ns_t() - t0) / 1e6);
+	fflush(stdout);
+	oob_put("le-b-got", 1);
+	oob_get("le-a-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+#endif
+
+/* ---- stage R2: lost and damaged frames sent again ------------------------------------------- */
+
+/*
+ * The cable backend's stage R2 (backend_link.c, "Reliable link, stage R2"): between two ends that both announce it, a
+ * frame the link reports damaged, or one that never arrives, costs a resend instead of the link. The faults come
+ * from the simulated links (rdmany/link_fault.h): RDMANY_SIM_DAMAGE / RDMANY_SIM_DROP on the simulated cable,
+ * RDMANY_TB_EMU_DAMAGE / RDMANY_TB_EMU_DROP on the emulation of the Linux link; a side sets both, and the link in
+ * use reads its own. A message that carries the marker "#RDMANY-FAULT#<digit>" has exactly its frames hit, each
+ * time they are sent, up to the count given. These scenarios run only when named, on a cable backend.
+ */
+
+/* What this process's links counted of stage R2 since it started; 0 with nothing read in a build that cannot
+ * (inside the provider's wrapper, which does not export the engine's statistics). */
+#ifndef main
+static int r2_stats(struct rdmany_helper_stats *st)
+{
+	rdmany_debug_helper_stats(st, 0);
+	return 1;
+}
+#else
+/* (struct rdmany_helper_stats: rdmany/glue.h, included above for the datagrams' counts) */
+static int r2_stats(struct rdmany_helper_stats *st)
+{
+	memset(st, 0, sizeof(*st));
+	return 0;
+}
+#endif
+
+static void r2_faults(const char *what, const char *list)
+{
+	char sim[64], emu[64];
+
+	snprintf(sim, sizeof(sim), "RDMANY_SIM_%s", what);
+	snprintf(emu, sizeof(emu), "RDMANY_TB_EMU_%s", what);
+	setenv(sim, list, 1);
+	setenv(emu, list, 1);
+}
+
+/* The marker of fault list "mark<digit>", 16 bytes, at offset 64 of a message. */
+static void r2_mark(uint8_t *buf, unsigned digit)
+{
+	memcpy(buf + 64, "#RDMANY-FAULT#", 15);
+	buf[64 + 15] = (uint8_t)('0' + digit);
+}
+
+static int r2_marked(const uint8_t *buf, uint32_t len, uint32_t number, unsigned digit)
+{
+	uint8_t want[2048];
+
+	if (len > sizeof(want))
+		return 0;
+	fill(want, len, number);
+	r2_mark(want, digit);
+	return !memcmp(buf, want, len);
+}
+
+/* A reliable queue pair with retry count `retry` (0: the default, 7), its peer's link damaging every send of a
+ * message `m1` times (no more than the retry count: the message gets through) and of the next one `m2` times (more:
+ * the queue pair fails with "retry exceeded"). The link goes on all the while (RDMANY_LINK_R2_RETRIES=20 at both
+ * ends, above both counts): a second queue pair on it then carries a ping-pong. */
+static void r2_retry_a(unsigned retry, unsigned m1, unsigned m2)
+{
+	struct host h;
+	struct link l, l2;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_retry_cnt = retry;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "first message: status %d", wc.status);
+	uint64_t t0 = now_ms();
+	fill(buf, 1000, 2);
+	r2_mark(buf, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 2) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_SUCCESS,
+	      "a message damaged %u times, the retry count %u: status %d (it should have got through)", m1, retry ? retry : 7,
+	      wc.status);
+	printf("  [port %u] a message damaged %u times got through after %llu ms\n", g_port, m1, (unsigned long long)(now_ms() - t0));
+	fflush(stdout);
+	t0 = now_ms();
+	fill(buf, 1000, 3);
+	r2_mark(buf, 2);
+	CHECK(post_send(&l, mr, buf, 1000, 3) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.wr_id == 3 && wc.status == IBV_WC_RETRY_EXC_ERR,
+	      "a message damaged %u times, the retry count %u: status %d (retry exceeded expected)", m2, retry ? retry : 7,
+	      wc.status);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l.qp->state);
+	printf("  [port %u] a message damaged %u times failed the queue pair after %llu ms\n", g_port, m2,
+	       (unsigned long long)(now_ms() - t0));
+	fflush(stdout);
+	/* the link lives on: another queue pair on it */
+	g_retry_cnt = 7;
+	link_create(&l2, &h, 2, 8, 8, 64);
+	CHECK(post_recv(&l2, mr, buf + 4096, 4096, 50) == 0, "post_recv");
+	CHECK(link_connect(&l2, 1) == 0, "connect the second queue pair");
+	for (uint32_t i = 0; i < 20; i++) {
+		int got_send = 0, got_recv = 0;
+		fill(buf, 777, 100 + i);
+		CHECK(post_send(&l2, mr, buf, 777, i) == 0, "post_send");
+		while (!got_send || !got_recv) {
+			CHECK(poll_one(&l2, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "ping %u on the second queue pair: status %d",
+			      i, wc.status);
+			if (wc.opcode == IBV_WC_SEND) {
+				got_send = 1;
+			} else {
+				got_recv = 1;
+				CHECK(wc.byte_len == 777 && same(buf + 4096, 777, 200 + i), "pong %u", i);
+				CHECK(post_recv(&l2, mr, buf + 4096, 4096, 50) == 0, "post_recv");
+			}
+		}
+	}
+	if (r2_stats(&st))
+		CHECK(st.r2_rounds >= m1 + m2 && st.r2_resent >= m1 + m2, "%llu rounds, %llu frames sent again: at least %u expected",
+		      (unsigned long long)st.r2_rounds, (unsigned long long)st.r2_resent, m1 + m2);
+	oob_put("r2-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void r2_retry_b(unsigned m1, unsigned m2)
+{
+	struct host h;
+	struct link l, l2;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+	char list[64];
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	snprintf(list, sizeof(list), "mark1:%u,mark2:%u", m1, m2);
+	r2_faults("DAMAGE", list);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (uint32_t i = 0; i < 3; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * i, 4096, 1 + i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t i = 0; i < 3; i++) {
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 + i && wc.byte_len == 1000,
+		      "message %u: status %d", 1 + i, wc.status);
+		CHECK(i ? r2_marked(buf + 4096 * i, 1000, 1 + i, i) : same(buf, 1000, 1), "message %u: payload differs", 1 + i);
+	}
+	link_create(&l2, &h, 1, 8, 8, 64);
+	CHECK(post_recv(&l2, mr, buf, 4096, 60) == 0, "post_recv");
+	CHECK(link_connect(&l2, 1) == 0, "connect the second queue pair");
+	/* reliable: a pong's send completes once the peer took it, which may be after its next ping arrived here */
+	for (uint32_t pings = 0, pongs = 0; pings < 20 || pongs < 20;) {
+		CHECK(poll_one(&l2, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "second queue pair: status %d after %u pings, "
+		      "%u pongs", wc.status, pings, pongs);
+		if (wc.opcode != IBV_WC_RECV) {
+			pongs++;
+			continue;
+		}
+		CHECK(wc.byte_len == 777 && same(buf, 777, 100 + pings), "ping %u payload", pings);
+		CHECK(post_recv(&l2, mr, buf, 4096, 60) == 0, "post_recv");
+		fill(buf + 4096 * (2 + (pings & 1)), 777, 200 + pings);
+		CHECK(post_send(&l2, mr, buf + 4096 * (2 + (pings & 1)), 777, pings) == 0, "post_send");
+		pings++;
+	}
+	if (r2_stats(&st))
+		CHECK(st.r2_damaged >= m1 + m2 && st.r2_losses >= 2, "%llu frames came damaged, %llu losses: %u and 2 at least expected",
+		      (unsigned long long)st.r2_damaged, (unsigned long long)st.r2_losses, m1 + m2);
+	oob_get("r2-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_retry_a(void) { r2_retry_a(3, 3, 6); }
+static void sc_r2_retry_b(void) { r2_retry_b(3, 6); }
+static void sc_r2_retry_dflt_a(void) { r2_retry_a(0, 7, 9); }
+static void sc_r2_retry_dflt_b(void) { r2_retry_b(7, 9); }
+
+/*
+ * The same failure under the provider's policies (RDMANY_TEST_ON_LINK_LOSS stands for RDMANY_ON_LINK_LOSS, see "a
+ * peer lost in silence"; verbs_front.c, rc_retries_failed). The link is not lost, so no word of a lost link comes: the
+ * queue pair's own failure is the policy's (rdmany_qp_failed_hook), as a reliable message a peer that closed in order
+ * never took is (peer-closes-sent-not-taken). A reliable queue pair with retry count 3; its first message gets
+ * through, its second is damaged 6 times at the peer's link (RDMANY_LINK_R2_RETRIES=20 at both ends: the link goes on).
+ * Under abort the process stops when the queue pair fails, the hook told no wait. Under error, or with no policy,
+ * that send completes with "retry exceeded", the queue pair is in the error state, a later send of it is flushed,
+ * the hook is told once (never with no policy), and a second queue pair on the link carries a ping-pong.
+ */
+static void sc_r2_policy_a(void)
+{
+	struct host h;
+	struct link l, l2;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_retry_cnt = 3;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "first message: status %d", wc.status);
+	fill(buf, 1000, 2);
+	r2_mark(buf, 2);
+	if (policy_abort())
+		policy_stop_expected();                 /* the queue pair's failure must stop this process */
+	CHECK(post_send(&l, mr, buf, 1000, 2) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.wr_id == 2 && wc.status == IBV_WC_RETRY_EXC_ERR,
+	      "a message damaged 6 times, the retry count 3: status %d (retry exceeded expected)", wc.status);
+	CHECK(!policy_abort(), "the policy abort did not stop the process when a reliable message was lost beyond its retry "
+	      "count");
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l.qp->state);
+	CHECK(post_send(&l, mr, buf, 1000, 3) == 0, "post_send on the failed queue pair");
+	CHECK(poll_one(&l, &wc, 5000) == 1 && wc.wr_id == 3 && wc.status == IBV_WC_WR_FLUSH_ERR,
+	      "a send of the failed queue pair: status %d (flushed expected)", wc.status);
+	policy_told_check(1, 0);
+	/* the link lives on: another queue pair on it */
+	g_retry_cnt = 7;
+	link_create(&l2, &h, 2, 8, 8, 64);
+	CHECK(post_recv(&l2, mr, buf + 4096, 4096, 50) == 0, "post_recv");
+	CHECK(link_connect(&l2, 1) == 0, "connect the second queue pair");
+	for (uint32_t i = 0; i < 20; i++) {
+		int got_send = 0, got_recv = 0;
+		fill(buf, 777, 100 + i);
+		CHECK(post_send(&l2, mr, buf, 777, i) == 0, "post_send");
+		while (!got_send || !got_recv) {
+			CHECK(poll_one(&l2, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "ping %u on the second queue pair: status %d",
+			      i, wc.status);
+			if (wc.opcode == IBV_WC_SEND) {
+				got_send = 1;
+			} else {
+				got_recv = 1;
+				CHECK(wc.byte_len == 777 && same(buf + 4096, 777, 200 + i), "pong %u", i);
+				CHECK(post_recv(&l2, mr, buf + 4096, 4096, 50) == 0, "post_recv");
+			}
+		}
+	}
+	policy_told_check(1, 0);                        /* once for the first queue pair, and never for the second */
+	oob_put("r2-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_policy_b(void)
+{
+	struct host h;
+	struct link l, l2;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	r2_faults("DAMAGE", "mark2:6");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (uint32_t i = 0; i < 2; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * i, 4096, 1 + i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && wc.byte_len == 1000 &&
+	      same(buf, 1000, 1), "message 1: status %d", wc.status);
+	if (policy_abort()) {
+		/* the other end stops when its queue pair fails; this end's link toward it then learns that it is gone */
+		policy_wait_stopped(1, 20000);
+		policy_failed_check(1, 0);
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	/* the link went on sending the message once the other end's queue pair had failed: it arrives */
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 && wc.byte_len == 1000 &&
+	      r2_marked(buf + 4096, 1000, 2, 2), "message 2: status %d", wc.status);
+	link_create(&l2, &h, 1, 8, 8, 64);
+	CHECK(post_recv(&l2, mr, buf, 4096, 60) == 0, "post_recv");
+	CHECK(link_connect(&l2, 1) == 0, "connect the second queue pair");
+	for (uint32_t pings = 0, pongs = 0; pings < 20 || pongs < 20;) {
+		CHECK(poll_one(&l2, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS, "second queue pair: status %d after %u pings, "
+		      "%u pongs", wc.status, pings, pongs);
+		if (wc.opcode != IBV_WC_RECV) {
+			pongs++;
+			continue;
+		}
+		CHECK(wc.byte_len == 777 && same(buf, 777, 100 + pings), "ping %u payload", pings);
+		CHECK(post_recv(&l2, mr, buf, 4096, 60) == 0, "post_recv");
+		fill(buf + 4096 * (2 + (pings & 1)), 777, 200 + pings);
+		CHECK(post_send(&l2, mr, buf + 4096 * (2 + (pings & 1)), 777, pings) == 0, "post_send");
+		pings++;
+	}
+	oob_get("r2-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l2);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * Two reliable queue pairs on one link, losses on one's units only (verbs_front.c, rc_retries_over; backend_link.c, the units'
+ * owners). Queue pair A's second message is damaged 6 times at the peer's link, beyond A's retry count (3); right
+ * behind it, in units of their own, queue pair B (retry count 3 too) sends three messages, which wait behind A's unit
+ * until the link gets it through (RDMANY_LINK_R2_RETRIES=20 at both ends). A fails: a stop under abort; under error or
+ * with no policy its send completes with "retry exceeded" and the hook is told once. B never fails: its three messages
+ * and ten more arrive, its sends complete with success, and it stays ready to send. A count of losses kept for the
+ * whole link failed B as well.
+ */
+static void sc_r2_two_a(void)
+{
+	struct host h;
+	struct link la, lb;
+	struct ibv_wc wc;
+	unsigned a_done = 0, b_done = 0;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_retry_cnt = 3;
+	policy_install();
+	host_open(&h);
+	link_create(&la, &h, 2, 8, 8, 64);
+	link_create(&lb, &h, 2, 16, 16, 64);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&la, 0) == 0, "connect A");
+	CHECK(link_connect(&lb, 1) == 0, "connect B");
+	fill(buf + 4096, 1000, 100);
+	CHECK(post_send(&lb, mr, buf + 4096, 1000, 100) == 0, "post_send B");
+	CHECK(poll_one(&lb, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 100, "B's first: status %d", wc.status);
+	fill(buf, 1000, 1);
+	CHECK(post_send(&la, mr, buf, 1000, 1) == 0, "post_send A");
+	CHECK(poll_one(&la, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "A's first: status %d", wc.status);
+	fill(buf, 1000, 2);
+	r2_mark(buf, 5);
+	if (policy_abort())
+		policy_stop_expected();                 /* A's failure must stop this process */
+	CHECK(post_send(&la, mr, buf, 1000, 2) == 0, "post_send A");
+	CHECK(poll_one(&la, &wc, 5) == 0, "A's damaged message completed at once (status %d)", wc.status); /* a commit point */
+	for (uint32_t i = 0; i < 3; i++) {
+		fill(buf + 4096 * (2 + i), 1000, 101 + i);
+		CHECK(post_send(&lb, mr, buf + 4096 * (2 + i), 1000, 101 + i) == 0, "post_send B");
+	}
+	for (uint64_t t0 = now_ms(); a_done < 1 || b_done < 3;) {
+		CHECK(now_ms() - t0 < 15000, "A's damaged message %s, %u of B's three back", a_done ? "back" : "not back", b_done);
+		if (!a_done && poll_one(&la, &wc, 1) == 1) {
+			CHECK(wc.wr_id == 2 && wc.status == IBV_WC_RETRY_EXC_ERR, "A's message damaged 6 times, its retry count 3: "
+			      "wr_id %llu, status %d (retry exceeded expected)", (unsigned long long)wc.wr_id, wc.status);
+			a_done++;
+		}
+		if (b_done < 3 && poll_one(&lb, &wc, 1) == 1) {
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.wr_id == 101 + b_done, "B's message %u behind A's damaged one: wr_id "
+			      "%llu, status %d (B must not fail for A's losses)", b_done, (unsigned long long)wc.wr_id, wc.status);
+			b_done++;
+		}
+	}
+	CHECK(!policy_abort(), "the policy abort did not stop the process when queue pair A failed beyond its retry count");
+	CHECK(la.qp->state == IBV_QPS_ERR, "A must be in the error state (%d)", la.qp->state);
+	CHECK(lb.qp->state == IBV_QPS_RTS, "B must still be ready to send (%d)", lb.qp->state);
+	policy_told_check(1, 0);                        /* for A only */
+	for (uint32_t i = 0; i < 10; i++) {
+		fill(buf + 4096 * (5 + i), 1000, 110 + i);
+		CHECK(post_send(&lb, mr, buf + 4096 * (5 + i), 1000, 110 + i) == 0, "post_send B");
+		CHECK(poll_one(&lb, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 110 + i, "B's later message %u: "
+		      "status %d", i, wc.status);
+	}
+	policy_told_check(1, 0);
+	oob_get("r2-two-taken", 20000);                 /* the peer has everything: nothing of ours is under way */
+	oob_put("r2-two-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&lb);
+	link_destroy(&la);
+	host_close(&h);
+}
+
+static void sc_r2_two_b(void)
+{
+	struct host h;
+	struct link la, lb;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "20", 1);
+	r2_faults("DAMAGE", "mark5:6");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&la, &h, 1, 8, 8, 64);
+	link_create(&lb, &h, 1, 16, 16, 64);
+	uint8_t *buf = page_alloc(16 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(post_recv(&la, mr, buf, 4096, 1) == 0 && post_recv(&la, mr, buf + 4096, 4096, 2) == 0, "post_recv A");
+	for (uint32_t i = 0; i < 14; i++)
+		CHECK(post_recv(&lb, mr, buf + 4096 * (2 + i), 4096, 100 + i) == 0, "post_recv B");
+	CHECK(link_connect(&la, 0) == 0, "connect A");
+	CHECK(link_connect(&lb, 1) == 0, "connect B");
+	CHECK(poll_one(&lb, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 100 && same(buf + 4096 * 2, 1000, 100),
+	      "B's first: status %d", wc.status);
+	CHECK(poll_one(&la, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && same(buf, 1000, 1),
+	      "A's first: status %d", wc.status);
+	if (policy_abort()) {
+		policy_wait_stopped(1, 20000);
+		policy_failed_check(1, 0);
+		ibv_dereg_mr(mr);
+		link_destroy(&lb);
+		link_destroy(&la);
+		host_close(&h);
+		return;
+	}
+	/* A's message, sent again by the link until it got through, then B's thirteen in order */
+	CHECK(poll_one(&la, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 && r2_marked(buf + 4096, 1000, 2, 5),
+	      "A's damaged message: status %d", wc.status);
+	for (uint32_t i = 1; i < 14; i++)
+		CHECK(poll_one(&lb, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 100 + i &&
+		      same(buf + 4096 * (2 + i), 1000, i < 4 ? 100 + i : 106 + i), "B's message %u: status %d", i, wc.status);
+	oob_put("r2-two-taken", 1);
+	oob_get("r2-two-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&lb);
+	link_destroy(&la);
+	host_close(&h);
+}
+
+/*
+ * r2-drop-mid-unit: a frame lost inside a unit, its place taken by the unit's next frame of the same length, so that
+ * nothing but the unit's check tells (the length the frame must have holds). Port 2 sends five messages of 200 KiB;
+ * message k carries the marker "#RDMANY-FAULT#k" at offset 6 x 4096 + 512, in the seventh frame of the first burst
+ * of a plain link (bursts of up to 32 frames: never a burst's first frame there), and port 1's link drops each
+ * marked frame once (RDMANY_SIM_DROP / _EMU_DROP "mark1:1,...,mark5:1"). Every message must arrive whole. With the
+ * check off at both ends (RDMANY_LINK_R2_NOCHECK=1) it must fail: the unit is applied with a frame missing. Plain
+ * links only: a striped link's short bursts put the marked frame first in its burst, where the sequence tells.
+ */
+#define R2_MID_MSGS 5u
+#define R2_MID_LEN (200u * 1024u)
+static void r2_mid_fill(uint8_t *b, uint32_t k)
+{
+	fill(b, R2_MID_LEN, k);
+	memcpy(b + 6 * 4096 + 512, "#RDMANY-FAULT#", 15);
+	b[6 * 4096 + 512 + 15] = (uint8_t)('0' + k);
+}
+
+static void sc_r2_mid_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	r2_faults("DROP", "mark1:1,mark2:1,mark3:1,mark4:1,mark5:1");
+	setenv("RDMANY_EAGER", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 4, 4, 16);
+	uint8_t *buf = page_alloc(R2_MID_LEN), *want = page_alloc(R2_MID_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_MID_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, R2_MID_LEN, 0) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t k = 1; k <= R2_MID_MSGS; k++) {
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == R2_MID_LEN,
+		      "message %u: status %d, %u bytes", k, wc.status, wc.byte_len);
+		r2_mid_fill(want, k);
+		CHECK(!memcmp(buf, want, R2_MID_LEN), "message %u arrived with a frame missing or out of its place", k);
+		memset(buf, 0, R2_MID_LEN);
+		if (k < R2_MID_MSGS)
+			CHECK(post_recv(&l, mr, buf, R2_MID_LEN, 0) == 0, "post_recv");
+	}
+	struct rdmany_helper_stats st;
+	if (r2_stats(&st))
+		CHECK(st.r2_losses >= R2_MID_MSGS, "%llu losses made good: the marked frames were not dropped",
+		      (unsigned long long)st.r2_losses);
+	oob_put("r2-mid-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_mid_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	uint8_t *buf = page_alloc(R2_MID_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_MID_LEN, 0);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t k = 1; k <= R2_MID_MSGS; k++) {
+		r2_mid_fill(buf, k);
+		CHECK(post_send(&l, mr, buf, R2_MID_LEN, k) == 0, "post_send %u", k);
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", k, wc.status);
+	}
+	oob_get("r2-mid-done", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * A reliable message still subject to stage R2's resends when its peer closes in order counts as under way (verbs_front.c,
+ * held_done): the peer's word that it took a message comes only once the unit that carried it was taken whole and
+ * checked there, so a message the link is still sending again has none. The peer takes a first message, then every
+ * copy of the second one is lost on the way to it (RDMANY_SIM_DROP / RDMANY_TB_EMU_DROP, markD), and it closes in
+ * order 100 ms after the message was first sent again, while the time-outs go on sending it. Under the quiet rule
+ * (the scenario sets RDMANY_QUIET_CLOSE=1) this end's receives must not be kept: they are flushed at the close, then
+ * the send completes with "retry exceeded", as a message a peer that closed never took (peer-closes-sent-not-taken),
+ * and the policy is told: a stop under abort, the hook told once with no wait under error.
+ */
+static void sc_r2_sent_lost_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+	uint32_t fs = 0, fr = 0;
+
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 500, 1);
+	CHECK(post_send(&l, mr, buf, 500, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "first message: status %d", wc.status);
+	for (uint32_t i = 0; i < 3; i++)
+		CHECK(post_recv(&l, mr, buf + 4096 * (i + 1), 4096, 10 + i) == 0, "post_recv");
+	fill(buf, 500, 2);
+	r2_mark(buf, 4);
+	int counted = r2_stats(&st);
+	uint64_t resent = st.r2_resent;
+	if (policy_abort())
+		policy_stop_expected();                 /* the peer's close, with this message still sent again, must stop it */
+	CHECK(post_send(&l, mr, buf, 500, 2) == 0, "post_send");
+	/* sent again at least once (at a time-out: no copy reaches the peer) before the peer closes. The count of
+	 * resends is what is waited for; the bound only ends the wait where none ever comes (stage R2 off: the run that
+	 * must fail), 500 times the first time-out (20 ms), far above a loaded host's delay */
+	for (uint64_t t0 = now_ms(); counted && r2_stats(&st) && st.r2_resent == resent; nap_ms(2))
+		CHECK(now_ms() - t0 < 10000, "the message was not sent again within 10 s");
+	oob_put("r2-sent", 1);
+	for (uint64_t t0 = now_ms(); fs < 1 || fr < 3;) {
+		CHECK(now_ms() - t0 < 10000, "after the peer's close, %u send and %u receives back of 1 and 3", fs, fr);
+		if (poll_one(&l, &wc, 50) != 1)
+			continue;
+		if (wc.opcode == IBV_WC_SEND) {
+			CHECK(wc.wr_id == 2 && wc.status == IBV_WC_RETRY_EXC_ERR, "the message still sent again when the peer "
+			      "closed: wr_id %llu, status %d (retry exceeded expected)", (unsigned long long)wc.wr_id, wc.status);
+			/* the poll that takes the close flushes the receives first (recv_progress), then completes the held
+			 * send: had the quiet rule held, the receives would come after the send */
+			CHECK(fr == 3, "the send completed before the receives were flushed (%u of 3): the quiet rule held with "
+			      "a message still sent again", fr);
+			fs++;
+		} else {
+			CHECK(wc.status == IBV_WC_WR_FLUSH_ERR, "a receive after the peer's close, with a send under way: wr_id %llu, "
+			      "status %d (flushed expected: the quiet rule does not keep them)", (unsigned long long)wc.wr_id,
+			      wc.status);
+			fr++;
+		}
+	}
+	CHECK(!policy_abort(), "the policy abort did not stop the process when its peer closed in order before taking a "
+	      "message still sent again");
+	policy_told_check(1, 0);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	oob_put("a-done", 1);
+}
+
+static void sc_r2_sent_lost_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	r2_faults("DROP", "mark4:100000");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0 && post_recv(&l, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1 && same(buf, 500, 1),
+	      "first message: status %d", wc.status);
+	oob_get("r2-sent", 20000);              /* past the 10 s port 1 may wait for a resend: its failure is the one */
+	nap_ms(100);                            /* the second message lost on the way, sent again meanwhile */
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	if (policy_abort()) {
+		policy_wait_stopped(1, 20000);
+		policy_failed_check(1, 0);
+	} else {
+		oob_get("a-done", 30000);
+	}
+}
+
+/* Both directions at once, sizes up to five frames, payloads and order checked (order_traffic), on a link that
+ * damages one frame in 211 and drops one in 293 at both ends: nothing is lost, unreliable or reliable, and the
+ * statistics show that faults were met and made good. */
+static void r2_faults_side(uint32_t peer, enum ibv_qp_type type)
+{
+	struct host h;
+	struct rdmany_helper_stats st;
+
+	r2_faults("DAMAGE", "/211");
+	r2_faults("DROP", "/293");
+	g_qp_type = type;
+	host_open(&h);
+	order_traffic(&h, peer, 0, 3000, 20000);
+	if (r2_stats(&st)) {
+		CHECK(st.r2_damaged > 0 && st.r2_losses > 0, "no fault met: %llu frames damaged, %llu losses",
+		      (unsigned long long)st.r2_damaged, (unsigned long long)st.r2_losses);
+		printf("  [port %u] %llu frames came damaged, %llu losses made good; %llu rounds, %llu frames sent again\n", g_port,
+		       (unsigned long long)st.r2_damaged, (unsigned long long)st.r2_losses, (unsigned long long)st.r2_rounds,
+		       (unsigned long long)st.r2_resent);
+		fflush(stdout);
+	}
+	host_close(&h);
+}
+
+/*
+ * Lost frames on a stripe that carries everything on one lane, as between two Macs (their rings do not add: the second
+ * lane is let go). Port 1 runs the stripe on two lanes (RDMANY_LANES=-,11), port 2 a single one ("-": no
+ * stripe), so every frame and every hello comes to port 1 on the home lane; both directions at once, reliable, with
+ * one frame in 97 dropped at both ends (drops, not damage: a damaged frame keeps its place and is reported in it).
+ * A dropped frame leaves the next unit at the lane's head out of turn, and the unit sent again comes behind it on the
+ * same lane: the stripe must give the loss to the backend (stage R2 at both ends, which it learns from the hello it
+ * starts the sequence with) and drop what it holds out of turn. Port 1's stripe learns nothing from the peer's later
+ * hellos (RDMANY_TEST_TBS_ONE_HELLO=1, a switch of the suite's build): on the Macs the hello it started with was the
+ * only one it saw, its other copy dropped at the sync and the peer established at once. Before, the stripe knew of
+ * the peer's stage R2 only from a later hello, so it waited for the lost unit and gave the link up after 2 s ("a lane
+ * lost frames or stopped": the Macs, kernel-mediated, one frame in 997). Only where the backend is the striped one
+ * (sim-lanes); elsewhere the lanes' setting does nothing and the scenario is the plain faults one.
+ */
+static void r2_one_lane_side(uint32_t peer, const char *lanes)
+{
+	struct host h;
+	struct rdmany_helper_stats st;
+
+	setenv("RDMANY_LANES", lanes, 1);
+	r2_faults("DROP", "/97");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	order_traffic(&h, peer, 0, 3000, 20000);
+	if (r2_stats(&st)) {
+		CHECK(st.r2_losses > 0, "no loss met");
+		printf("  [port %u] %llu losses made good; %llu rounds, %llu frames sent again\n", g_port,
+		       (unsigned long long)st.r2_losses, (unsigned long long)st.r2_rounds, (unsigned long long)st.r2_resent);
+		fflush(stdout);
+	}
+	host_close(&h);
+}
+
+static void sc_r2_one_lane_a(void)
+{
+	setenv("RDMANY_TEST_TBS_ONE_HELLO", "1", 1);
+	r2_one_lane_side(2, "-,11");
+}
+
+static void sc_r2_one_lane_b(void) { r2_one_lane_side(1, "-"); }
+
+/*
+ * r2-loss-answered: a loss is made good by the answer to its request, in a small part of the time-out and of the
+ * stripe's own wait for a unit out of turn. Round 18 of the base's review took out, one at a time, the sender's
+ * answer to a request to send again (its 2b), the stripe's rewind (3) and the stripe's fast path for frames outside
+ * the sequence (7): every other R2 row still passed, only
+ * slower, the time-out round or the stripe's bound making good what the requests did not.
+ * Both ends stream 1600 reliable messages to each other (order_traffic's sizes, up to five frames; at most four sends
+ * under way), and at each end the link damages once a frame of eight of the peer's messages (RDMANY_SIM_DAMAGE /
+ * _EMU_DAMAGE "mark1:1,...,mark8:1": message 100 + 200 k carries marker k + 1 at offset 64, in its first frame). The
+ * first time-out is 2 s at both ends (RDMANY_LINK_R2_RTO_MS), so that a time-out round cannot pass for an answer, and a
+ * striped link carries data on its home lane only (RDMANY_LANES_SPREAD=0, as on one cable between two Macs), so that
+ * frames come in order and no recovery has to wait out the stripe's bound on a unit out of turn (LSTRIPE_R2_GAP_NS, 5 ms)
+ * by its nature. Then:
+ *   - every message arrives whole and in order;
+ *   - no send waits 1 s, half the first time-out (else a loss was made good by a time-out round: 2b);
+ *   - then eight rounds, each after both ends idled 15 ms (past TB_R2_ACK_NS, so that each sends its timed
+ *     acknowledgement, a frame outside the sequence carrying the next fseq the peer awaits), each end sending one
+ *     message of four frames (their sends are printed, not checked: after an idle the emulated Linux link took
+ *     5.8 ms once in 20 runs, its own wake-up);
+ *   - each end finds exactly the eight losses its link made (else a frame outside the sequence was taken for a unit,
+ *     the stripe ran a frame ahead of the sequence, and the peer's next unit, read as out of turn, was reported lost
+ *     after the stripe's bound: 7, after every pause);
+ *   - of the sixteen damaged messages' sends, at most two take 2.5 ms, half the stripe's bound, or more (else the units
+ *     in flight behind a damaged one held the home lane until that bound dropped them: 3). Made good on request, such a
+ *     send takes well under a millisecond on the simulated links; two are allowed for a host that runs a side late.
+ * Its must-fails are scratch mutations, each counted over twenty runs.
+ */
+#define R2_LA_MSGS 1600u
+#define R2_LA_MAX 20000u
+#define R2_LA_MARKS 8u
+#define R2_LA_EVERY (R2_LA_MSGS / R2_LA_MARKS)
+#define R2_LA_OFF 64u
+#define R2_LA_RTO_MS 2000u
+#define R2_LA_SLOW_NS 2500000ull         /* half the stripe's LSTRIPE_R2_GAP_NS */
+#define R2_LA_SLOW_MAX 2u
+#define R2_LA_PAUSES 8u
+#define R2_LA_PAUSE_MS 15                /* past TB_R2_ACK_NS (10 ms): each end's timed acknowledgement goes */
+#define R2_LA_PAUSE_LEN 16000u           /* four frames: a unit of several frames */
+
+static int r2_la_marked(uint32_t k)
+{
+	return k % R2_LA_EVERY == R2_LA_EVERY / 2 && k / R2_LA_EVERY < R2_LA_MARKS;
+}
+
+/* Message k's length, drawn as order_traffic draws it; a marked one holds its marker */
+static uint32_t r2_la_len(uint32_t *seed, uint32_t k)
+{
+	uint32_t len = lcg(seed) % (R2_LA_MAX + 1);
+	return r2_la_marked(k) && len < R2_LA_OFF + 16 ? R2_LA_OFF + 16 : len;
+}
+
+static void r2_la_fill(uint8_t *b, uint32_t len, uint32_t k)
+{
+	fill(b, len, k);
+	if (r2_la_marked(k)) {
+		memcpy(b + R2_LA_OFF, "#RDMANY-FAULT#", 15);
+		b[R2_LA_OFF + 15] = (uint8_t)('1' + k / R2_LA_EVERY);
+	}
+}
+
+static void r2_la_side(uint32_t peer)
+{
+	struct host h;
+	struct link l;
+	struct rdmany_helper_stats st;
+	char rto[16], key[32];
+
+	snprintf(rto, sizeof(rto), "%u", R2_LA_RTO_MS);
+	setenv("RDMANY_LINK_R2_RTO_MS", rto, 1);
+	setenv("RDMANY_LANES_SPREAD", "0", 1);
+	r2_faults("DAMAGE", "mark1:1,mark2:1,mark3:1,mark4:1,mark5:1,mark6:1,mark7:1,mark8:1");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, peer, 4, ORDER_SLOTS, 64);
+	uint32_t slot_len = (R2_LA_MAX + 8191) & ~4095u;
+	uint8_t *rarea = page_alloc((size_t)slot_len * ORDER_SLOTS), *sarea = page_alloc((size_t)R2_LA_MAX * 4 + 4096),
+		*want = page_alloc(R2_LA_MAX + 4096);
+	struct ibv_mr *rmr = ibv_reg_mr(h.pd, rarea, (size_t)slot_len * ORDER_SLOTS, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_mr *smr = ibv_reg_mr(h.pd, sarea, (size_t)R2_LA_MAX * 4 + 4096, 0);
+	CHECK(rmr && smr, "reg_mr");
+	for (int i = 0; i < ORDER_SLOTS; i++)
+		CHECK(post_recv(&l, rmr, rarea + (size_t)i * slot_len, R2_LA_MAX, (uint64_t)i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	uint32_t seed_tx = g_port * 7919u, seed_rx = peer * 7919u, sent = 0, send_done = 0, received = 0, free_slots = 4,
+		 slot_of[4] = { 0, 1, 2, 3 }, k_of[4] = { 0 }, nm = 0, slow = 0;
+	uint64_t t_post[4] = { 0 }, mlat[R2_LA_MARKS] = { 0 }, deadline = now_ms() + 120000;
+	while (send_done < R2_LA_MSGS || received < R2_LA_MSGS) {
+		while (sent < R2_LA_MSGS && free_slots) {
+			uint32_t len = r2_la_len(&seed_tx, sent), s = slot_of[free_slots - 1];
+			uint8_t *buf = sarea + (size_t)s * R2_LA_MAX;
+			r2_la_fill(buf, len, sent);
+			t_post[s] = now_ns_t();
+			k_of[s] = sent;
+			CHECK(post_send(&l, smr, buf, len, 0x100 + s) == 0, "post_send");
+			free_slots--;
+			sent++;
+		}
+		struct ibv_wc wc;
+		if (!ibv_poll_cq(l.cq, 1, &wc)) {
+			CHECK(now_ms() < deadline, "stuck: sent %u done %u received %u", sent, send_done, received);
+			continue;
+		}
+		CHECK(wc.status == IBV_WC_SUCCESS, "a completion with status %d: the link was given up (the engine's line above "
+		      "says why)", wc.status);
+		if (wc.opcode == IBV_WC_SEND) {
+			uint32_t s = (uint32_t)wc.wr_id - 0x100;
+			uint64_t d = now_ns_t() - t_post[s];
+			CHECK(d < R2_LA_RTO_MS * 500000ull, "message %u's send took %.0f ms, half the first time-out (%u ms) or more: "
+			      "a loss made good by a time-out round, not by the answer to its request", k_of[s], (double)d / 1e6,
+			      R2_LA_RTO_MS);
+			if (r2_la_marked(k_of[s]) && nm < R2_LA_MARKS) {
+				mlat[nm++] = d;
+				slow += d >= R2_LA_SLOW_NS;
+			}
+			slot_of[free_slots++] = s;
+			send_done++;
+		} else {
+			uint32_t i = (uint32_t)wc.wr_id, wlen = r2_la_len(&seed_rx, received);
+			uint8_t *buf = rarea + (size_t)i * slot_len;
+			CHECK(i == received % ORDER_SLOTS, "receive %u out of order (buffer %u)", received, i);
+			r2_la_fill(want, wlen, received);
+			CHECK(wc.byte_len == wlen && !memcmp(buf, want, wlen), "message %u: %u bytes (%u expected), or its payload "
+			      "differs", received, wc.byte_len, wlen);
+			received++;
+			if (received + ORDER_SLOTS <= R2_LA_MSGS)
+				CHECK(post_recv(&l, rmr, buf, R2_LA_MAX, i) == 0, "post_recv");
+		}
+	}
+	/* Then rounds with a pause before each: both ends idle past TB_R2_ACK_NS, so that each sends its timed
+	 * acknowledgement, a frame outside the sequence whose fseq is the next one the peer awaits; then each sends one
+	 * message of several frames. A stripe that took that acknowledgement for the awaited unit (7) is a frame ahead of
+	 * the sequence from then on: the peer's next unit reads as out of turn, waits out the stripe's bound, and is
+	 * reported lost, a loss no damage made. */
+	char key0[32];
+	for (uint32_t r = 0; r < R2_LA_PAUSES; r++)
+		CHECK(post_recv(&l, rmr, rarea + (size_t)(r % ORDER_SLOTS) * slot_len, R2_LA_MAX, 0x200 + r) == 0,
+		      "post_recv");
+	snprintf(key0, sizeof(key0), "r2la-pause-%u", g_port);
+	oob_put(key0, 1);
+	snprintf(key0, sizeof(key0), "r2la-pause-%u", peer);
+	oob_get(key0, 30000);
+	uint64_t pmax = 0;
+	for (uint32_t r = 0; r < R2_LA_PAUSES; r++) {
+		int got_send = 0, got_recv = 0;
+		nap_ms(R2_LA_PAUSE_MS);
+		fill(sarea, R2_LA_PAUSE_LEN, 100000 + r);
+		uint64_t t1 = now_ns_t();
+		CHECK(post_send(&l, smr, sarea, R2_LA_PAUSE_LEN, 0x300 + r) == 0, "post_send");
+		while (!got_send || !got_recv) {
+			struct ibv_wc wc;
+			CHECK(poll_one(&l, &wc, 10000) == 1, "pause round %u: %s never came", r, got_send ? "the peer's message" :
+			      "the send's completion");
+			CHECK(wc.status == IBV_WC_SUCCESS, "pause round %u: a completion with status %d: the link was given up (the "
+			      "engine's line above says why)", r, wc.status);
+			if (wc.opcode == IBV_WC_SEND) {
+				uint64_t d = now_ns_t() - t1;
+				pmax = d > pmax ? d : pmax;
+				got_send = 1;
+			} else {
+				CHECK(wc.byte_len == R2_LA_PAUSE_LEN && same(rarea + (size_t)(r % ORDER_SLOTS) * slot_len,
+				      R2_LA_PAUSE_LEN, 100000 + r), "pause round %u: the peer's message, %u bytes, or its payload "
+				      "differs", r, wc.byte_len);
+				got_recv = 1;
+			}
+		}
+	}
+	printf("  [port %u] after %u pauses of %d ms, the slowest send %.1f ms\n", g_port, R2_LA_PAUSES, R2_LA_PAUSE_MS,
+	       (double)pmax / 1e6);
+	printf("  [port %u] the damaged messages' sends (ms):", g_port);
+	for (uint32_t i = 0; i < nm; i++)
+		printf(" %.1f", (double)mlat[i] / 1e6);
+	printf("\n");
+	fflush(stdout);
+	snprintf(key, sizeof(key), "r2la-slow-%u", g_port);
+	oob_put(key, slow);
+	snprintf(key, sizeof(key), "r2la-slow-%u", peer);
+	uint32_t slow_peer = oob_get(key, 30000);
+	if (r2_stats(&st))
+		CHECK(st.r2_losses == R2_LA_MARKS, "this end found %llu losses, its link damaged %u frames: %s",
+		      (unsigned long long)st.r2_losses, R2_LA_MARKS, st.r2_losses < R2_LA_MARKS ? "the marked frames were not "
+		      "damaged" : "a loss no damage made (a frame outside the sequence taken for a unit?)");
+	CHECK(slow + slow_peer <= R2_LA_SLOW_MAX, "%u of the %u damaged messages' sends took %.1f ms or more (%u allowed): "
+	      "their losses waited for the stripe's bound on a unit out of turn, not only for their requests' answers",
+	      slow + slow_peer, 2 * R2_LA_MARKS, (double)R2_LA_SLOW_NS / 1e6, R2_LA_SLOW_MAX);
+	snprintf(key, sizeof(key), "r2la-done-%u", g_port);
+	oob_put(key, 1);
+	snprintf(key, sizeof(key), "r2la-done-%u", peer);
+	oob_get(key, 30000);
+	ibv_dereg_mr(rmr);
+	ibv_dereg_mr(smr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_la_a(void) { r2_la_side(2); }
+static void sc_r2_la_b(void) { r2_la_side(1); }
+
+static void sc_r2_uc_faults_a(void) { r2_faults_side(2, IBV_QPT_UC); }
+static void sc_r2_uc_faults_b(void) { r2_faults_side(1, IBV_QPT_UC); }
+static void sc_r2_rc_faults_a(void) { r2_faults_side(2, IBV_QPT_RC); }
+static void sc_r2_rc_faults_b(void) { r2_faults_side(1, IBV_QPT_RC); }
+
+/*
+ * The marginal link's line (verbs_front.c, "the line of a marginal link"): port 2's link damages frames reaching it
+ * (RDMANY_SIM_DAMAGE, link_fault.h: every 50th frame; for "below", every 9000th and the frames of one marked message
+ * once), so that port 1, which sends one reliable message of 128 bytes at a time (one frame each), sends some again.
+ * Port 1 then checks what its device's close (or its exit, the device open) says on standard error:
+ *   r2-marginal-above   more than 1 frame in 2000 sent again: the line, once, with the link's own counts;
+ *   r2-marginal-below   at least one frame sent again, and at most 1 in 2000: nothing;
+ *   r2-marginal-zero    no damage: nothing sent again, nothing said;
+ *   r2-marginal-quiet   as above, with RDMANY_QUIET=1: nothing;
+ *   r2-marginal-open-at-exit  as above, the device left open at the process's exit: nothing (no handler at exit).
+ * The link's own counts are what its close prints under RDMANY_DEBUG=1 (set on port 1): the frames sent, and the
+ * frames sent again less the probes' frames; the close hands the line its counts after those lines, and nothing goes
+ * in sequence between. The "zero" and "below" runs set a time-out of 2 s (RDMANY_LINK_R2_RTO_MS) so that a late host
+ * sends nothing again on the 20 ms one. r2-marginal-open-at-exit's port 1 ends with its device open, so under
+ * AddressSanitizer it runs without the leak check (tests/run.sh, as perf_sigterm's processes: the backend keeps its
+ * pointers in memory LeakSanitizer does not scan). r2-marginal-below-any-is-caught:
+ * RDMANY_TEST_MARGINAL_ANY=1 (the suite's build only) says the line at any count above 0, and "below" must fail at its
+ * check for that. The engine's own build only (its statistics).
+ */
+enum { MG_ABOVE, MG_BELOW, MG_ZERO, MG_QUIET, MG_OPEN_EXIT, MG_ONE_LOSS, MG_FIVE_LOSSES };
+#define MG_MARGINAL     "the cable or a port is marginal"
+
+#ifndef main
+static int g_mg_fd = -1, g_mg_saved = -1;       /* r2-marginal-open-at-exit: this end's standard error kept for its exit */
+
+static unsigned mg_msgs(int mode)
+{
+	return mode == MG_BELOW ? 20000u : mode == MG_ONE_LOSS ? 60u : mode == MG_FIVE_LOSSES ? 200u : 2000u;
+}
+
+/* a message's bytes: one frame, or for the loss rows 16 KiB, a unit of several frames that a loss sends again whole */
+static uint32_t mg_size(int mode)
+{
+	return mode == MG_ONE_LOSS || mode == MG_FIVE_LOSSES ? 16384u : 128u;
+}
+
+/* the message `number` as sent, with the marker `digit` (0: none) */
+static int mg_ok(const uint8_t *at, uint32_t len, uint32_t number, unsigned digit)
+{
+	static uint8_t want[16384];
+
+	fill(want, len, number);
+	if (digit)
+		r2_mark(want, digit);
+	return !memcmp(at, want, len);
+}
+
+/* The marked messages, each damaged once at port 2 (mark<digit>:1): the marker's digit, or 0 */
+static unsigned mg_mark(int mode, uint32_t i)
+{
+	static const uint32_t five[5] = { 20, 60, 100, 140, 180 };
+
+	if (mode == MG_BELOW)
+		return i == 100;
+	if (mode == MG_ONE_LOSS)
+		return i == 30;
+	if (mode == MG_FIVE_LOSSES)
+		for (unsigned k = 0; k < 5; k++)
+			if (i == five[k])
+				return k + 1;
+	return 0;
+}
+
+/* the loss rows send 32 messages ahead (and a loss costs at least its message's unit, sent again whole) */
+static int mg_streams(int mode)
+{
+	return mode == MG_ONE_LOSS || mode == MG_FIVE_LOSSES;
+}
+
+static void mg_close(void *arg)
+{
+	host_close(arg);
+}
+
+/* the marginal lines in text: how many, and the first one (NUL-terminated in `line`, else empty) */
+static unsigned mg_lines(const char *text, char *line, size_t len)
+{
+	unsigned n = 0;
+
+	line[0] = 0;
+	for (const char *p = strstr(text, MG_MARGINAL); p; p = strstr(p + 1, MG_MARGINAL)) {
+		if (!n++) {
+			const char *b = p, *e = strchr(p, '\n');
+
+			while (b > text && b[-1] != '\n')
+				b--;
+			snprintf(line, len, "%.*s", (int)((e ? e : p + strlen(p)) - b), b);
+		}
+	}
+	return n;
+}
+
+/* the line the engine must write for `sent` and `resent` (verbs_front.c, marginal_add), on device rdmany0 */
+static void mg_want(char *out, size_t len, uint64_t sent, uint64_t resent)
+{
+	if (resent * 2 > sent)
+		snprintf(out, len, "rdmany: rdmany0: %llu frames were sent again for %llu sent: " MG_MARGINAL,
+			 (unsigned long long)resent, (unsigned long long)sent);
+	else
+		snprintf(out, len, "rdmany: rdmany0: 1 frame in %llu was sent again (%llu of %llu): " MG_MARGINAL,
+			 (unsigned long long)((sent + resent / 2) / resent), (unsigned long long)resent,
+			 (unsigned long long)sent);
+}
+
+/* r2-marginal-open-at-exit, at the exit of port 1's process, after the engine's own handlers (registered before the
+ * device was opened, so it runs after them): its standard error back, what it held passed on, and no marginal line in
+ * it. A FAIL line as CHECK's, and _exit(1) (exit is not called again from a handler). */
+static void mg_exit_check(void)
+{
+	static char text[65536];
+	char line[512];
+	ssize_t got;
+
+	if (g_mg_saved < 0)
+		return;
+	fflush(stderr);
+	dup2(g_mg_saved, 2);
+	got = pread(g_mg_fd, text, sizeof(text) - 1, 0);
+	text[got > 0 ? got : 0] = 0;
+	fputs(text, stderr);
+	unsigned n = mg_lines(text, line, sizeof(line));
+	if (n) {
+		fline_check(__FILE__, __LINE__, "n == 0", "%u marginal lines at the exit, the device open (none: the "
+			    "line is said at a close only): %s", n, line);
+		_exit(1);
+	}
+	printf("  [port %u] at the exit, the device open: no marginal line\n", g_port);
+	fflush(stdout);
+}
+
+static void mg_a(int mode)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	static char text[262144];
+	char line[512], want[512];
+	const char *p;
+	unsigned long long bursts = 0, sent = 0, rounds = 0, resent = 0, probes = 0, probe_frames = 0, losses = 0;
+	unsigned msgs = mg_msgs(mode), d;
+	uint32_t size = mg_size(mode);
+
+	setenv("RDMANY_DEBUG", "1", 1);        /* the close's own counts */
+	g_qp_type = IBV_QPT_RC;
+	if (mode == MG_OPEN_EXIT)
+		atexit(mg_exit_check);          /* before the device: it runs after the engine's handlers */
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 8, 128);
+	uint8_t *buf = page_alloc(64 * (size_t)size);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 64 * (size_t)size, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	for (uint32_t posted = 0, done = 0; done < msgs; done++) {
+		/* one message at a time, or 32 ahead (a slot of the 64 is used again only once its send completed) */
+		while (posted < msgs && posted - done < (mg_streams(mode) ? 32u : 1u)) {
+			uint8_t *b = buf + (size_t)size * (posted % 64);
+
+			fill(b, size, posted);
+			if ((d = mg_mark(mode, posted)))
+				r2_mark(b, d);
+			CHECK(post_send(&l, mr, b, size, posted) == 0, "post_send %u", posted);
+			posted++;
+		}
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == done,
+		      "message %u: status %d", done, wc.status);
+	}
+	CHECK(oob_get("mg-b-all", 30000) == msgs, "port 2 took every message");
+	if (mode == MG_OPEN_EXIT) {
+		char path[] = "/tmp/rdmany-marginal-XXXXXX";
+
+		g_mg_fd = mkstemp(path);
+		CHECK(g_mg_fd >= 0, "a file for this end's standard error");
+		unlink(path);
+		fflush(stderr);
+		g_mg_saved = dup(2);
+		CHECK(g_mg_saved >= 0 && dup2(g_mg_fd, 2) == 2, "standard error into a file");
+		oob_put("mg-a-done", 1);
+		exit(0);                        /* the device still open: nothing may be said at the exit (mg_exit_check) */
+	}
+	CHECK(ibv_dereg_mr(mr) == 0, "dereg_mr");
+	free(buf);
+	link_destroy(&l);
+	stderr_into(mg_close, &h, text, sizeof(text));
+	oob_put("mg-a-done", 1);
+	/* the link's own counts, as its close printed them (backend_link.c, tb_close and tb_r2_close) */
+	CHECK((p = strstr(text, "closing: ")) && sscanf(p, "closing: %llu bursts, %llu frames sent", &bursts, &sent) == 2,
+	      "the close's counts (RDMANY_DEBUG=1)");
+	if ((p = strstr(text, "requests of the peer, ")))
+		CHECK(sscanf(p + strlen("requests of the peer, "), "%llu rounds sent again (%llu frames; %llu of the rounds "
+			     "alone toward a silent peer, %llu frames", &rounds, &resent, &probes, &probe_frames) == 4,
+		      "the close's stage R2 counts");
+	if ((p = strstr(text, "per time-out); ")))
+		CHECK(sscanf(p + strlen("per time-out); "), "%llu losses made good", &losses) == 1,
+		      "the close's count of losses made good");
+	uint64_t again = resent - probe_frames;
+	unsigned n = mg_lines(text, line, sizeof(line));
+	printf("  [port %u] %llu frames sent, %llu sent again for a loss (%llu more in %llu probes), %llu losses made good; "
+	       "%u marginal line(s)%s%s\n", g_port, sent, (unsigned long long)again, probe_frames, probes, losses, n,
+	       n ? ": " : "", line);
+	fflush(stdout);
+	switch (mode) {
+	case MG_ABOVE:
+	case MG_FIVE_LOSSES:
+		CHECK(again * 100 > sent && losses >= 5, "the run sent again %llu of %llu frames over %llu losses: not above "
+		      "1 in 100 over five losses at least, as this case needs", (unsigned long long)again, sent, losses);
+		CHECK(n == 1, "%u marginal lines above the threshold (one expected)", n);
+		mg_want(want, sizeof(want), sent, again);
+		CHECK(strstr(line, want) != NULL, "the line is not \"%s\": %s", want, line);
+		break;
+	case MG_BELOW:
+		CHECK(again >= 1 && again * 100 <= sent, "the run sent again %llu of %llu frames: at least one, and at most 1 "
+		      "in 100, are needed for this case", (unsigned long long)again, sent);
+		CHECK(n == 0, "the line was printed below the threshold (%llu of %llu sent again): %s",
+		      (unsigned long long)again, sent, line);
+		break;
+	case MG_ZERO:
+		CHECK(again == 0, "%llu frames sent again with no damage", (unsigned long long)again);
+		CHECK(n == 0, "the line was printed with nothing sent again: %s", line);
+		break;
+	case MG_QUIET:
+		CHECK(again * 100 > sent && losses >= 5, "the run sent again %llu of %llu frames over %llu losses: not above "
+		      "1 in 100 over five losses", (unsigned long long)again, sent, losses);
+		CHECK(n == 0, "the line was printed under RDMANY_QUIET=1: %s", line);
+		break;
+	case MG_ONE_LOSS:
+		CHECK(again * 100 > sent && losses >= 1 && losses < 5, "the run sent again %llu of %llu frames over %llu "
+		      "losses: above 1 in 100 over fewer than five losses is what this case needs", (unsigned long long)again,
+		      sent, losses);
+		CHECK(n == 0, "the line was printed for one loss (%llu of %llu sent again, %llu loss(es)): %s",
+		      (unsigned long long)again, sent, losses, line);
+		break;
+	}
+}
+
+static void mg_b(int mode)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	unsigned msgs = mg_msgs(mode), got = 0;
+	uint32_t size = mg_size(mode);
+
+	if (mode == MG_BELOW)
+		r2_faults("DAMAGE", "/9000,mark1:1");
+	else if (mode == MG_ONE_LOSS)
+		r2_faults("DAMAGE", "mark1:1");
+	else if (mode == MG_FIVE_LOSSES)
+		r2_faults("DAMAGE", "mark1:1,mark2:1,mark3:1,mark4:1,mark5:1");
+	else if (mode != MG_ZERO)
+		r2_faults("DAMAGE", "/50");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 64, 128);
+	uint8_t *buf = page_alloc(64 * (size_t)size);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 64 * (size_t)size, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (uint32_t i = 0; i < 64; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)size * i, size, i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	while (got < msgs) {
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV &&
+		      wc.byte_len == size, "receive %u: status %d", got, wc.status);
+		uint8_t *at = buf + (size_t)size * wc.wr_id;
+		CHECK(mg_ok(at, size, got, mg_mark(mode, got)), "message %u arrived damaged or out of its order", got);
+		CHECK(post_recv(&l, mr, at, size, wc.wr_id) == 0, "post_recv");
+		got++;
+	}
+	oob_put("mg-b-all", got);
+	oob_get("mg-a-done", 60000);
+	host_close(&h);
+}
+
+static void sc_r2_marginal_above_a(void) { mg_a(MG_ABOVE); }
+static void sc_r2_marginal_above_b(void) { mg_b(MG_ABOVE); }
+static void sc_r2_marginal_below_a(void) { mg_a(MG_BELOW); }
+static void sc_r2_marginal_below_b(void) { mg_b(MG_BELOW); }
+static void sc_r2_marginal_zero_a(void) { mg_a(MG_ZERO); }
+static void sc_r2_marginal_zero_b(void) { mg_b(MG_ZERO); }
+static void sc_r2_marginal_quiet_a(void) { mg_a(MG_QUIET); }
+static void sc_r2_marginal_quiet_b(void) { mg_b(MG_QUIET); }
+static void sc_r2_marginal_open_exit_a(void) { mg_a(MG_OPEN_EXIT); }
+static void sc_r2_marginal_open_exit_b(void) { mg_b(MG_OPEN_EXIT); }
+static void sc_r2_marginal_one_loss_a(void) { mg_a(MG_ONE_LOSS); }
+static void sc_r2_marginal_one_loss_b(void) { mg_b(MG_ONE_LOSS); }
+static void sc_r2_marginal_five_losses_a(void) { mg_a(MG_FIVE_LOSSES); }
+static void sc_r2_marginal_five_losses_b(void) { mg_b(MG_FIVE_LOSSES); }
+#else
+static void mg_none(void)
+{
+	printf("  (r2-marginal-*: the engine's own build only)\n");
+}
+
+static void mg_nothing(void)
+{
+}
+
+#define sc_r2_marginal_above_a mg_none
+#define sc_r2_marginal_above_b mg_nothing
+#define sc_r2_marginal_below_a mg_none
+#define sc_r2_marginal_below_b mg_nothing
+#define sc_r2_marginal_zero_a mg_none
+#define sc_r2_marginal_zero_b mg_nothing
+#define sc_r2_marginal_quiet_a mg_none
+#define sc_r2_marginal_quiet_b mg_nothing
+#define sc_r2_marginal_open_exit_a mg_none
+#define sc_r2_marginal_open_exit_b mg_nothing
+#define sc_r2_marginal_one_loss_a mg_none
+#define sc_r2_marginal_one_loss_b mg_nothing
+#define sc_r2_marginal_five_losses_a mg_none
+#define sc_r2_marginal_five_losses_b mg_nothing
+#endif
+
+/*
+ * The transport's walk at exit (transport.c, nodes_detach_at_exit) and a child made by fork. fork-child-exit: port 1
+ * has a reliable link to port 2 and forks; the child, without exec, ends with exit(), so its handlers at exit run.
+ * Its nodes are its parent's, whose windows, rings and control registers it shares: detaching them would close the
+ * parent's links. The parent's link must still carry ten messages afterwards, and port 2 must have seen no close:
+ * no completion while it looks, its queue pair still ready to send. fork-child-exit-any-pid-is-caught: the walk
+ * detaches every node whatever process opened it (RDMANY_TEST_EXIT_ANY_PID=1, the suite's build only), as before the
+ * fork guard, and port 2 must fail at its look for that.
+ */
+#define FE_MSGS 10u
+
+static void sc_fork_exit_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	int st = 0;
+	pid_t pid;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 16, 16, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 256, 0);
+	CHECK(post_send(&l, mr, buf, 256, 0) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 0, "message 0: status %d",
+	      wc.status);
+	fflush(stdout);
+	fflush(stderr);
+	pid = fork();
+	CHECK(pid >= 0, "fork: %s", strerror(errno));
+	if (!pid)
+		exit(0);                        /* the child: no exec; its handlers at exit run */
+	CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0, "the child's end: status 0x%x", st);
+	oob_put("fe-child-gone", 1);
+	CHECK(oob_get("fe-b-looked", 10000) == 1, "port 2 looked at its link after the child's exit");
+	for (uint32_t i = 1; i <= FE_MSGS; i++) {
+		fill(buf, 256, i);
+		CHECK(post_send(&l, mr, buf, 256, i) == 0, "post_send %u", i);
+		CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i,
+		      "message %u after the child's exit: status %d", i, wc.status);
+	}
+	printf("  [port %u] the child ended with exit(); %u messages went over the parent's link afterwards\n", g_port,
+	       FE_MSGS);
+	fflush(stdout);
+	CHECK(oob_get("fe-b-done", 10000) == 1, "port 2 took them");
+	CHECK(ibv_dereg_mr(mr) == 0, "dereg_mr");
+	free(buf);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_fork_exit_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 16, 16, 64);
+	uint8_t *buf = page_alloc(16 * 256);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 16 * 256, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (uint32_t i = 0; i <= FE_MSGS; i++)
+		CHECK(post_recv(&l, mr, buf + 256 * i, 256, i) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 0, "message 0: status %d",
+	      wc.status);
+	CHECK(oob_get("fe-child-gone", 10000) == 1, "port 1's child ended");
+	/* a close would reach this end within milliseconds: its receives flushed, the queue pair failed */
+	for (uint64_t end = now_ms() + 300; now_ms() < end;) {
+		int n = ibv_poll_cq(l.cq, 1, &wc);
+
+		CHECK(n == 0, "the peer saw a close at the child's exit: a completion came, status %d (wr_id %llu)", wc.status,
+		      (unsigned long long)wc.wr_id);
+	}
+	CHECK(l.qp->state == IBV_QPS_RTS, "the peer saw a close at the child's exit: the queue pair is in state %d",
+	      l.qp->state);
+	oob_put("fe-b-looked", 1);
+	for (uint32_t i = 1; i <= FE_MSGS; i++)
+		CHECK(poll_one(&l, &wc, 5000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i &&
+		      same(buf + 256 * i, 256, i), "message %u after the child's exit: status %d", i, wc.status);
+	oob_put("fe-b-done", 1);
+	CHECK(ibv_dereg_mr(mr) == 0, "dereg_mr");
+	free(buf);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * exit-lock-held: a process whose link's lock another of its threads holds when it exits (a thread waiting for room at
+ * a peer that stopped consuming, one stopped, or the one a signal handler that calls exit() interrupted). The walk at
+ * exit tries each lock for a bound (backend_link.c, TB_EXIT_LOCK_MS, 100 ms) and leaves the link as it is: the exit
+ * ends within the bound, its status unchanged. Port 1 forks a child, which opens the device, connects, has its
+ * link's helper park itself inside the link's lock for 30 s (rdmany_debug_link_hold, the suite's build only), and calls
+ * exit(7); port 1 measures that exit and reads its status. exit-lock-held-unbounded-is-caught: the lock at exit
+ * waited for as before (RDMANY_TEST_EXIT_LOCK_UNBOUNDED=1); the exit must reach the scenario's limit of 5 s.
+ */
+#ifndef main
+int rdmany_debug_link_hold(unsigned ms);
+int rdmany_debug_link_holding(void);
+
+static void sc_exit_lock_held_a(void)
+{
+	int st = 0;
+	pid_t pid;
+
+	fflush(stdout);
+	fflush(stderr);
+	pid = fork();
+	CHECK(pid >= 0, "fork: %s", strerror(errno));
+	if (!pid) {
+		struct host h;
+		struct link l;
+		unsigned i;
+
+		g_qp_type = IBV_QPT_RC;
+		host_open(&h);
+		link_create(&l, &h, 2, 8, 8, 64);
+		CHECK(link_connect(&l, 0) == 0, "connect");
+		CHECK(rdmany_debug_link_hold(30000) == 0, "the suite's hold of a link's lock (its build only)");
+		for (i = 0; i < 3000 && !rdmany_debug_link_holding(); i++)
+			nap_ms(1);
+		CHECK(rdmany_debug_link_holding(), "a helper parked inside its link's lock");
+		oob_put("elh-exiting", 1);
+		exit(7);                        /* the device open, its link's lock held by the helper */
+	}
+	CHECK(oob_get("elh-exiting", 20000) == 1, "the child is at its exit");
+	uint64_t t0 = now_ms(), ms;
+
+	for (;;) {
+		pid_t r = waitpid(pid, &st, WNOHANG);
+
+		if (r == pid)
+			break;
+		if (now_ms() - t0 > 5000) {
+			kill(pid, SIGKILL);
+			waitpid(pid, &st, 0);
+			CHECK(0, "the exit was still waiting after 5000 ms: it waits for the link's lock that another thread holds");
+		}
+		nap_ms(1);
+	}
+	ms = now_ms() - t0;
+	printf("  [port %u] the exit took %llu ms with another thread inside the link's lock (the bound: 100 ms)\n", g_port,
+	       (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 7, "the exit's status 0x%x (exit(7): 7 expected)", st);
+	CHECK(ms < 1000, "the exit took %llu ms, more than its bound allows", (unsigned long long)ms);
+	oob_put("elh-done", 1);
+}
+
+static void sc_exit_lock_held_b(void)
+{
+	struct host h;
+	struct link l;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("elh-done", 30000);
+	host_close(&h);
+}
+#else
+static void sc_exit_lock_held_a(void)
+{
+	printf("  (exit-lock-held: the engine's own build only)\n");
+}
+
+static void sc_exit_lock_held_b(void)
+{
+}
+#endif
+
+/*
+ * exit-window-full and exit-ring-full: the walk at exit (transport.c, nodes_detach_at_exit) over a link whose burst
+ * has nowhere to go, its lock free. Port 1 forks a child, which opens the device, sends port 2 one datagram (the
+ * link is up), and once port 1 has stopped port 2 (SIGSTOP: it reads nothing and acknowledges nothing) posts it
+ * more datagrams of 4 KiB than the link can take, on a queue pair whose sends it never polls: a datagram's send never
+ * waits, so what has no room stays queued and the link's lock is free (a poll would commit the link and wait there
+ * for room, as it may outside the exit). The child then calls exit(7) with its device open. The walk's stores and
+ * control writes meet that link; at exit nothing may wait for room (backend.h, rdmany_at_exit): the exit ends within
+ * about 100 ms per link, its status unchanged.
+ *
+ * The link has no helper thread (RDMANY_TB_HELPER_US=0), so that the lock is free every run: a helper pushes the
+ * waiting datagrams and waits for room inside the link's lock, and the exit then mostly meets a lock another thread
+ * holds (exit-lock-held's case), but now and then takes the lock between two of the helper's passes and meets the
+ * same link with no room. The keep-alive's time-out is set to a minute, so that the link is not given up by the
+ * peer's silence while the exit is measured (5 s at most).
+ *   exit-window-full  the peer's window is used up: the link's flow control holds the burst back (tb_flush:
+ *                     tb_burst_may_go is 0)
+ *   exit-ring-full    the link's ring has no room: the link holds the sender back and the window is not counted
+ *                     (RDMANY_SIM_HWFC=1, and zero copy, RDMANY_LINK_ZC=1, under which both ends announce it), so the
+ *                     link refuses the burst (tb_flush: tb_burst_put gives -EAGAIN)
+ * exit-lock-held above is the row for a lock that another thread holds at exit (a holder parked in it); these two
+ * are the rows for a free lock and a link with no room.
+ */
+#define EWF_LIMIT_MS 5000u
+#define EWF_SENDS    1024u
+
+/* Another process's state as one letter, 'T' when it is stopped (by SIGSTOP), 0 when it cannot be read: on Linux
+ * from /proc/<pid>/stat, on macOS from the kernel's process table (sysctl KERN_PROC_PID, p_stat SSTOP); /proc is
+ * Linux's only. `path` is scratch room for the Linux form. */
+static char proc_state(pid_t pid, char *path, size_t size)
+{
+#if defined(__APPLE__)
+	struct kinfo_proc kp;
+	size_t len = sizeof(kp);
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid };
+
+	(void)path;
+	(void)size;
+	memset(&kp, 0, sizeof(kp));
+	if (sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0)
+		return 0;
+	return kp.kp_proc.p_stat == SSTOP ? 'T' : 'R';
+#else
+	char state = 0;
+	FILE *f;
+
+	snprintf(path, size, "/proc/%d/stat", (int)pid);
+	f = fopen(path, "r");
+	if (f) {
+		if (fscanf(f, "%*d (%*[^)]) %c", &state) != 1)
+			state = 0;
+		fclose(f);
+	}
+	return state;
+#endif
+}
+
+/* Port 1 measures the exit of its child from its announcement; port 2 is continued however the child ended. */
+static void sc_exit_full_a(void)
+{
+	char path[64];
+	int st = 0, timedout = 0, ended = 0;
+	pid_t pid, peer = 0;
+	char state = 0;
+	uint64_t t0, ms = 0;
+
+	fflush(stdout);
+	fflush(stderr);
+	pid = fork();
+	CHECK(pid >= 0, "fork: %s", strerror(errno));
+	if (!pid) {
+		struct udq q;
+		struct ibv_qp_init_attr init;
+		struct ibv_qp_attr attr;
+		union ibv_gid pgid;
+		uint32_t pqpn;
+		uint16_t plid;
+
+		udq_open(&q, 8);
+		udq_exchange(&q, 2, "ewf", &pqpn, &pgid, &plid);
+		struct ibv_ah *ah = udq_ah(&q, &pgid, plid, 1);
+		CHECK(udq_send(&q, q.qp, ah, pqpn, UD_QKEY, 32, 64, 0, 0, 0) == 0, "post_send");
+		udq_sent(&q, 0);
+		/* a second datagram queue pair whose send queue outgrows the link's room (its sends are never polled: a
+		 * poll would commit the link and wait there for room, as it may outside the exit) */
+		memset(&init, 0, sizeof(init));
+		init.send_cq = init.recv_cq = q.cq;
+		init.cap.max_send_wr = EWF_SENDS;
+		init.cap.max_recv_wr = 1;
+		init.cap.max_send_sge = init.cap.max_recv_sge = 4;     /* (udq_send gathers from two pieces) */
+		init.qp_type = IBV_QPT_UD;
+		struct ibv_qp *fill = ibv_create_qp(q.h.pd, &init);
+		CHECK(fill != NULL, "create_qp(UD, %u sends): %s", EWF_SENDS, strerror(errno));
+		memset(&attr, 0, sizeof(attr));
+		attr.qp_state = IBV_QPS_INIT;
+		attr.port_num = 1;
+		attr.qkey = UD_QKEY;
+		CHECK(ibv_modify_qp(fill, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY) == 0, "UD INIT");
+		attr.qp_state = IBV_QPS_RTR;
+		CHECK(ibv_modify_qp(fill, &attr, IBV_QP_STATE) == 0, "UD RTR");
+		attr.qp_state = IBV_QPS_RTS;
+		CHECK(ibv_modify_qp(fill, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN) == 0, "UD RTS");
+		CHECK(oob_get("ewf-b-got", 20000) == 1, "port 2 took the first datagram");
+		oob_put("ewf-up", 1);
+		CHECK(oob_get("ewf-stopped", 20000) == 1, "port 2 stopped");
+		/* more datagrams of 4 KiB than the link's window or ring takes (each about a frame; the simulated cable's
+		 * window is 248 frames, its ring 256): what has no room waits in the queue, the link's burst open */
+		for (uint32_t i = 0; i < EWF_SENDS; i++) {
+			int rc = udq_send(&q, fill, ah, pqpn, UD_QKEY, 32 + (int)(i % 32), 4096, i + 1, 0, 0);
+
+			CHECK(rc == 0, "post_send %u: %s", i + 1, strerror(rc));
+		}
+		oob_put("ewf-exiting", 1);
+		exit(7);                        /* the device open, the link with no room: the walk at exit runs */
+	}
+	/* the child's link is up: port 2 stopped */
+	for (uint64_t end = now_ms() + 30000; !oob_exists("ewf-up") && !ended && now_ms() < end; nap_ms(1))
+		ended = waitpid(pid, &st, WNOHANG) == pid;
+	if (!ended && oob_exists("ewf-up")) {
+		peer = (pid_t)oob_get("ewf-b-pid", 1000);
+		CHECK(kill(peer, SIGSTOP) == 0, "stop port 2: %s", strerror(errno));
+		for (uint64_t end = now_ms() + 10000; state != 'T' && now_ms() < end; nap_ms(1))
+			state = proc_state(peer, path, sizeof(path));
+		oob_put("ewf-stopped", 1);
+		for (uint64_t end = now_ms() + 30000; !oob_exists("ewf-exiting") && !ended && now_ms() < end; nap_ms(1))
+			ended = waitpid(pid, &st, WNOHANG) == pid;
+	}
+	t0 = now_ms();
+	int announced = !ended && oob_exists("ewf-exiting");
+	if (announced) {
+		for (;;) {
+			if (waitpid(pid, &st, WNOHANG) == pid)
+				break;
+			if (now_ms() - t0 > EWF_LIMIT_MS) {
+				kill(pid, SIGKILL);
+				waitpid(pid, &st, 0);
+				timedout = 1;
+				break;
+			}
+			nap_ms(1);
+		}
+		ms = now_ms() - t0;
+	} else if (!ended) {
+		kill(pid, SIGKILL);
+		waitpid(pid, &st, 0);
+	}
+	if (peer)
+		kill(peer, SIGCONT);
+	oob_put("ewf-done", 1);
+	CHECK(!ended, "the child ended before its exit was measured: status 0x%x", st);
+	CHECK(state == 'T', "port 2 did not stop (state %c)", state ? state : '?');
+	CHECK(announced, "the child did not reach its exit within 30 s of port 2's stop");
+	CHECK(!timedout, "the exit was still waiting after %u ms: its walk waits for room toward a peer that takes "
+	      "nothing", EWF_LIMIT_MS);
+	printf("  [port %u] the exit took %llu ms toward a peer that takes nothing (the bound: about 100 ms a link)\n",
+	       g_port, (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 7, "the exit's status 0x%x (exit(7): 7 expected)", st);
+	CHECK(ms < 1000, "the exit took %llu ms, more than its bound allows", (unsigned long long)ms);
+}
+
+static void sc_exit_full_b(void)
+{
+	struct udq q;
+	struct ibv_wc wc;
+	union ibv_gid pgid;
+	uint32_t pqpn;
+	uint16_t plid;
+
+	udq_open(&q, 32);
+	for (int slot = 0; slot < 32; slot++)
+		CHECK(udq_recv(&q, q.qp, slot, UD_SLOT) == 0, "post_recv");
+	udq_exchange(&q, 1, "ewf", &pqpn, &pgid, &plid);
+	oob_put("ewf-b-pid", (uint32_t)getpid());
+	CHECK(udq_poll(&q, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV,
+	      "the first datagram from port 1");
+	oob_put("ewf-b-got", 1);
+	oob_get("ewf-done", 120000);            /* stopped meanwhile, continued at the end */
+	udq_close(&q);
+}
+
+/*
+ * link-r2-made-good and link-r2-ends-link: stage R2's default by link (backend_link.c, TB_R2_DEFAULT; link.h,
+ * RDMANY_LINK_CAP_R2_COSTS: off by default on a join of cables and on Apple's Thunderbolt 5 link, on elsewhere). Port 2 sends
+ * one reliable message whose first frame port 1's link damages once (RDMANY_SIM_DAMAGE / _EMU_DAMAGE "mark1:1").
+ * Where both ends send frames again the message arrives (link-r2-made-good). Where either does not, port 1 gives the
+ * link up at the damaged frame, its receive fails, and the sender's message fails once that end is gone
+ * (link-r2-ends-link, as r2-peer-without). Each side first takes the settings of RDMANY_TEST_ENV_<its port>
+ * ("NAME=value ..."), so that a run can give one end a setting the other lacks; tests/rdmany/engine/run.sh gives the link
+ * type and the settings, and reads the lines the ends print. Their names do not begin with "r2-": the runner leaves
+ * RDMANY_LINK_R2 as the environment has it.
+ */
+static void link_r2_env(void)
+{
+	char key[40], copy[256], *save = NULL;
+
+	snprintf(key, sizeof(key), "RDMANY_TEST_ENV_%u", g_port);
+	const char *v = getenv(key);
+	if (!v || !*v)
+		return;
+	snprintf(copy, sizeof(copy), "%s", v);
+	for (char *w = strtok_r(copy, " ", &save); w; w = strtok_r(NULL, " ", &save)) {
+		char *eq = strchr(w, '=');
+		if (eq) {
+			*eq = 0;
+			setenv(w, eq + 1, 1);
+		}
+	}
+}
+
+static void link_r2_send(int good)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	link_r2_env();
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr && link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	r2_mark(buf, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	if (good)
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.wr_id == 1 && wc.status == IBV_WC_SUCCESS,
+		      "a reliable message whose frame came damaged at the peer: status %d (frames sent again should have made "
+		      "it good)", wc.status);
+	else
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.wr_id == 1 && wc.status != IBV_WC_SUCCESS,
+		      "a reliable message whose frame came damaged at a peer that gives the link up there: status %d (a "
+		      "failure expected: frames are not sent again on this link)", wc.status);
+	oob_get("lr2-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void link_r2_recv(int good)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	link_r2_env();
+	r2_faults("DAMAGE", "mark1:1");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr && post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (good) {
+		CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.byte_len == 1000 &&
+		      r2_marked(buf, 1000, 1, 1), "the message whose frame came damaged: status %d, %u bytes (frames sent "
+		      "again should have made it good)", wc.status, wc.byte_len);
+		oob_put("lr2-done", 1);
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status != IBV_WC_SUCCESS,
+	      "a damaged frame on a link where frames are not sent again: the receive came back with status %d (the link "
+	      "should have been given up there)", wc.status);
+	oob_put("lr2-done", 1);
+	nap_ms(50);
+	_exit(0);                               /* gone: the sender learns it, and its message fails */
+}
+
+static void sc_link_r2_good_a(void) { link_r2_send(1); }
+static void sc_link_r2_good_b(void) { link_r2_recv(1); }
+static void sc_link_r2_ends_a(void) { link_r2_send(0); }
+static void sc_link_r2_ends_b(void) { link_r2_recv(0); }
+
+/* An end that does not announce stage R2 (RDMANY_LINK_R2=0), its link damaging one frame: stage R1
+ * holds toward it, both ways. That end gives the link up at the damaged frame, its receive fails; the sender's
+ * reliable message, never taken, fails once that end is gone. */
+static void sc_r2_without_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	r2_mark(buf, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 20000) == 1 && wc.wr_id == 1 && wc.status != IBV_WC_SUCCESS,
+	      "a reliable message toward an end that gave its link up at a damaged frame: status %d", wc.status);
+	oob_get("r2-without-done", 20000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_without_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_R2", "0", 1);
+	r2_faults("DAMAGE", "mark1:1");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 15000) == 1 && wc.status != IBV_WC_SUCCESS,
+	      "a damaged frame on a link without stage R2: the receive came back with status %d", wc.status);
+	oob_put("r2-without-done", 1);
+	nap_ms(50);
+	_exit(0);                               /* gone: the sender learns it, and its message fails */
+}
+
+/*
+ * Units sent again after the receive they filled has completed, and where a peer may write (backend_link.c, "What a
+ * peer may write"): a receive's place in caller memory closes when its message arrives, and a resend of that message
+ * must neither land there nor count as a stray write. Port 2 sends 400 messages of 64 to 6,000 bytes, each into a
+ * receive in place at port 1 (RDMANY_EAGER=0, eight posted), with a short time-out (RDMANY_LINK_R2_RTO_MS=2), every
+ * 17th frame reaching it dropped and 25 in a row from the 40th (every seventh, as at first, leaves a loss in every
+ * round of seven frames or more: a round with a loss in it counts a try until the peer has all that was sent when it
+ * began, backend_link.c, tb_r2_trim, and the link is then given up): acknowledgements it lacks (none at all for those
+ * 25) make it send again units that port 1 has taken already, whose receives have completed (their places
+ * closed); and credits of port 1's that it lacks are sent again by port 1 in turn. Each message has a buffer of its
+ * own (eight receives posted at a time, the next one into the next buffer), zeroed once its message is checked: a
+ * unit applied a second time can only land where no receive is open, and shows as a stray write and as bytes in a
+ * zeroed buffer. With the buffers used again, as at first, such a unit could land in the next receive's open place
+ * and be overwritten by that receive's own message, unseen (a build that applies those units again passed on the
+ * simulated cable). Every message arrives once and whole, each send completes, port 1 let pass units it had taken
+ * (r2_dups) and counted no stray write, and port 2 sent frames again (r2_resent). With stage R2 off, the first
+ * frame dropped ends the link: a run that must fail.
+ */
+#define R2_CLOSED_MSGS  400u
+#define R2_CLOSED_SLOT  8192u
+#define R2_CLOSED_DEPTH 8u
+
+#ifndef main
+static uint32_t r2_closed_len(uint32_t i)
+{
+	return 64u + (i * 2731u) % 5937u;
+}
+
+static void sc_r2_closed_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+
+	setenv("RDMANY_EAGER", "0", 1);        /* a credit per receive, each in place */
+	/* this end's frames are lost as often (a round with a loss in it counts a try, until the peer has all that
+	 * was sent when it began: tb_r2_trim) */
+	setenv("RDMANY_LINK_R2_RETRIES", "50", 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 8, R2_CLOSED_DEPTH, 64);
+	uint8_t *buf = page_alloc(R2_CLOSED_MSGS * R2_CLOSED_SLOT);     /* a buffer per message, never used again */
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_CLOSED_MSGS * R2_CLOSED_SLOT, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t k = 0; k < R2_CLOSED_DEPTH; k++)
+		CHECK(post_recv(&l, mr, buf + k * R2_CLOSED_SLOT, R2_CLOSED_SLOT, k) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	rdmany_debug_helper_stats(&st, 1);         /* counted from here */
+	for (uint32_t i = 0; i < R2_CLOSED_MSGS; i++) {
+		uint32_t k = i, len = r2_closed_len(i);
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == k,
+		      "message %u: status %d, wr_id %llu", i, wc.status, (unsigned long long)wc.wr_id);
+		CHECK(wc.byte_len == len && same(buf + k * R2_CLOSED_SLOT, len, i), "message %u (%u bytes): the payload differs", i,
+		      len);
+		memset(buf + k * R2_CLOSED_SLOT, 0, R2_CLOSED_SLOT);     /* a resend that landed would show */
+		if (i + R2_CLOSED_DEPTH < R2_CLOSED_MSGS)
+			CHECK(post_recv(&l, mr, buf + (size_t)(i + R2_CLOSED_DEPTH) * R2_CLOSED_SLOT, R2_CLOSED_SLOT,
+					i + R2_CLOSED_DEPTH) == 0, "post_recv");
+	}
+	oob_get("r2-closed-sent", 30000);       /* every send of the peer has completed */
+	nap_ms(100);                            /* what it still sends again comes, and is let pass */
+	CHECK(ibv_poll_cq(l.cq, 1, &wc) == 0, "a message more than the %u sent", R2_CLOSED_MSGS);
+	rdmany_debug_helper_stats(&st, 0);
+	printf("  [port %u] units taken already and let pass: %llu, frames damaged %llu, losses %llu, writes dropped %llu\n",
+	       g_port, (unsigned long long)st.r2_dups, (unsigned long long)st.r2_damaged, (unsigned long long)st.r2_losses,
+	       (unsigned long long)st.stray);
+	fflush(stdout);
+	CHECK(st.r2_dups > 0, "no unit came again after it was taken: the case this scenario is for did not happen");
+	CHECK(st.stray == 0, "%llu writes of the peer's counted as dropped: a unit sent again was applied after its receive "
+	      "closed, or one was refused while it was open", (unsigned long long)st.stray);
+	for (uint32_t k = 0; k < R2_CLOSED_MSGS; k++)
+		for (uint32_t b = 0; b < R2_CLOSED_SLOT; b++)
+			CHECK(buf[(size_t)k * R2_CLOSED_SLOT + b] == 0, "buffer %u byte %u was written after its message was taken",
+			      k, b);
+	oob_put("r2-closed-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_closed_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_R2_RTO_MS", "2", 1);
+	setenv("RDMANY_LINK_R2_RETRIES", "50", 1);
+	r2_faults("DROP", "/17,40+25");
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(R2_CLOSED_SLOT);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_CLOSED_SLOT, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	rdmany_debug_helper_stats(&st, 1);
+	for (uint32_t i = 0; i < R2_CLOSED_MSGS; i++) {
+		uint32_t len = r2_closed_len(i);
+		fill(buf, len, i);
+		CHECK(post_send(&l, mr, buf, len, i) == 0, "post_send");
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == i, "send %u: status %d", i,
+		      wc.status);
+	}
+	rdmany_debug_helper_stats(&st, 0);
+	printf("  [port %u] rounds sent again %llu, frames sent again %llu\n", g_port, (unsigned long long)st.r2_rounds,
+	       (unsigned long long)st.r2_resent);
+	fflush(stdout);
+	CHECK(st.r2_resent > 0, "no frame was sent again: the faults did not hit");
+	oob_put("r2-closed-sent", 1);
+	oob_get("r2-closed-done", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+#else
+/* through the provider: the engine's statistics are not exported */
+static void sc_r2_closed_a(void)
+{
+	printf("  (r2-resent-closed: the engine's own build only)\n");
+}
+
+static void sc_r2_closed_b(void)
+{
+}
+#endif
+
+/*
+ * A one-sided request waiting at a program that polls only its send completion queue when its peer's process is
+ * replaced (rma-wait-sendcq-read, -write, -atomic; the review's Round 30, C1). Port 1's reliable queue pair has a send
+ * queue it polls and a receive queue it never polls. Its peer at port 2 stops reading (rdmany_debug_rx_deaf), port 1
+ * posts a read, a signalled write or a fetch-and-add, which is never answered, and the peer's process ends; a new one
+ * opens port 2, and its hello ends the link's session at port 1 (backend_link.c, tb_peer_reset, tb_rma_session_end:
+ * the queue pair's one-sided entry refused, RDMANY_WIRE_RNAK_QP_ERR). The request must complete in error within RW_BOUND_MS of
+ * the new process being up, polled on the send queue alone (verbs_front.c, held_progress). Before, it waited for a look of
+ * its channel, which a poll of the send queue never makes: for ever. Must fail: rma-wait-sendcq-read-waits-is-caught
+ * (RDMANY_TEST_RMA_END_WAITS=1, the suite's builds only: the wait as before), at the row's own limit, RW_LIMIT_MS.
+ * The engine's own front only (the peer's deafness is a test entry of its build).
+ */
+#define RW_BOUND_MS 2000                /* the request fails within this of the new process being up */
+#define RW_LIMIT_MS 5000                /* the row's own limit: past it the request is said not failed */
+
+#ifndef main
+extern int rdmany_debug_rx_deaf(int on);
+
+static void rw_requester(enum ibv_wr_opcode op)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+	const char *name = op == IBV_WR_RDMA_READ ? "read" : op == IBV_WR_RDMA_WRITE ? "signalled write" : "fetch-and-add";
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_cq *rcq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);  /* the receive queue's: never polled */
+	CHECK(mr && rcq, "reg_mr, create_cq");
+	l.h = &h;
+	l.peer = 2;
+	l.cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);                /* the send queue's: the only one polled */
+	CHECK(l.cq != NULL, "create_cq");
+	memset(&init, 0, sizeof(init));
+	init.send_cq = l.cq;
+	init.recv_cq = rcq;
+	init.cap.max_send_wr = init.cap.max_recv_wr = 8;
+	init.cap.max_send_sge = init.cap.max_recv_sge = 2;
+	init.qp_type = IBV_QPT_RC;
+	CHECK((l.qp = ibv_create_qp(h.pd, &init)) != NULL, "create_qp");
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("rw");
+	/* up, and the peer answers: one signalled write, its completion on the send queue */
+	fill(buf, 64, 1);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the first write: status %d",
+	      wc.status);
+	oob_put("rw-up", 1);
+	oob_get("rw-deaf", 10000);              /* the peer reads nothing from now on */
+	if (op == IBV_WR_ATOMIC_FETCH_AND_ADD)
+		CHECK(post_atomic(&l, op, mr, buf + 4096, 8, r.addr + 8, r.rkey, 1, 0, 2, IBV_SEND_SIGNALED) == 0, "post_atomic");
+	else
+		CHECK(post_rma(&l, op, mr, buf + 4096, 64, r.addr + 64, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&l, &wc, 300) == 0, "the %s completed (status %d) while its peer read nothing", name, wc.status);
+	oob_put("rw-posted", 1);
+	oob_get("rw-new-up", 20000);            /* the peer's process replaced, the new one up */
+	uint64_t t0 = now_ms();
+	int got = poll_one(&l, &wc, RW_LIMIT_MS);
+	uint64_t ms = now_ms() - t0;
+	printf("  [port 1] the %s waiting at a send-queue-only poller: %s %llu ms after the peer's new process was up\n",
+	       name, got ? ibv_wc_status_str(wc.status) : "nothing", (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(got == 1, "a %s waiting at a send-queue-only poller was not failed within %d ms of the peer's replacement",
+	      name, RW_LIMIT_MS);
+	CHECK(wc.wr_id == 2 && wc.status != IBV_WC_SUCCESS, "the %s: wr_id %llu status %d", name,
+	      (unsigned long long)wc.wr_id, wc.status);
+	CHECK(ms <= RW_BOUND_MS, "the %s failed %llu ms after the peer's replacement, past the bound of %d ms", name,
+	      (unsigned long long)ms, RW_BOUND_MS);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l.qp->state);
+	oob_put("rw-done", 1);
+	CHECK(ibv_destroy_qp(l.qp) == 0 && ibv_destroy_cq(l.cq) == 0 && ibv_destroy_cq(rcq) == 0, "destroy");
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void rw_old(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "rw");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("rw-up", 20000);
+	CHECK(rdmany_debug_rx_deaf(1) == 0, "rdmany_debug_rx_deaf");
+	oob_put("rw-deaf", 1);
+	oob_get("rw-posted", 20000);
+	oob_put("rw-old-pid", (uint32_t)getpid());
+	_exit(0);                               /* no close: as a process killed, or a librdmacm program's exit */
+}
+
+static void rw_new(void)
+{
+	struct host h;
+
+	pid_t pid = (pid_t)oob_get("rw-old-pid", 30000);
+	for (uint64_t end = now_ms() + 5000; kill(pid, 0) == 0;) {
+		CHECK(now_ms() < end, "the peer's first process did not end");
+		nap_ms(1);
+	}
+	host_open(&h);                          /* its link's hello: a new process of port 2's */
+	oob_put("rw-new-up", 1);
+	oob_get("rw-done", 30000);
+	host_close(&h);
+}
+
+static void sc_rw_read_a(void) { rw_requester(IBV_WR_RDMA_READ); }
+static void sc_rw_write_a(void) { rw_requester(IBV_WR_RDMA_WRITE); }
+static void sc_rw_atomic_a(void) { rw_requester(IBV_WR_ATOMIC_FETCH_AND_ADD); }
+#endif
+
+/*
+ * A one-sided request posted on a queue pair whose peer session has ended (rma-after-end-read, -write, -atomic,
+ * rma-after-closed-read; item 6 of the branch rdmany-base-020-closedsession). Port 1's reliable queue pair is bound to
+ * port 2's first process, which answers one signalled write. Then:
+ *   rma-after-end-*: that process ends without a word (_exit, no walk: its header stays READY) and a new process opens
+ *     port 2, whose hello ends the session at port 1;
+ *   rma-after-closed-read: that process stores CLOSED into its own header in port 1's memory and lives on (its
+ *     orderly end, as the walk at exit stores it).
+ * Port 1 then posts the request on the old queue pair. It is refused at its post: it completes with a flush error
+ * within AE_BOUND_MS, the queue pair is in the error state, and one line says why (verbs_front.c, rma_post_refused: once per
+ * queue pair; a second request posted is flushed without a second line). Its cause, as a glue reads it: 2 ("failed
+ * otherwise") after a replacement, 1 ("its peer closed in order") after the closed header. After a replacement, a
+ * new queue pair bound to the new process is served the same request. The flush at the post is the transport's own
+ * (the channel's look at the post, chan_closed_at_post), pinned here; the line is new. Must fail:
+ * rma-after-end-read-silent-is-caught (RDMANY_TEST_RMA_POST_SILENT=1, the suite's builds only: no line, as before),
+ * at "the line of a one-sided request refused at its post".
+ */
+#define AE_BOUND_MS 100
+
+#ifndef main
+#ifdef RDMANY_TESTING
+extern int rdmany_debug_qp_store_header(struct ibv_qp *qp, uint64_t off, const void *src, size_t n);
+#endif
+static int g_ae_closed;                 /* rma-after-closed-read */
+
+/* Count the lines holding `what` in the bytes stderr received while `cap` stood for it; they are written on to stderr. */
+static int ae_count(FILE *cap, const char *what)
+{
+	char line[1024];
+	int n = 0;
+
+	rewind(cap);
+	while (fgets(line, sizeof(line), cap)) {
+		fputs(line, stderr);
+		n += strstr(line, what) != NULL;
+	}
+	return n;
+}
+
+static void ae_requester(enum ibv_wr_opcode op)
+{
+	struct host h;
+	struct link l, l2;
+	struct ibv_wc wc;
+	const char *name = op == IBV_WR_RDMA_READ ? "read" : op == IBV_WR_RDMA_WRITE ? "signalled write" : "fetch-and-add";
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	link_create(&l, &h, 2, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("ae");
+	fill(buf, 64, 1);
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the first write: status %d",
+	      wc.status);
+	oob_put("ae-up", 1);
+	oob_get(g_ae_closed ? "ae-closed-stored" : "ae-new-up", 20000);
+	nap_ms(50);                             /* this end's link takes the new hello, or the CLOSED store (its helper) */
+	/* the request on the old queue pair, then a second one, stderr kept meanwhile */
+	FILE *cap = tmpfile();
+	CHECK(cap != NULL, "tmpfile");
+	fflush(stderr);
+	int saved = dup(2);
+	CHECK(saved >= 0 && dup2(fileno(cap), 2) >= 0, "stderr kept");
+	int rc[2], got[2];
+	enum ibv_wc_status st[2] = { IBV_WC_SUCCESS, IBV_WC_SUCCESS };
+	uint64_t ms = 0;
+	for (int i = 0; i < 2; i++) {
+		uint64_t t0 = now_ms();
+		if (op == IBV_WR_ATOMIC_FETCH_AND_ADD)
+			rc[i] = post_atomic(&l, op, mr, buf + 4096, 8, r.addr + 8, r.rkey, 1, 0, 10 + i, IBV_SEND_SIGNALED);
+		else
+			rc[i] = post_rma(&l, op, mr, buf + 4096, 64, r.addr + 64, r.rkey, 10 + i, IBV_SEND_SIGNALED, 0);
+		got[i] = rc[i] ? 0 : poll_one(&l, &wc, AE_BOUND_MS * 10);
+		if (got[i])
+			st[i] = wc.status;
+		if (!i)
+			ms = now_ms() - t0;
+	}
+	fflush(stderr);
+	CHECK(dup2(saved, 2) >= 0, "stderr back");
+	close(saved);
+	int lines = ae_count(cap, "refused at its post");
+	fclose(cap);
+	int cause = qp_cause(l.qp);
+	printf("  [port 1] a %s on the queue pair bound in the ended session: %s in %llu ms; a second one: %s; lines %d; "
+	       "cause %d\n", name, got[0] ? ibv_wc_status_str(st[0]) : "nothing", (unsigned long long)ms,
+	       got[1] ? ibv_wc_status_str(st[1]) : "nothing", lines, cause);
+	fflush(stdout);
+	CHECK(!rc[0] && got[0] == 1 && st[0] == IBV_WC_WR_FLUSH_ERR, "the %s on the queue pair bound in the ended session: "
+	      "post %d, %s, not flushed at its post", name, rc[0], got[0] ? ibv_wc_status_str(st[0]) : "no completion");
+	CHECK(ms <= AE_BOUND_MS, "the %s was flushed %llu ms after its post, past %d ms", name, (unsigned long long)ms,
+	      AE_BOUND_MS);
+	CHECK(rc[1] || (got[1] == 1 && st[1] != IBV_WC_SUCCESS), "the second %s: post %d, %s", name, rc[1],
+	      got[1] ? ibv_wc_status_str(st[1]) : "no completion");
+	CHECK(lines == 1, "the line of a one-sided request refused at its post was written %d times, not once", lines);
+	CHECK(l.qp->state == IBV_QPS_ERR, "the queue pair must be in the error state (%d)", l.qp->state);
+	CHECK(cause == (g_ae_closed ? 1 : 2), "the queue pair's cause reads %d, not %d", cause, g_ae_closed ? 1 : 2);
+	if (!g_ae_closed) {
+		/* the new process is served the same request on a new queue pair */
+		link_create(&l2, &h, 2, 8, 8, 64);
+		CHECK(link_connect(&l2, 1) == 0, "connect to the new process");
+		struct rref r2 = rref_get("ae2");
+		if (op == IBV_WR_ATOMIC_FETCH_AND_ADD)
+			CHECK(post_atomic(&l2, op, mr, buf + 4096, 8, r2.addr + 8, r2.rkey, 1, 0, 20, IBV_SEND_SIGNALED) == 0,
+			      "post_atomic");
+		else
+			CHECK(post_rma(&l2, op, mr, buf + 4096, 64, r2.addr + 64, r2.rkey, 20, IBV_SEND_SIGNALED, 0) == 0,
+			      "post_rma");
+		CHECK(poll_one(&l2, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 20, "the %s toward the "
+		      "new process: status %d", name, wc.status);
+		link_destroy(&l2);
+	}
+	oob_put("ae-done", 1);
+	link_destroy(&l);
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void ae_old(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "ae");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("ae-up", 20000);
+	if (g_ae_closed) {
+#ifdef RDMANY_TESTING
+		uint32_t closed = RDMANY_STATE_CLOSED;
+		CHECK(rdmany_debug_qp_store_header(l.qp, RDMANY_HDR_STATE, &closed, sizeof(closed)) == 0, "the CLOSED store");
+#endif
+		oob_put("ae-closed-stored", 1);
+		oob_get("ae-done", 20000);
+		_exit(0);
+	}
+	oob_put("ae-old-pid", (uint32_t)getpid());
+	_exit(0);                               /* no walk: its header stays READY, as a process killed */
+}
+
+static void ae_new(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+
+	pid_t pid = (pid_t)oob_get("ae-old-pid", 30000);
+	for (uint64_t end = now_ms() + 5000; kill(pid, 0) == 0;) {
+		CHECK(now_ms() < end, "the peer's first process did not end");
+		nap_ms(1);
+	}
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);                          /* its link's hello: a new process of port 2's */
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "ae2");
+	oob_put("ae-new-up", 1);
+	CHECK(link_connect(&l, 1) == 0, "connect");
+	oob_get("ae-done", 30000);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_ae_read_a(void) { ae_requester(IBV_WR_RDMA_READ); }
+static void sc_ae_write_a(void) { ae_requester(IBV_WR_RDMA_WRITE); }
+static void sc_ae_atomic_a(void) { ae_requester(IBV_WR_ATOMIC_FETCH_AND_ADD); }
+#ifdef RDMANY_TESTING
+static void sc_aec_read_a(void) { g_ae_closed = 1; ae_requester(IBV_WR_RDMA_READ); }
+static void sc_aec_old(void) { g_ae_closed = 1; ae_old(); }
+#else
+static void sc_aec_read_a(void) { printf("  rma-after-closed-read: needs the suite's build of the library\n"); }
+static void sc_aec_old(void) { }
+#endif
+#endif
+
+/*
+ * The answer of a read or an atomic that comes after its request completed in error is not stored
+ * (rma-late-answer-read, -atomic; the protection review's M3, pinned for the review's Round 30, C2: backend_link.c,
+ * tb_rma_data stores nothing for an entry refused or in the error state). Port 2 stops reading (rdmany_debug_rx_deaf);
+ * port 1 posts the request, moves its queue pair to the error state, takes the request's completion in error, and
+ * writes a canary over the request's buffer; port 2 then reads again and answers. The canary must be intact after the
+ * answer. Must fail: rma-late-answer-read-stored-is-caught (RDMANY_TEST_RMA_DATA_AFTER_FAIL=1, the suite's builds
+ * only: the answer stored as before M3), at "the read's buffer was written after its request completed in error".
+ *
+ * rma-closed-late-answer-read, -atomic (candidate 1, the review's Round 30, D3): the same, but the request fails because
+ * port 2's header reads closed in port 1's memory, not by the application's move to the error state. Port 2, deaf,
+ * stores CLOSED into its own header there (rdmany_debug_qp_store_header, the suite's build) and lives on; port 1's
+ * request completes in error at a poll (its channel and, through rdmany_rma_ops.peer_closed, its one-sided entry), and
+ * port 2's answer, which comes after, is not stored. Must fail: rma-closed-late-answer-read-stored-is-caught
+ * (RDMANY_TEST_RMA_DATA_AFTER_FAIL=1), at the same check.
+ */
+#ifndef main
+#ifdef RDMANY_TESTING
+extern int rdmany_debug_qp_store_header(struct ibv_qp *qp, uint64_t off, const void *src, size_t n);
+#endif
+static int g_la_closed;                 /* rma-closed-late-answer-*: the request fails at port 2's closed header */
+
+static void la_requester(enum ibv_wr_opcode op)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct ibv_qp_attr attr;
+	const char *name = op == IBV_WR_RDMA_READ ? "read" : "fetch-and-add";
+	uint32_t len = op == IBV_WR_RDMA_READ ? 64 : 8;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	link_create(&l, &h, 2, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("la");
+	/* up, and the peer answers: one read */
+	CHECK(post_rma(&l, IBV_WR_RDMA_READ, mr, buf, 64, r.addr, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1, "the first read: status %d",
+	      wc.status);
+	oob_put("la-up", 1);
+	oob_get("la-deaf", 10000);
+	if (op == IBV_WR_ATOMIC_FETCH_AND_ADD)
+		CHECK(post_atomic(&l, op, mr, buf + 4096, 8, r.addr + 8, r.rkey, 1, 0, 2, IBV_SEND_SIGNALED) == 0, "post_atomic");
+	else
+		CHECK(post_rma(&l, op, mr, buf + 4096, 64, r.addr + 64, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&l, &wc, 300) == 0, "the %s completed (status %d) while its peer read nothing", name, wc.status);
+	if (g_la_closed) {
+		/* the peer's header reads closed in this end's memory, the peer alive and deaf */
+		oob_put("la-store-closed", 1);
+		oob_get("la-closed-stored", 10000);
+	} else {
+		memset(&attr, 0, sizeof(attr));
+		attr.qp_state = IBV_QPS_ERR;
+		CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE) == 0, "to the error state");
+	}
+	CHECK(poll_one(&l, &wc, 2000) == 1 && wc.wr_id == 2 && wc.status != IBV_WC_SUCCESS, "the %s's completion in error "
+	      "(wr_id %llu, status %d)%s", name, (unsigned long long)wc.wr_id, wc.status,
+	      g_la_closed ? " after its peer's header read closed" : "");
+	memset(buf + 4096, 0xA5, len);          /* the application's own use of the buffer, after the completion */
+	oob_put("la-failed", 1);
+	oob_get("la-answered", 10000);
+	nap_ms(300);                            /* the answer taken by this end's link meanwhile */
+	unsigned changed = 0;
+	for (uint32_t i = 0; i < len; i++)
+		changed += buf[4096 + i] != 0xA5;
+	printf("  [port 1] the %s's buffer after its completion in error and the peer's answer: %u of %u bytes changed\n",
+	       name, changed, len);
+	fflush(stdout);
+	CHECK(!changed, "the %s's buffer was written after its request completed in error (%u of %u bytes)", name, changed,
+	      len);
+	oob_put("la-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void la_responder(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 1, 4, 4, 16);
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, "la");
+	memset(m.buf, 0x3C, 4096);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	oob_get("la-up", 20000);
+	CHECK(rdmany_debug_rx_deaf(1) == 0, "rdmany_debug_rx_deaf");
+	oob_put("la-deaf", 1);
+	if (g_la_closed) {
+#ifdef RDMANY_TESTING
+		uint32_t closed = RDMANY_STATE_CLOSED;
+
+		oob_get("la-store-closed", 20000);
+		/* CLOSED into this end's header in port 1's memory, as the walk at exit would store it; this process lives on */
+		CHECK(rdmany_debug_qp_store_header(l.qp, RDMANY_HDR_STATE, &closed, sizeof(closed)) == 0, "the CLOSED store");
+		oob_put("la-closed-stored", 1);
+#endif
+	}
+	oob_get("la-failed", 20000);
+	CHECK(rdmany_debug_rx_deaf(0) == 0, "rdmany_debug_rx_deaf");
+	nap_ms(300);                            /* the request read and answered by this end's link meanwhile */
+	oob_put("la-answered", 1);
+	oob_get("la-done", 20000);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_la_read_a(void) { la_requester(IBV_WR_RDMA_READ); }
+static void sc_la_atomic_a(void) { la_requester(IBV_WR_ATOMIC_FETCH_AND_ADD); }
+#ifdef RDMANY_TESTING
+static void sc_lac_read_a(void) { g_la_closed = 1; la_requester(IBV_WR_RDMA_READ); }
+static void sc_lac_atomic_a(void) { g_la_closed = 1; la_requester(IBV_WR_ATOMIC_FETCH_AND_ADD); }
+static void sc_lac_responder(void) { g_la_closed = 1; la_responder(); }
+#else
+/* the library as built to be used has no CLOSED store of a living process: the rows say so and pass */
+static void sc_lac_read_a(void) { printf("  rma-closed-late-answer-*: needs the suite's build of the library\n"); }
+static void sc_lac_atomic_a(void) { sc_lac_read_a(); }
+static void sc_lac_responder(void) { }
+#endif
+#endif
+
+/*
+ * The next client after one that ended (closed-next, closed-race, closed-next-killed; stock rping -s -P's fault of
+ * 2026-12-02, candidate 1 of the alignment of a binding's one-sided session). They run on the Linux link's mute
+ * emulation (RDMANY_TB_EMU_PEER_GONE=0), whose lanes, like the kernel's, say nothing of a process gone; on the
+ * simulated cables the link hears a process end (lsim_peer_gone) and the first client's session ends at once, with or
+ * without what these rows test (guards there).
+ *
+ * closed-next: port 1 serves client A (one read), then posts a second read that A never answers (A is deaf), and A
+ * ends with exit() and no ibv_close_device, as every librdmacm program does: the walk at exit stores CLOSED into its
+ * header in port 1's memory and says no goodbye, so port 1's link still holds A's session. Port 1 then binds toward
+ * client B's queue pair number before B has opened its device: the provider's order, whose link says hello at its
+ * ready-to-receive, after the server's accept. That binding reads A's header closed and tells the back end
+ * (rdmany_rma_ops.peer_closed): A's one-sided entry is refused, so the read waiting on A's queue pair, polled on its send
+ * queue only, fails at the next poll; and the binding's one-sided entry takes no session, adopted at B's hello. The
+ * server's read, signalled write and fetch-and-add toward B must all be served. Before, that entry took A's session,
+ * which B's hello ended: B's messages were served and its first one-sided request failed. Must fail:
+ * closed-next-trigger-off-is-caught (RDMANY_TEST_CLOSED_TRIGGER_OFF=1, the suite's builds only: the closed header not
+ * told), at "was not failed after A's header read closed".
+ *
+ * closed-race: B's hello taken between the transport's read of A's closed header and the back end's op (a pause of
+ * 300 ms in the op, RDMANY_TEST_CLOSED_PAUSE_MS, and port 1's helper on): the op reads the header again under its
+ * lock, finds it voided by B's hello, and does nothing; B is served. Must fail: closed-race-no-recheck-is-caught
+ * (RDMANY_TEST_CLOSED_NO_RECHECK=1: the op as if the transport's read stood), at "no completion".
+ *
+ * closed-next-killed: client A is killed (SIGKILL), so no CLOSED header is left. Client B, bound by port 1 before its
+ * hello as above, is expected to FAIL: port 1's binding toward it stands in A's session, which B's hello ends (its
+ * channel dies, "the peer restarted"). That is the limit candidate 1 leaves (the engine's design notes, 22.4b; stock
+ * rping -s -P's second client after a kill, about 30 s at its peer-wait bound because the stock server ignores its
+ * failed completion). A change that serves B must show here as a change of this row, not as a flake. B then ends in
+ * order (exit(), CLOSED stored), and client C, bound the same way, must be served: the closed header's case. Must
+ * fail: closed-next-killed-trigger-off-is-caught (RDMANY_TEST_CLOSED_TRIGGER_OFF=1), at C's read.
+ */
+#ifndef main
+#define CN_A_QPN ((0x5Au << 16) | 2u)   /* client A's queue pair number: never B's (a drawn one would be one time in 256) */
+#define CN_B_QPN ((0x5Bu << 16) | 2u)   /* client B's queue pair number, told before B opens its device */
+#define CN_C_QPN ((0x5Cu << 16) | 2u)   /* client C's (closed-next-killed) */
+
+static int g_cn_killed;                 /* closed-next-killed: client A killed, client B expected to fail */
+static int g_cn_shared;                 /* closed-next-shared: client A's queue pair on one completion queue */
+#ifdef RDMANY_TESTING
+extern int rdmany_debug_rma_closed(unsigned *acted, unsigned *declined);
+#endif
+
+/* Port 1's binding toward a client's chosen number, before that client has opened its device, then RTS. */
+static void cn_bind(struct host *h, struct link *l, int idx, uint32_t qpn, const char *who)
+{
+	struct ibv_qp_attr attr;
+	char key[64];
+
+	link_create(l, h, 2, 8, 8, 64);
+	key2(key, sizeof(key), "qpn", 1, 2, idx);
+	oob_put(key, l->qp->qp_num);
+	int rc = link_connect_to(l, qpn);
+	CHECK(rc == 0, "the server's binding toward client %s: %d", who, rc);
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 7;
+	attr.timeout = 14;
+	attr.retry_cnt = 7;
+	attr.rnr_retry = 7;
+	attr.max_rd_atomic = 16;
+	CHECK(ibv_modify_qp(l->qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN | rts_more()) == 0, "RTS");
+}
+
+/* A read, a signalled write and a fetch-and-add toward a client, all served. */
+static void cn_serve(struct link *l, struct ibv_mr *mr, uint8_t *buf, const char *ref, const char *who)
+{
+	struct ibv_wc wc;
+	struct rref r = rref_get(ref);
+
+	memset(buf + 4096, 0, 64);
+	CHECK(post_rma(l, IBV_WR_RDMA_READ, mr, buf + 4096, 64, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(l, &wc, 3000) == 1, "the server's read toward client %s: no completion in 3000 ms", who);
+	CHECK(wc.status == IBV_WC_SUCCESS, "the server's read toward client %s failed: status %d (%s)", who, wc.status,
+	      ibv_wc_status_str(wc.status));
+	CHECK(same(buf + 4096, 64, 77), "the read's data");
+	fill(buf, 64, 78);
+	CHECK(post_rma(l, IBV_WR_RDMA_WRITE, mr, buf, 64, r.addr + 128, r.rkey, 3, IBV_SEND_SIGNALED, 0) == 0, "post");
+	CHECK(poll_one(l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the server's write toward client %s: status %d",
+	      who, wc.status);
+	CHECK(post_atomic(l, IBV_WR_ATOMIC_FETCH_AND_ADD, mr, buf + 4096 + 512, 8, r.addr + 1024, r.rkey, 4, 0, 5,
+			  IBV_SEND_SIGNALED) == 0, "post_atomic");
+	CHECK(poll_one(l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "the server's fetch-and-add toward client %s: "
+	      "status %d", who, wc.status);
+	uint64_t found;
+	memcpy(&found, buf + 4096 + 512, 8);
+	CHECK(found == 1000, "the fetch-and-add found %llu, not 1000", (unsigned long long)found);
+}
+
+/* Wait for a client's process to be gone (its pid told under `key`). */
+static void cn_wait_gone(const char *key, const char *who)
+{
+	pid_t pid = (pid_t)oob_get(key, 20000);
+
+	for (uint64_t end = now_ms() + 5000; kill(pid, 0) == 0;) {
+		CHECK(now_ms() < end, "client %s did not end", who);
+		nap_ms(1);
+	}
+}
+
+/* Client A's waiting read failed (wc): what a glue reads of that failure says that A's peer closed in order, whichever
+ * queue the program polls first (Round 32, M1): what rdmanydv_qp_failure answers from (cause 1), no fatal event, and
+ * the policy told that the peer left. */
+static void cn_check_left(struct host *h, struct link *la, const struct ibv_wc *wc, const char *how)
+{
+	CHECK(wc->wr_id == 2 && wc->status != IBV_WC_SUCCESS, "client A's second read: wr_id %llu status %d",
+	      (unsigned long long)wc->wr_id, wc->status);
+	int cause = qp_cause(la->qp);
+	ev_collect(h);
+	unsigned fatal = __atomic_load_n(&g_ev_fatal, __ATOMIC_RELAXED);
+	unsigned told = __atomic_load_n(&g_qp_told, __ATOMIC_RELAXED);
+	CHECK(cause == 1, "client A's queue pair, failed at a poll of %s: its cause reads %d, not 1 (its peer closed in "
+	      "order)", how, cause);
+	CHECK(!fatal, "client A's queue pair, whose peer closed in order: %u fatal events", fatal);
+	CHECK(told == 1 && strstr(g_qp_told_why, "closed in order"), "client A's queue pair, whose peer closed in order: "
+	      "the policy told %u times (\"%s\")", told, g_qp_told_why);
+	printf("  [port 1] client A's waiting read, polled on %s: %s; its cause 1 (the peer closed in order), no fatal "
+	       "event, the policy told that the peer left\n", how, ibv_wc_status_str(wc->status));
+}
+
+/* A's waiting read and what a glue reads of its failure, in closed-next: on a link as mute as the kernel's lanes and
+ * the Mac's link, where A's orderly end is known by its closed header only. A link that hears a process end (the
+ * simulated cables, the emulation's default) ends A's session at once and reports A's process gone, as a lost peer:
+ * the guard runs there serve B only. The same answer in every process of the scenario (same environment). */
+static int cn_waiting(int race)
+{
+	const char *pg = getenv("RDMANY_TB_EMU_PEER_GONE");
+
+	return !race && !g_cn_killed && pg && !strcmp(pg, "0") && getenv("RDMANY_TB_EMU");
+}
+
+static void cn_server(int race)
+{
+	struct host h;
+	struct link la, lb, lc;
+	struct ibv_wc wc;
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+
+	setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);   /* the server's bindings do not wait for their peer */
+	if (race)
+		/* closed-race: the back end's op waits 1000 ms before its lock, and the helper takes B's hello meanwhile */
+		setenv("RDMANY_TEST_CLOSED_PAUSE_MS", "1000", 1);
+	else
+		setenv("RDMANY_TB_HELPER_US", "0", 1); /* the server's link takes frames only at its own calls */
+	if (g_cn_killed) {
+		/* A's silence is not taken for its loss before B's hello (the provider's default; the emulation's runs set
+		 * 1000 ms) */
+		setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "5000", 1);
+		const char *mute = getenv("RDMANY_TB_EMU_PEER_GONE");
+		CHECK(mute && !strcmp(mute, "0") && getenv("RDMANY_TB_EMU"), "closed-next-killed runs on the Linux link's mute "
+		      "emulation only (RDMANY_TB_EMU=1 RDMANY_TB_EMU_PEER_GONE=0): a link that hears a process end serves B");
+	}
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_cq *rcq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);  /* client A's receive queue: never polled */
+	CHECK(mr && rcq, "reg_mr, create_cq");
+	la.h = &h;
+	la.peer = 2;
+	la.cq = ibv_create_cq(h.ctx, 16, NULL, NULL, 0);               /* client A's send queue: the only one polled */
+	memset(&init, 0, sizeof(init));
+	init.send_cq = la.cq;
+	init.recv_cq = g_cn_shared ? la.cq : rcq;       /* closed-next-shared: an ordinary poller, one queue for both */
+	init.cap.max_send_wr = init.cap.max_recv_wr = 8;
+	init.cap.max_send_sge = init.cap.max_recv_sge = 2;
+	init.qp_type = IBV_QPT_RC;
+	CHECK(la.cq && (la.qp = ibv_create_qp(h.pd, &init)) != NULL, "create_qp");
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_INIT;
+	attr.port_num = 1;
+	CHECK(ibv_modify_qp(la.qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0, "INIT");
+	CHECK(link_connect(&la, 0) == 0, "connect to client A");
+	struct rref ra = rref_get("cn-a");
+	CHECK(post_rma(&la, IBV_WR_RDMA_READ, mr, buf, 64, ra.addr, ra.rkey, 1, IBV_SEND_SIGNALED, 0) == 0, "post_rma");
+	CHECK(poll_one(&la, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "client A's read: status %d", wc.status);
+	int waiting = cn_waiting(race);
+	if (waiting) {
+		/* what a glue reads of client A's failure: its policy's call and the asynchronous events */
+		rdmany_qp_failed_hook = policy_qp_note;
+		ev_install(&h);
+		/* a read that client A never answers (it reads nothing from now on), waiting when A ends */
+		oob_put("cn-a-served", 1);
+		oob_get("cn-a-deaf", 10000);
+		CHECK(post_rma(&la, IBV_WR_RDMA_READ, mr, buf + 2048, 64, ra.addr, ra.rkey, 2, IBV_SEND_SIGNALED, 0) == 0,
+		      "post_rma");
+		CHECK(poll_one(&la, &wc, 100) == 0, "client A's second read completed (status %d) while A read nothing",
+		      wc.status);
+	}
+	oob_put("cn-a-exit", 1);
+	cn_wait_gone("cn-a-pid", "A");
+	if (g_cn_killed) {
+		/* as stock rping's server at its disconnect event: client A's queue pair goes (its slot, index 2 as B's and
+		 * C's, free for them) */
+		CHECK(ibv_destroy_qp(la.qp) == 0, "destroy client A's queue pair");
+		la.qp = NULL;
+	}
+	/* the server's link takes A's last frames, its CLOSED header store among them when A ended in order: a poll of A's
+	 * send queue (no look of A's channel), or the helper */
+	if (waiting && !g_cn_shared) {
+		CHECK(poll_one(&la, &wc, 100) == 0, "client A's second read completed (status %d) before any look of the "
+		      "transport", wc.status);
+	} else if (waiting) {
+		/* an ordinary poller: the receive side's look of A's channel comes first, and reads A's header closed */
+		CHECK(poll_one(&la, &wc, 100) == 1, "the read waiting on client A's queue pair, polled on a queue it shares "
+		      "with its receives, was not failed at the first poll after A's end");
+		cn_check_left(&h, &la, &wc, "a queue it shares with its receives, at the first poll after A's end");
+	} else if (!race)
+		(void)poll_one(&la, &wc, 100);
+	else
+		nap_ms(50);
+	/* Client B's number is told before B opens its device, and the server binds toward it before B's link says
+	 * hello. Under closed-race, B opens its device at once, and its hello is taken by the helper while the back end's
+	 * op waits */
+	if (race)
+		oob_put("cn-go", 1);
+	cn_bind(&h, &lb, 1, CN_B_QPN, "B");
+	if (waiting && !g_cn_shared) {
+		/* that binding's look read A's header closed: A's one-sided entry is refused, and A's waiting read fails at
+		 * the next poll of its send queue (verbs_front.c, held_progress), before B's hello */
+		CHECK(poll_one(&la, &wc, 100) == 1, "the read waiting on client A's queue pair, polled on its send queue only, "
+		      "was not failed after A's header read closed");
+		cn_check_left(&h, &la, &wc, "its send queue only, at the first poll after A's header read closed");
+	}
+	if (!race)
+		oob_put("cn-go", 1);
+	if (!g_cn_killed) {
+		cn_serve(&lb, mr, buf, "cn-b", "B");
+		printf("  [port 1] client B, after client A ended in order: a read, a write and a fetch-and-add served\n");
+		fflush(stdout);
+#ifdef RDMANY_TESTING
+		if (race) {
+			/* the path the row is for: the op ran, and its second read under the lock declined (Round 32, S1) */
+			unsigned acted = 0, declined = 0;
+			rdmany_debug_rma_closed(&acted, &declined);
+			CHECK(declined >= 1 && !acted, "closed-race: the back end's op acted %u times and declined %u: client B's "
+			      "hello did not come inside its pause", acted, declined);
+			printf("  [port 1] the back end's op declined (B's hello taken inside its pause): acted %u, declined %u\n",
+			       acted, declined);
+		}
+#endif
+		oob_put("cn-done", 1);
+		oob_get("cn-b-checked", 20000);
+	} else {
+		/* the limit: B's binding stands in A's session, which B's hello ends */
+		struct rref rb = rref_get("cn-b");
+		int rc = post_rma(&lb, IBV_WR_RDMA_READ, mr, buf + 4096, 64, rb.addr, rb.rkey, 2, IBV_SEND_SIGNALED, 0);
+		int n = rc ? 0 : poll_one(&lb, &wc, 5000);
+		CHECK(rc || n == 1, "the server's read toward client B, after a killed client A: no completion in 5000 ms");
+		CHECK(rc || wc.status != IBV_WC_SUCCESS, "the server's read toward client B, after a killed client A, was "
+		      "served: the limit stated in the engine's design notes 22.4b no longer holds; change this row");
+		printf("  [port 1] client B, after client A was killed: not served (%s), the stated limit\n",
+		       rc ? strerror(rc) : ibv_wc_status_str(wc.status));
+		/* B lives on a while, as stock rping's client at its peer-wait bound: both ends call the library, so that the
+		 * link establishes B's session and B's header lands in this end's memory before B ends in order */
+		oob_put("cn-b-end", 1);
+		for (uint64_t end = now_ms() + 300; now_ms() < end;)
+			(void)poll_one(&lb, &wc, 10);
+		cn_wait_gone("cn-b-pid", "B");
+		/* B ended in order: its CLOSED header in the server's memory; client C is bound the same way */
+		(void)poll_one(&lb, &wc, 100);
+		cn_bind(&h, &lc, 2, CN_C_QPN, "C");
+		oob_put("cn-go-c", 1);
+		cn_serve(&lc, mr, buf, "cn-c", "C");
+		printf("  [port 1] client C, after client B ended in order: a read, a write and a fetch-and-add served\n");
+		fflush(stdout);
+		oob_put("cn-c-done", 1);
+		oob_get("cn-c-checked", 20000);
+		link_destroy(&lc);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&lb);
+	CHECK((!la.qp || ibv_destroy_qp(la.qp) == 0) && ibv_destroy_cq(la.cq) == 0 && ibv_destroy_cq(rcq) == 0, "destroy");
+	host_close(&h);
+}
+
+/* which: 0 client A, 1 client B, 2 client C (closed-next-killed) */
+static void cn_client(int which)
+{
+	static const char *const go[] = { NULL, "cn-go", "cn-go-c" };
+	static const char *const ref[] = { "cn-a", "cn-b", "cn-c" };
+	static const char *const done[] = { NULL, "cn-done", "cn-c-done" };
+	static const char *const checked[] = { NULL, "cn-b-checked", "cn-c-checked" };
+	static const uint32_t qpns[] = { CN_A_QPN, CN_B_QPN, CN_C_QPN };
+	struct host h;
+	struct link l;
+	struct rmem m;
+
+	if (which)
+		oob_get(go[which], 30000);      /* the server bound toward this number: this end opens its device only now */
+	if (which == 1 && g_cn_killed)
+		setenv("RDMANY_CONNECT_TIMEOUT_MS", "0", 1);   /* its binding toward a server's queue pair that fails */
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ | IBV_ACCESS_REMOTE_ATOMIC;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	{
+		/* a queue pair of a chosen number (rdmany_verbs_create_qp_num), the one the server was told */
+		struct ibv_qp_init_attr ia;
+		struct ibv_qp_attr attr;
+
+		l.h = &h;
+		l.peer = 1;
+		l.cq = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+		memset(&ia, 0, sizeof(ia));
+		ia.send_cq = ia.recv_cq = l.cq;
+		ia.qp_type = IBV_QPT_RC;
+		ia.cap.max_send_wr = ia.cap.max_recv_wr = 8;
+		ia.cap.max_send_sge = ia.cap.max_recv_sge = 2;
+		CHECK(l.cq && (l.qp = rdmany_verbs_create_qp_num(h.pd, &ia, qpns[which])) != NULL, "a queue pair of number 0x%x",
+		      qpns[which]);
+		memset(&attr, 0, sizeof(attr));
+		attr.qp_state = IBV_QPS_INIT;
+		attr.port_num = 1;
+		attr.qp_access_flags = g_qp_access;
+		CHECK(ibv_modify_qp(l.qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
+		      "INIT");
+	}
+	rmem_expose(&h, NULL, &m, 4096, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ |
+		    IBV_ACCESS_REMOTE_ATOMIC, ref[which]);
+	fill(m.buf, 64, 77);
+	uint64_t v = 1000;
+	memcpy(m.buf + 1024, &v, 8);
+	int rc = link_connect(&l, which);
+	if (which == 1 && g_cn_killed) {
+		/* expected not served (the server says so); then it lives on 300 ms, calling the library, and ends in order,
+		 * its device not closed */
+		struct ibv_wc wc;
+		oob_get("cn-b-end", 30000);
+		for (uint64_t end = now_ms() + 300; now_ms() < end;)
+			(void)poll_one(&l, &wc, 10);
+		oob_put("cn-b-pid", (uint32_t)getpid());
+		exit(0);
+	}
+	CHECK(rc == 0, "connect");
+	if (!which) {
+		if (cn_waiting(oob_exists("cn-race"))) {
+			oob_get("cn-a-served", 20000);
+			CHECK(rdmany_debug_rx_deaf(1) == 0, "rdmany_debug_rx_deaf");  /* the server's second read never answered */
+			oob_put("cn-a-deaf", 1);
+		}
+		oob_get("cn-a-exit", 20000);
+		oob_put("cn-a-pid", (uint32_t)getpid());
+		if (g_cn_killed)
+			kill(getpid(), SIGKILL);        /* no walk at exit: no CLOSED header */
+		exit(0);        /* in order, its device not closed: the walk at exit stores CLOSED, says no goodbye */
+	}
+	oob_get(done[which], 30000);
+	CHECK(same(m.buf + 128, 64, 78), "the server's write did not land");
+	memcpy(&v, m.buf + 1024, 8);
+	CHECK(v == 1004, "the fetch-and-add left %llu, not 1004", (unsigned long long)v);
+	oob_put(checked[which], 1);
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void sc_cn_server(void) { cn_server(0); }
+static void sc_cns_server(void) { g_cn_shared = 1; cn_server(0); }
+static void sc_cn_race_server(void) { oob_put("cn-race", 1); cn_server(1); }
+static void sc_cn_a(void) { cn_client(0); }
+static void sc_cn_b(void) { cn_client(1); }
+static void sc_cnk_server(void) { g_cn_killed = 1; cn_server(0); }
+static void sc_cnk_b(void) { g_cn_killed = 1; cn_client(1); }
+static void sc_cnk_c(void) { cn_client(2); }
+
+/* client A of closed-next-killed: a first life of port 2, killed (the runner counts a process killed as failed) */
+static void sc_cnk_a(void)
+{
+	int status = 0;
+	pid_t pid = fork();
+
+	CHECK(pid >= 0, "fork");
+	if (pid == 0) {
+		g_cn_killed = 1;
+		cn_client(0);
+		_exit(1);
+	}
+	CHECK(waitpid(pid, &status, 0) == pid, "waitpid");
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "client A ended otherwise than killed (status 0x%x)",
+	      status);
+}
+
+/*
+ * A peer's header read closed between two frames of a one-sided payload (closed-split; the review's Round 30, A and
+ * D2, and Round 32, M3). Port 2 stores CLOSED into its own header in port 1's memory (rdmany_debug_qp_store_header, the
+ * suite's build) and lives on; in the same stream it posts a one-sided write of CS_LEN bytes, several frames, into a
+ * region port 1 registered. Port 1 takes frames only at its own calls (RDMANY_TB_HELPER_US=0) and none until both
+ * are sent; its back end then runs the op's refusal at the first frame that continues the write's payload
+ * (RDMANY_TEST_CLOSED_IN_PAYLOAD, the suite's build), as a transport's look on another thread would on a link that
+ * drops its lock between frames (stage R1, the routed link). The transport's own call is held off at port 1
+ * (RDMANY_TEST_CLOSED_TRIGGER_OFF), so that the op runs at that frame boundary and not one burst earlier, where it
+ * would refuse the write at its start.
+ *
+ * What the op leaves is a write refused under way, as for its region deregistered under it (backend_link.c,
+ * tb_rma_end): its body lands in its target; its last min(len, 8) bytes, set aside at the request's begin
+ * (tb_rma_req_begin) to become visible after the rest, are not stored; nothing acknowledges it. That is the safe
+ * outcome: the write comes from a process whose header already reads closed, so nobody is owed its completion; its
+ * body lands only inside its registered target; its last bytes, the ones a reader of that memory waits for, never
+ * land; and a write that is not acknowledged may leave its target partly written on any RDMA device.
+ *
+ * Checks at port 1: the client's header reads closed in its receive area; the header page's bytes from 0x14 (just
+ * past the CLOSED store at RDMANY_HDR_STATE) to 0x1014, which a frame's rest written at the stale destination of the
+ * first design would reach (RDMANY_HDR_ARRIVAL, 0x800 to 0x1000, among them), unchanged since before the store; no run
+ * of the write's bytes in the first 64 MiB of that area; the region around the write's target untouched; the write's
+ * body, [0, CS_LEN - 8), landed; its last 8 bytes not stored. At port 2: neither the write nor a read posted after
+ * it completes within 300 ms (no acknowledgement; the entry of that session refused, so the read is dropped). Run
+ * under the address sanitizer too. Must fail, both for their reasons:
+ *   closed-split-full-end-is-caught (RDMANY_TEST_CLOSED_FULL_END=1, the first design: the full end of the session in
+ *     the op): the rest of the payload after the cut lands nowhere (the op_dst guard), at "body bytes landed";
+ *   closed-split-full-end-no-guard-is-caught (and RDMANY_TEST_NO_OP_DST_GUARD=1, the guard taken away whole, as
+ *     before 4d6bdb61): the rest of the payload is written at the stale destination, at "the header page's bytes from
+ *     0x14 to 0x1014 changed".
+ */
+#define CS_LEN  6144u
+#define CS_OFF  1024u
+#define CS_BYTE 0xA7
+#define CS_RUN  64u
+#define CS_CANARY_START 0x14u   /* just past RDMANY_HDR_STATE, where the first design's stale destination pointed */
+#define CS_CANARY_END   0x1014u /* a frame's rest from there */
+
+#ifdef RDMANY_TESTING
+/* The first offset of a run of CS_RUN bytes CS_BYTE in [p, p + len), or SIZE_MAX; *bytes: every such run's bytes. */
+static size_t cs_runs(const uint8_t *p, size_t len, size_t *bytes)
+{
+	size_t first = SIZE_MAX, run = 0;
+
+	*bytes = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (p[i] != CS_BYTE) {
+			if (run >= CS_RUN)
+				*bytes += run;
+			run = 0;
+			continue;
+		}
+		if (++run == CS_RUN && first == SIZE_MAX)
+			first = i + 1 - CS_RUN;
+	}
+	if (run >= CS_RUN)
+		*bytes += run;
+	return first;
+}
+
+static void cs_server(void)
+{
+	struct host h;
+	struct link l;
+	struct rmem m;
+	struct ibv_wc wc;
+	void *area = NULL;
+	size_t alen = 0;
+	uint64_t bus = 0;
+
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	setenv("RDMANY_TEST_CLOSED_TRIGGER_OFF", "1", 1);
+	setenv("RDMANY_TEST_CLOSED_IN_PAYLOAD", "1", 1);
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ;
+	g_max_dest_rd = 16;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	rmem_expose(&h, NULL, &m, 16384, IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ, "cs");
+	memset(m.buf, 0x3C, 16384);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(rdmany_debug_qp_area(l.qp, &area, &alen, &bus) == 0 && area && alen >= RDMANY_BLOCK_SIZE, "this end's receive area");
+	/* this end's channel up, the client's header learnt, before the CLOSED store: one message received */
+	CHECK(post_recv(&l, m.mr, m.buf + 8192, 64, 9) == 0, "post_recv");
+	oob_put("cs-recv", 1);
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 9, "the client's message: status %d",
+	      wc.status);
+	memset(m.buf + 8192, 0x3C, 64);
+	/* the canary: the header page's bytes in reach of a frame's rest written at the stale destination */
+	static uint8_t canary[CS_CANARY_END - CS_CANARY_START];
+	memcpy(canary, (const uint8_t *)area + CS_CANARY_START, sizeof(canary));
+	oob_put("cs-up", 1);
+	oob_get("cs-sent", 20000);      /* no call of the library meanwhile: the store and the write wait in the link */
+	uint32_t body = 0, tail = 0;
+	for (uint64_t end = now_ms() + 1000; now_ms() < end;) {
+		(void)poll_one(&l, &wc, 10);
+		body = 0;
+		for (uint32_t i = 0; i < CS_LEN - 8; i++)
+			body += m.buf[CS_OFF + i] == CS_BYTE;
+		if (body == CS_LEN - 8)
+			break;
+	}
+	(void)poll_one(&l, &wc, 50);    /* the tail, were it stored, comes in the same pass as the body's end */
+	for (uint32_t i = CS_LEN - 8; i < CS_LEN; i++)
+		tail += m.buf[CS_OFF + i] != 0x3C;
+	uint32_t state;
+	memcpy(&state, (const uint8_t *)area + RDMANY_HDR_STATE, sizeof(state));
+	CHECK(state == RDMANY_STATE_CLOSED, "the client's header in this end's receive area reads state %u, not closed", state);
+	unsigned changed = 0, first_changed = 0;
+	for (unsigned i = 0; i < sizeof(canary); i++)
+		if (((const uint8_t *)area)[CS_CANARY_START + i] != canary[i] && !changed++)
+			first_changed = CS_CANARY_START + i;
+	CHECK(!changed, "the header page's bytes from 0x%x to 0x%x changed: %u bytes, the first at 0x%x", CS_CANARY_START,
+	      CS_CANARY_END, changed, first_changed);
+	size_t scan = alen < ((size_t)64 << 20) ? alen : ((size_t)64 << 20), bytes;
+	size_t at = cs_runs(area, scan, &bytes);
+	CHECK(at == SIZE_MAX, "the server's receive area holds the write's payload outside its target: %zu bytes in runs, "
+	      "the first at offset 0x%zx", bytes, at);
+	unsigned around = 0;
+	for (uint32_t i = 0; i < 16384; i++)
+		if ((i < CS_OFF || i >= CS_OFF + CS_LEN) && m.buf[i] != 0x3C)
+			around++;
+	CHECK(!around, "the region around the write's target was written: %u bytes", around);
+	CHECK(!tail, "the write's last 8 bytes landed (%u of them): a write under way completed after its entry was refused",
+	      tail);
+	CHECK(body == CS_LEN - 8, "%u of %u body bytes landed", body, CS_LEN - 8);
+	printf("  [port 1] a write of %u bytes, its writer's header read closed between two of its frames: its body (%u "
+	       "bytes) in its target, its last 8 bytes not stored, nothing outside its target (%zu bytes of the receive area "
+	       "looked at)\n", CS_LEN, body, scan);
+	fflush(stdout);
+	oob_put("cs-checked", 1);
+	while (!oob_exists("cs-done"))
+		(void)poll_one(&l, &wc, 10);    /* this end answers the client's next request (refused) */
+	ibv_dereg_mr(m.mr);
+	link_destroy(&l);
+	free(m.buf);
+	host_close(&h);
+}
+
+static void cs_client(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	uint32_t closed = RDMANY_STATE_CLOSED;
+
+	g_qp_type = IBV_QPT_RC;
+	g_qp_access = 0;
+	g_max_rd = 16;
+	host_open(&h);
+	uint8_t *buf = page_alloc(8192);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8192, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	memset(buf, CS_BYTE, CS_LEN);
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	struct rref r = rref_get("cs");
+	oob_get("cs-recv", 20000);
+	CHECK(post_send(&l, mr, buf + 7168, 64, 9) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 9, "the message: status %d",
+	      wc.status);
+	oob_get("cs-up", 20000);
+	/* CLOSED into this end's header in port 1's memory, as the walk at exit would store it, then the write */
+	CHECK(rdmany_debug_qp_store_header(l.qp, RDMANY_HDR_STATE, &closed, sizeof(closed)) == 0, "the CLOSED store");
+	CHECK(post_rma(&l, IBV_WR_RDMA_WRITE, mr, buf, CS_LEN, r.addr + CS_OFF, r.rkey, 1, IBV_SEND_SIGNALED, 0) == 0,
+	      "post_rma");
+	oob_put("cs-sent", 1);
+	oob_get("cs-checked", 20000);
+	/* the write is not acknowledged, and a read posted now is dropped (the entry of that session refused at port 1):
+	 * nothing completes; this end does not wait longer, as a process past its CLOSED store would not */
+	memset(buf + 7168, 0, 64);
+	int rc = post_rma(&l, IBV_WR_RDMA_READ, mr, buf + 7168, 64, r.addr, r.rkey, 2, IBV_SEND_SIGNALED, 0);
+	unsigned completed = 0;
+	uint64_t ids = 0;
+	for (uint64_t end = now_ms() + 300; now_ms() < end;)
+		if (poll_one(&l, &wc, 10) == 1) {
+			completed++;
+			ids = ids * 10 + wc.wr_id;
+		}
+	CHECK(!completed, "%u requests completed (wr_ids %llu) after this end's header read closed: the write must not be "
+	      "acknowledged, and the read not served", completed, (unsigned long long)ids);
+	printf("  [port 2] after its header read closed at port 1: its write not acknowledged, its read (posted: %s) not "
+	       "served, in 300 ms\n", rc ? strerror(rc) : "yes");
+	fflush(stdout);
+	oob_put("cs-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+#else
+/* the library as built to be used has no CLOSED store of a living process: the row says so and passes */
+static void cs_server(void) { printf("  closed-split: needs the suite's build of the library\n"); }
+static void cs_client(void) { }
+#endif
+#endif
+
+/*
+ * A queue pair that waits for its peer when the link is given up. Port 2 (stage R2 off, so that a damaged frame ends
+ * its link, as toward a peer without it) has a queue pair bound to a queue pair number that port 1 never binds, a
+ * receive posted on it, and a second queue pair with a receive, connected to port 1's; port 1 sends a message whose
+ * frame comes damaged. Both receives must come back failed: the first belongs to a channel that waits for its peer's
+ * slot, which a dead link never brings, and that a look at the control page alone can end (transport.c,
+ * chan_open_gone). On the Macs a burst that held port 1's slot and its first message together, damaged, left port
+ * 2's channel waiting for ever (r2-peer-without, about one run in two there).
+ */
+static void sc_r2_waiting_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	r2_mark(buf, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	CHECK(poll_one(&l, &wc, 10000) == 1, "the send's completion");
+	oob_get("r2-waiting-done", 30000);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_waiting_b(void)
+{
+	struct host h;
+	struct link waiting, l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_R2", "0", 1);
+	r2_faults("DAMAGE", "mark1:1");
+	host_open(&h);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	link_create(&waiting, &h, 1, 8, 8, 64);
+	CHECK(post_recv(&waiting, mr, buf + 4096, 4096, 7) == 0, "post_recv");
+	CHECK(link_connect_to(&waiting, 0xBAD) == 0, "a queue pair bound to a number the peer never binds");
+	link_create(&l, &h, 1, 8, 8, 64);
+	CHECK(post_recv(&l, mr, buf, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status != IBV_WC_SUCCESS,
+	      "the connected queue pair's receive on a link given up at a damaged frame: status %d", wc.status);
+	CHECK(poll_one(&waiting, &wc, 10000) == 1 && wc.status != IBV_WC_SUCCESS && wc.wr_id == 7,
+	      "the waiting queue pair's receive, its link given up: it never came back failed (it waits for a peer that "
+	      "a dead link never brings)");
+	oob_put("r2-waiting-done", 1);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	link_destroy(&waiting);
+	host_close(&h);
+}
+
+/*
+ * A link given up at one end while both processes live on (lost-peer-alive, -two, -srq, -marked). Port 1 sends a
+ * reliable message that port 2's link reports damaged every time it comes (RDMANY_SIM_DAMAGE, RDMANY_TB_EMU_DAMAGE
+ * "mark1"); port 1's link tries 3 times (RDMANY_LINK_R2_RETRIES=3) and is given up at the fourth, while port 2's would
+ * ask 50 times. Port 1 is the end that gives up: its requests come back failed and it lives on, polling, under the
+ * policy error whatever the run's (as the libfabric plug-in's queue pairs, which read their statuses, do under the
+ * provider's default), until port 2 is done or stopped. No word comes to port 2 from an end that gave its link up,
+ * and none is needed: by its own rule it takes its peer for lost at the keep-alive's time-out and then, within that and
+ * a pass (LP_SLACK_MS more), either stops (the policy abort) or fails every request of its queue pairs: the receives
+ * still posted, and a send posted after port 1 gave up. -two: two queue pairs on the link at each end. -srq: port 2's
+ * queue pairs on one shared receive queue, whose receives are not flushed for them (verbs): their sends fail and their
+ * state is the error state. -marked: through the provider, every queue pair of both ends marked as reading its statuses
+ * (rdmanydv_qp_reads_status, as the plug-in and librdmacm mark theirs), run with RDMANY_ON_LINK_LOSS unset.
+ */
+#define LP_MAXQ 2
+#define LP_SLACK_MS 3000                /* beyond the keep-alive's time-out: its look, the channels' look, a loaded host */
+#define LP_GIVER_MS 500                 /* lost-peer-gives-up: the end that gives up, from its give-up to its requests back */
+static int g_lp_giver_bound;            /* lost-peer-gives-up: port 1 checks LP_GIVER_MS */
+
+#ifdef main
+int rdmanydv_qp_reads_status(struct ibv_qp *qp) __attribute__((weak));
+#endif
+
+static void lp_mark(struct ibv_qp *qp, int marked)
+{
+#ifdef main
+	if (marked) {
+		CHECK(rdmanydv_qp_reads_status != NULL, "rdmanydv_qp_reads_status is not linked in");
+		CHECK(rdmanydv_qp_reads_status(qp) == 0, "rdmanydv_qp_reads_status");
+	}
+#else
+	(void)qp;
+	(void)marked;
+#endif
+}
+
+/* The destroys at the end. ibv_destroy_qp waits until every asynchronous event reported for its queue pair has been
+ * acknowledged (rdma-core, libibverbs/cmd_qp.c, ibv_cmd_destroy_qp); through the provider a failed queue pair's
+ * affiliated error is reported by the kernel (rdmany_tb, rdmanyk_qp_event). A destroy that does not return within
+ * LP_DESTROY_MS fails the scenario with a line instead of hanging it. RDMANY_TEST_LP_READ_EVENTS=1: a thread reads
+ * and acknowledges the context's asynchronous events meanwhile, as a program that reads them does; =2: it reads them
+ * and acknowledges none (the kernel counts an event as reported when it is read: the destroy must then wait). */
+#define LP_DESTROY_MS 10000
+static _Atomic int g_lp_destroyed, g_lp_reader_stop, g_lp_events;
+static pthread_t g_lp_reader_th;
+static int g_lp_reader_on;
+#ifdef main
+static int g_lp_no_ack;
+#endif
+
+static void *lp_watchdog(void *arg)
+{
+	uint64_t end = now_ms() + LP_DESTROY_MS;
+
+	(void)arg;
+	while (!atomic_load(&g_lp_destroyed)) {
+		if (now_ms() >= end) {
+			fline_check(__FILE__, __LINE__, "lp_destroy", "the destroys of the failed queue pairs did not "
+				    "return within %d ms (ibv_destroy_qp waits until every asynchronous event reported for "
+				    "its queue pair is acknowledged; events read and acknowledged by this process: %d)",
+				    LP_DESTROY_MS, atomic_load(&g_lp_events));
+			_exit(1);
+		}
+		nap_ms(10);
+	}
+	return NULL;
+}
+
+#ifdef main
+static void *lp_reader(void *arg)
+{
+	struct host *h = arg;
+	struct ibv_async_event ev;
+
+	while (!atomic_load(&g_lp_reader_stop)) {
+		if (ibv_get_async_event(h->ctx, &ev)) {
+			nap_ms(1);
+			continue;
+		}
+		fprintf(stderr, "  [port %u] asynchronous event %d (%s) read%s\n", g_port, ev.event_type,
+			ibv_event_type_str(ev.event_type), g_lp_no_ack ? ", not acknowledged" : " and acknowledged");
+		if (!g_lp_no_ack) {
+			ibv_ack_async_event(&ev);
+			atomic_fetch_add(&g_lp_events, 1);
+		}
+	}
+	return NULL;
+}
+#endif
+
+static void lp_reader_start(struct host *h)
+{
+	const char *v = getenv("RDMANY_TEST_LP_READ_EVENTS");
+
+#ifdef PR_SET_PTRACER
+	/* (a run by hand: RDMANY_TEST_LP_PTRACER=1 lets a debugger that is not this process's parent attach to it) */
+	const char *pt = getenv("RDMANY_TEST_LP_PTRACER");
+	if (pt && *pt && atoi(pt))
+		(void)prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+#endif
+
+	if (!(v && *v && atoi(v)))
+		return;
+#ifdef main
+	g_lp_no_ack = atoi(v) == 2;
+	ev_install(h);                          /* the asynchronous descriptor without waiting */
+	CHECK(pthread_create(&g_lp_reader_th, NULL, lp_reader, h) == 0, "the reader of the asynchronous events");
+	g_lp_reader_on = 1;
+#else
+	(void)h;
+#endif
+}
+
+/* The queue pairs destroyed under the watchdog; the reader, if any, stopped before the device closes. */
+static void lp_destroy(struct link *l, unsigned nqp, int own_cq)
+{
+	pthread_t w;
+
+	CHECK(pthread_create(&w, NULL, lp_watchdog, NULL) == 0, "the destroys' watchdog");
+	uint64_t t0 = now_ms();
+	for (unsigned q = 0; q < nqp; q++) {
+		if (own_cq)
+			link_destroy(&l[q]);
+		else
+			CHECK(ibv_destroy_qp(l[q].qp) == 0, "destroy_qp");
+	}
+	atomic_store(&g_lp_destroyed, 1);
+	pthread_join(w, NULL);
+	printf("  [port %u] its %u queue pair(s) destroyed in %llu ms (events read and acknowledged: %d)\n", g_port, nqp,
+	       (unsigned long long)(now_ms() - t0), atomic_load(&g_lp_events));
+	fflush(stdout);
+	if (g_lp_reader_on) {
+		atomic_store(&g_lp_reader_stop, 1);
+		pthread_join(g_lp_reader_th, NULL);
+	}
+}
+
+/* Polls every queue of `cqs` until `want` requests have come back, none of them successful; returns the ms taken
+ * from t0, or fails at the deadline. */
+static uint64_t lp_failed(struct ibv_cq **cqs, unsigned ncq, unsigned want, uint64_t t0, uint64_t deadline_ms,
+			  const char *who)
+{
+	unsigned got = 0;
+	struct ibv_wc wc;
+
+	while (got < want) {
+		int any = 0;
+		for (unsigned i = 0; i < ncq; i++) {
+			int n = ibv_poll_cq(cqs[i], 1, &wc);
+			CHECK(n >= 0, "poll_cq");
+			if (!n)
+				continue;
+			any = 1;
+			CHECK(wc.status != IBV_WC_SUCCESS, "%s: a request completed with success (wr_id %llu, opcode %d) after the "
+			      "link was given up", who, (unsigned long long)wc.wr_id, wc.opcode);
+			got++;
+		}
+		if (!any) {
+			CHECK(now_ms() < deadline_ms, "%s: %u of its %u requests came back failed within %llu ms of the link's "
+			      "give-up; the others wait (the end that did not give up must fail them by its own rule)", who,
+			      got, want, (unsigned long long)(deadline_ms - t0));
+			nap_us(100);
+		}
+	}
+	return now_ms() - t0;
+}
+
+/* Port 1: the end that gives up. */
+static void lp_giver(unsigned nqp, int marked)
+{
+	struct host h;
+	struct link l[LP_MAXQ];
+	struct ibv_cq *cqs[LP_MAXQ];
+	struct ibv_wc wc;
+	long tmo = silent_timeout_ms();
+	int peer_stops = policy_abort() && !marked;     /* the run's policy, which holds at the peer */
+
+	setenv("RDMANY_LINK_R2_RETRIES", "3", 1);
+	setenv("RDMANY_LINK_R2_RTO_MS", "2", 1);         /* its tries over in tens of ms, well within the peer's time-out */
+	if (!marked) {
+		/* this end lives on, as a reader of its statuses does under the provider's default */
+		setenv("RDMANY_TEST_ON_LINK_LOSS", "error", 1);
+		setenv("RDMANY_ON_LINK_LOSS", "error", 1);
+	}
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	lp_reader_start(&h);
+	uint8_t *buf = page_alloc(4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (unsigned q = 0; q < nqp; q++) {
+		link_create(&l[q], &h, 2, 8, 8, 64);
+		lp_mark(l[q].qp, marked);
+		cqs[q] = l[q].cq;
+		for (uint32_t i = 0; i < 2; i++)
+			CHECK(post_recv(&l[q], mr, buf + 4096 * (2 + i), 4096, 10 + i) == 0, "post_recv");
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect queue pair %u", q);
+	}
+	for (unsigned q = 0; q < nqp; q++) {
+		fill(buf, 1000, 1 + q);
+		CHECK(post_send(&l[q], mr, buf, 1000, 1) == 0, "post_send");
+		CHECK(poll_one(&l[q], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1,
+		      "first message on queue pair %u: status %d", q, wc.status);
+	}
+	/* the marked message, damaged at the peer's link more times than this end's link tries */
+	fill(buf, 1000, 9);
+	r2_mark(buf, 1);
+	uint64_t t0 = now_ms();
+	CHECK(post_send(&l[0], mr, buf, 1000, 2) == 0, "post_send");
+	uint64_t took = lp_failed(cqs, nqp, 1 + 2 * nqp, t0, t0 + 20000, "port 1, the end that gives up");
+	for (unsigned q = 0; q < nqp; q++)
+		CHECK(l[q].qp->state == IBV_QPS_ERR, "queue pair %u must be in the error state (%d)", q, l[q].qp->state);
+	/* when the link was given up: the engine's own count where it can be read, else now (later: a looser bound at
+	 * the peer) */
+	struct rdmany_helper_stats st;
+	uint64_t gave = now_ms();
+	if (r2_stats(&st)) {
+		CHECK(st.given_up == 1 && st.given_up_ns, "this end's link was not given up (%llu)",
+		      (unsigned long long)st.given_up);
+		gave = st.given_up_ns / 1000000ull;
+	}
+	oob_put("lp-gave-up", (uint32_t)gave);
+	printf("  [port 1] the link given up %llu ms after the marked send; its %u requests came back failed %llu ms after "
+	       "the give-up\n", (unsigned long long)(gave - t0), 1 + 2 * nqp, (unsigned long long)(t0 + took - gave));
+	fflush(stdout);
+	/* the end that gives up fails its own queue pairs at their next look, not at the next look at the control page
+	 * (backend_link.c, tb_die: the peer's header voided) */
+	CHECK(!g_lp_giver_bound || t0 + took - gave <= LP_GIVER_MS, "the end that gave up got its requests back %llu ms after "
+	      "its give-up, beyond %d ms", (unsigned long long)(t0 + took - gave), LP_GIVER_MS);
+	/* alive, and polling, until the peer has its requests back or its policy stopped it */
+	if (peer_stops) {
+		policy_wait_stopped(2, (int)tmo + LP_SLACK_MS + 20000);
+		/* when it stopped: its hook's own stamp where the engine's hooks run (not through the provider), else now */
+		uint64_t stop = (oob_exists("link-lost-2") ? oob_get("link-lost-2", 1000) : (uint32_t)now_ms()) - (uint32_t)gave;
+		printf("  [port 1] the peer's process stopped %llu ms after this end gave up (keep-alive time-out %ld ms)\n",
+		       (unsigned long long)stop, tmo);
+		fflush(stdout);
+		CHECK(stop <= (uint64_t)tmo + LP_SLACK_MS, "the peer's process stopped %llu ms after this end gave up, beyond "
+		      "the keep-alive's time-out (%ld ms) and %d ms", (unsigned long long)stop, tmo, LP_SLACK_MS);
+	} else {
+		while (!oob_exists("lp-peer-done")) {
+			for (unsigned q = 0; q < nqp; q++)
+				CHECK(ibv_poll_cq(cqs[q], 1, &wc) == 0, "a completion after every request had come back");
+			CHECK(now_ms() < gave + (uint64_t)tmo + LP_SLACK_MS + 20000, "the peer neither got its requests back nor "
+			      "stopped");
+			nap_ms(1);
+		}
+	}
+	ibv_dereg_mr(mr);
+	lp_destroy(l, nqp, 1);
+	host_close(&h);
+}
+
+/* Port 2: the end that hears nothing more. */
+static void lp_survivor(unsigned nqp, int srq, int marked)
+{
+	struct host h;
+	struct link l[LP_MAXQ];
+	struct ibv_cq *cqs[LP_MAXQ];
+	struct ibv_srq *s = NULL;
+	struct ibv_wc wc;
+	long tmo = silent_timeout_ms();
+	unsigned ncq = srq ? 1 : nqp;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "50", 1);
+	setenv("RDMANY_LINK_R2_RTO_MS", "2", 1);         /* its asks for the marked unit as quick as the peer's tries */
+	r2_faults("DAMAGE", "mark1:1000");
+	setenv("RDMANY_TB_LINK_DAMAGE", "mark1:1000", 1);     /* a cable's lane, in a testing set (tb_link_linux.c) */
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	lp_reader_start(&h);
+	uint8_t *buf = page_alloc(8 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 8 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	if (srq) {
+		s = srq_make(&h, 16);
+		cqs[0] = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);
+		CHECK(cqs[0] != NULL, "create_cq");
+		for (uint32_t i = 0; i < 3 * nqp; i++)
+			CHECK(srq_post(s, mr, buf + 4096 * (i % 6), 4096, 30 + i) == 0, "post_srq_recv");
+	}
+	for (unsigned q = 0; q < nqp; q++) {
+		if (srq) {
+			link_create_on(&l[q], &h, 1, cqs[0], s, 8, 8);
+		} else {
+			link_create(&l[q], &h, 1, 8, 8, 64);
+			cqs[q] = l[q].cq;
+			for (uint32_t i = 0; i < 3; i++)
+				CHECK(post_recv(&l[q], mr, buf + 4096 * (3 * q + i), 4096, 10 + i) == 0, "post_recv");
+		}
+		lp_mark(l[q].qp, marked);
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect queue pair %u", q);
+	}
+	for (unsigned taken = 0; taken < nqp;) {
+		int n = 0;
+		for (unsigned i = 0; i < ncq && !n; i++)
+			n = ibv_poll_cq(cqs[i], 1, &wc);
+		if (!n)
+			continue;
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV && wc.byte_len == 1000, "first message: status %d",
+		      wc.status);
+		taken++;
+	}
+	/* the marked message never arrives whole; the peer gives its link up and says nothing more. Under the policy
+	 * abort this process must stop when it takes its peer for lost, which may come before the peer has written when
+	 * it gave up (its own queue pairs fail at its next look at the control page) */
+	if (policy_abort() && !marked) {
+#ifdef main
+		policy_stop_expected();         /* the provider's stop: abort(), which the runner takes for this success */
+#else
+		oob_put("stop-armed-2", (uint32_t)getpid());   /* the engine's hook here ends it with status 0 */
+#endif
+	}
+	uint64_t gave = oob_get("lp-gave-up", (int)tmo + LP_SLACK_MS + 30000);
+	struct rdmany_helper_stats st;
+	for (unsigned q = 0; q < nqp; q++) {
+		fill(buf + 4096 * 7, 500, 20 + q);
+		CHECK(post_send(&l[q], mr, buf + 4096 * 7, 500, 20 + q) == 0, "post_send");
+	}
+	unsigned want = srq ? nqp : 3 * nqp;
+	uint64_t took = lp_failed(cqs, ncq, want, gave, gave + (uint64_t)tmo + LP_SLACK_MS, "port 2, the end that did not "
+				  "give up");
+	CHECK(!policy_abort() || marked, "the policy abort did not stop the process once its peer was taken for lost (its "
+	      "requests came back after %llu ms)", (unsigned long long)took);
+	for (unsigned q = 0; q < nqp; q++)
+		CHECK(l[q].qp->state == IBV_QPS_ERR, "queue pair %u must be in the error state (%d)", q, l[q].qp->state);
+	if (r2_stats(&st))
+		printf("  [port 2] the peer taken for lost %lld ms after it gave up\n",
+		       st.peers_lost_ns ? (long long)(st.peers_lost_ns / 1000000ull) - (long long)gave : -1ll);
+	printf("  [port 2] its %u requests came back failed %llu ms after the peer gave up (keep-alive time-out %ld ms)\n",
+	       want, (unsigned long long)took, tmo);
+	fflush(stdout);
+	oob_put("lp-peer-done", 1);
+	ibv_dereg_mr(mr);
+	lp_destroy(l, nqp, !srq);
+	if (srq) {
+		CHECK(ibv_destroy_cq(cqs[0]) == 0, "destroy_cq");
+		CHECK(ibv_destroy_srq(s) == 0, "destroy_srq");
+	}
+	host_close(&h);
+}
+
+/*
+ * lost-peer-alive-stream: the same loss in the shape of the libfabric plug-in under MPI, where it was found (fault 1 of
+ * 2026-12-01). Two queue pairs on the link, one that carries messages of 1 MiB and one idle; at port 2 their sends and
+ * receives on two completion queues shared by both, each polled; port 2 has a send waiting on the idle queue pair for
+ * a receive port 1 never posts. Port 1 sends three messages of 1 MiB, then a fourth that port 2's link damages every
+ * time, and gives its link up. Port 2 must fail all 7 of its requests (4 receives of the carrying queue pair, the idle
+ * one's receive and its waiting send, a send posted after the give-up), or stop, within the same bound.
+ */
+#define LPS_LEN (1u << 20)
+
+/* RDMANY_TEST_LP_MARK=1, through the provider: every queue pair of both ends read for its statuses (the plug-in's
+ * marking), the run's RDMANY_ON_LINK_LOSS unset */
+static int lps_marked(void)
+{
+#ifdef main
+	const char *v = getenv("RDMANY_TEST_LP_MARK");
+	return v && *v && atoi(v);
+#else
+	return 0;
+#endif
+}
+
+static void sc_lps_a(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_cq *cqs[2];
+	struct ibv_wc wc;
+	long tmo = silent_timeout_ms();
+	int marked = lps_marked(), peer_stops = policy_abort() && !marked;
+
+	setenv("RDMANY_LINK_R2_RETRIES", "3", 1);
+	setenv("RDMANY_LINK_R2_RTO_MS", "2", 1);
+	if (!marked) {
+		setenv("RDMANY_TEST_ON_LINK_LOSS", "error", 1);
+		setenv("RDMANY_ON_LINK_LOSS", "error", 1);
+	}
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	lp_reader_start(&h);
+	uint8_t *buf = page_alloc(LPS_LEN + 4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, LPS_LEN + 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	for (unsigned q = 0; q < 2; q++) {
+		link_create(&l[q], &h, 2, 8, 8, 64);
+		lp_mark(l[q].qp, marked);
+		cqs[q] = l[q].cq;
+		if (q == 0)	/* the idle queue pair posts none: port 2's send on it waits */
+			for (uint32_t i = 0; i < 2; i++)
+				CHECK(post_recv(&l[q], mr, buf + LPS_LEN + 4096 * (2 + i), 4096, 10 + i) == 0, "post_recv");
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect queue pair %u", q);
+	}
+	for (unsigned q = 0; q < 2; q++) {
+		fill(buf, 1000, 1 + q);
+		CHECK(post_send(&l[q], mr, buf, 1000, 1) == 0, "post_send");
+		CHECK(poll_one(&l[q], &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 1,
+		      "first message on queue pair %u: status %d", q, wc.status);
+	}
+	for (uint32_t m = 0; m < 3; m++) {
+		fill(buf, LPS_LEN, 100 + m);
+		CHECK(post_send(&l[0], mr, buf, LPS_LEN, 2 + m) == 0, "post_send");
+		CHECK(poll_one(&l[0], &wc, 15000) == 1 && wc.status == IBV_WC_SUCCESS && wc.wr_id == 2 + m,
+		      "message %u of 1 MiB: status %d", m, wc.status);
+	}
+	fill(buf, LPS_LEN, 103);
+	r2_mark(buf, 1);
+	uint64_t t0 = now_ms();
+	CHECK(post_send(&l[0], mr, buf, LPS_LEN, 5) == 0, "post_send");
+	uint64_t took = lp_failed(cqs, 2, 3, t0, t0 + 20000, "port 1, the end that gives up");
+	struct rdmany_helper_stats st;
+	uint64_t gave = now_ms();
+	if (r2_stats(&st)) {
+		CHECK(st.given_up == 1 && st.given_up_ns, "this end's link was not given up (%llu)",
+		      (unsigned long long)st.given_up);
+		gave = st.given_up_ns / 1000000ull;
+	}
+	oob_put("lp-gave-up", (uint32_t)gave);
+	printf("  [port 1] the link given up %llu ms after the marked send; its 3 requests came back failed %llu ms after "
+	       "the give-up\n", (unsigned long long)(gave - t0), (unsigned long long)(t0 + took - gave));
+	fflush(stdout);
+	if (peer_stops) {
+		policy_wait_stopped(2, (int)tmo + LP_SLACK_MS + 20000);
+		uint64_t stop = (oob_exists("link-lost-2") ? oob_get("link-lost-2", 1000) : (uint32_t)now_ms()) - (uint32_t)gave;
+		printf("  [port 1] the peer's process stopped %llu ms after this end gave up\n", (unsigned long long)stop);
+		fflush(stdout);
+		CHECK(stop <= (uint64_t)tmo + LP_SLACK_MS, "the peer's process stopped %llu ms after this end gave up, beyond "
+		      "the keep-alive's time-out (%ld ms) and %d ms", (unsigned long long)stop, tmo, LP_SLACK_MS);
+	} else {
+		while (!oob_exists("lp-peer-done")) {
+			CHECK(now_ms() < gave + (uint64_t)tmo + LP_SLACK_MS + 20000, "the peer neither got its requests back nor "
+			      "stopped");
+			nap_ms(1);
+		}
+	}
+	ibv_dereg_mr(mr);
+	lp_destroy(l, 2, 1);
+	host_close(&h);
+}
+
+static void sc_lps_b(void)
+{
+	struct host h;
+	struct link l[2];
+	struct ibv_cq *cqs[2];
+	struct ibv_qp_init_attr init;
+	struct ibv_qp_attr attr;
+	struct ibv_wc wc;
+	long tmo = silent_timeout_ms();
+
+	setenv("RDMANY_LINK_R2_RETRIES", "50", 1);
+	setenv("RDMANY_LINK_R2_RTO_MS", "2", 1);
+	r2_faults("DAMAGE", "mark1:1000");
+	setenv("RDMANY_TB_LINK_DAMAGE", "mark1:1000", 1);
+	g_qp_type = IBV_QPT_RC;
+	policy_install();
+	host_open(&h);
+	lp_reader_start(&h);
+	uint8_t *buf = page_alloc(5 * LPS_LEN + 4 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 5 * LPS_LEN + 4 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(mr != NULL, "reg_mr");
+	cqs[0] = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);       /* the receives' */
+	cqs[1] = ibv_create_cq(h.ctx, 64, NULL, NULL, 0);       /* the sends' */
+	CHECK(cqs[0] && cqs[1], "create_cq");
+	for (unsigned q = 0; q < 2; q++) {
+		l[q].h = &h;
+		l[q].peer = 1;
+		l[q].cq = cqs[0];
+		memset(&init, 0, sizeof(init));
+		init.send_cq = cqs[1];
+		init.recv_cq = cqs[0];
+		init.cap.max_send_wr = 8;
+		init.cap.max_recv_wr = 8;
+		init.cap.max_send_sge = 1;
+		init.cap.max_recv_sge = 1;
+		init.qp_type = IBV_QPT_RC;
+		l[q].qp = ibv_create_qp(h.pd, &init);
+		CHECK(l[q].qp != NULL, "create_qp: %s", strerror(errno));
+		lp_mark(l[q].qp, lps_marked());
+		memset(&attr, 0, sizeof(attr));
+		attr.qp_state = IBV_QPS_INIT;
+		attr.port_num = 1;
+		CHECK(ibv_modify_qp(l[q].qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_ACCESS_FLAGS) == 0,
+		      "INIT");
+		if (q == 0)
+			for (uint32_t i = 0; i < 4; i++)
+				CHECK(post_recv(&l[q], mr, buf + (size_t)LPS_LEN * i, LPS_LEN, 10 + i) == 0, "post_recv");
+		else
+			for (uint32_t i = 0; i < 2; i++)
+				CHECK(post_recv(&l[q], mr, buf + (size_t)LPS_LEN * 4 + 4096 * i, 4096, 20 + i) == 0, "post_recv");
+		CHECK(link_connect(&l[q], (int)q) == 0, "connect queue pair %u", q);
+	}
+	/* a send on the idle queue pair, which waits: port 1 posts no receive there */
+	fill(buf + (size_t)LPS_LEN * 4 + 4096 * 3, 500, 7);
+	CHECK(post_send(&l[1], mr, buf + (size_t)LPS_LEN * 4 + 4096 * 3, 500, 30) == 0, "post_send");
+	/* the first message on each, then three of 1 MiB on the carrying one, each receive posted again */
+	for (unsigned taken = 0; taken < 5;) {
+		int n = ibv_poll_cq(cqs[0], 1, &wc);
+		CHECK(n >= 0, "poll_cq");
+		CHECK(ibv_poll_cq(cqs[1], 1, &wc) == 0 || wc.status == IBV_WC_SUCCESS, "a send completed with status %d before the "
+		      "loss", wc.status);
+		if (!n)
+			continue;
+		CHECK(wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV, "message %u: status %d", taken, wc.status);
+		if (wc.qp_num == l[0].qp->qp_num)
+			CHECK(post_recv(&l[0], mr, buf + (size_t)LPS_LEN * (wc.wr_id - 10), LPS_LEN, wc.wr_id) == 0, "post_recv");
+		taken++;
+	}
+	if (policy_abort() && !lps_marked()) {
+#ifdef main
+		policy_stop_expected();
+#else
+		oob_put("stop-armed-2", (uint32_t)getpid());
+#endif
+	}
+	/* polled all along, as a progress engine polls, until the peer says it gave up; the failures seen meanwhile
+	 * count among the 7 */
+	unsigned early = 0;
+	uint64_t wait_end = now_ms() + (uint64_t)tmo + LP_SLACK_MS + 30000;
+	while (!oob_exists("lp-gave-up")) {
+		for (unsigned i = 0; i < 2; i++)
+			if (ibv_poll_cq(cqs[i], 1, &wc) == 1) {
+				CHECK(wc.status != IBV_WC_SUCCESS, "a completion with success after the marked message (wr_id "
+				      "%llu)", (unsigned long long)wc.wr_id);
+				early++;
+			}
+		CHECK(now_ms() < wait_end, "the peer did not say it gave up");
+	}
+	uint64_t gave = oob_get("lp-gave-up", 1000);
+	fill(buf + (size_t)LPS_LEN * 4 + 4096 * 3, 500, 8);
+	int later = post_send(&l[0], mr, buf + (size_t)LPS_LEN * 4 + 4096 * 3, 500, 31);
+	CHECK(later == 0, "post_send after the loss: %d", later);
+	const char *hold = getenv("RDMANY_TEST_LP_HOLD_MS");    /* (a run by hand: time to attach a debugger) */
+	uint64_t took = lp_failed(cqs, 2, 7 - early, gave, gave + (uint64_t)tmo + LP_SLACK_MS +
+				  (hold && *hold ? strtoull(hold, NULL, 0) : 0), "port 2, the end that did not give up");
+	CHECK(!policy_abort() || lps_marked(), "the policy abort did not stop the process once its peer was taken for lost "
+	      "(its requests came back after %llu ms)", (unsigned long long)took);
+	for (unsigned q = 0; q < 2; q++)
+		CHECK(l[q].qp->state == IBV_QPS_ERR, "queue pair %u must be in the error state (%d)", q, l[q].qp->state);
+	/* the shape it is for: the peer taken for lost while a resend of the marked message was still owed to this end */
+	struct rdmany_helper_stats st;
+	if (r2_stats(&st))
+		CHECK(st.r2_damaged >= 1 && st.r2_losses >= 1 && st.peers_lost == 1, "port 2 took its peer for lost %llu "
+		      "time(s) with %llu frames damaged and %llu losses asked to be made good: not the loss under a resend "
+		      "owed this scenario is for", (unsigned long long)st.peers_lost, (unsigned long long)st.r2_damaged,
+		      (unsigned long long)st.r2_losses);
+	printf("  [port 2] its 7 requests came back failed %llu ms after the peer gave up (keep-alive time-out %ld ms)\n",
+	       (unsigned long long)took, tmo);
+	fflush(stdout);
+	oob_put("lp-peer-done", 1);
+	ibv_dereg_mr(mr);
+	lp_destroy(l, 2, 0);
+	CHECK(ibv_destroy_cq(cqs[0]) == 0 && ibv_destroy_cq(cqs[1]) == 0, "destroy_cq");
+	host_close(&h);
+}
+
+static void sc_lp_a(void) { lp_giver(1, 0); }
+static void sc_lp_giver_a(void) { g_lp_giver_bound = 1; lp_giver(1, 0); }
+static void sc_lp_b(void) { lp_survivor(1, 0, 0); }
+static void sc_lp_two_a(void) { lp_giver(2, 0); }
+static void sc_lp_two_b(void) { lp_survivor(2, 0, 0); }
+static void sc_lp_srq_a(void) { lp_giver(1, 0); }
+static void sc_lp_srq_b(void) { lp_survivor(1, 1, 0); }
+/* the marking is the provider's: in the engine's own build -marked is -two under the run's policy at port 2 */
+#ifdef main
+#define LP_MARKED 1
+#else
+#define LP_MARKED 0
+#endif
+static void sc_lp_marked_a(void) { lp_giver(2, LP_MARKED); }
+static void sc_lp_marked_b(void) { lp_survivor(2, 0, LP_MARKED); }
+
+/*
+ * An end that closes while its last unit is lost on the way. Port 2 sends a reliable message; port 1 takes it,
+ * answers with a message of its own and closes at once, its link's helper thread off (RDMANY_TB_HELPER_US=0) so that
+ * nothing leaves before its close: the word that the reliable message was taken and the answer go in the unit the
+ * close sends out, and that unit never reaches port 2 (dropped once, RDMANY_SIM_DROP and RDMANY_TB_EMU_DROP
+ * "mark5:1"). A closing end under stage R2 stays, before its goodbye, until the peer has acknowledged every unit it
+ * sent, and sends again what is not (backend_link.c, tb_r2_drain): the reliable send completes and the answer arrives,
+ * whole. Without that, the reliable send never completed (until port 1's process was found gone)
+ * and the answer was lost: what made a reliable stream's last sends wait for ever on the Macs (r2-rc-faults), and an
+ * unreliable stream's last receives come back flushed.
+ */
+static void sc_r2_close_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_TB_HELPER_US", "0", 1);
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 2, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 1) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS && wc.opcode == IBV_WC_RECV &&
+	      same(buf + 4096, 1000, 1), "the peer's reliable message: status %d", wc.status);
+	fill(buf, 1000, 2);
+	r2_mark(buf, 5);
+	CHECK(post_send(&l, mr, buf, 1000, 2) == 0, "post_send");
+	link_destroy(&l);                       /* at once: what is queued leaves with the close, and is lost */
+	ibv_dereg_mr(mr);
+	host_close(&h);
+}
+
+static void sc_r2_close_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	int sent = 0, got = 0;
+
+	r2_faults("DROP", "mark5:1");
+	g_qp_type = IBV_QPT_RC;
+	host_open(&h);
+	link_create(&l, &h, 1, 8, 8, 64);
+	uint8_t *buf = page_alloc(2 * 4096);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, 2 * 4096, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(post_recv(&l, mr, buf + 4096, 4096, 2) == 0, "post_recv");
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	fill(buf, 1000, 1);
+	CHECK(post_send(&l, mr, buf, 1000, 1) == 0, "post_send");
+	while (!sent || !got) {
+		CHECK(poll_one(&l, &wc, 10000) == 1, "%s never came (the peer closed with it still to be sent again)",
+		      !sent ? "the reliable send's completion (the peer's word that it took the message)" : "the peer's answer");
+		if (wc.opcode == IBV_WC_SEND) {
+			CHECK(wc.status == IBV_WC_SUCCESS, "the reliable send: status %d (the peer's word that it took the message "
+			      "was lost with its close)", wc.status);
+			sent = 1;
+		} else {
+			CHECK(wc.status == IBV_WC_SUCCESS && wc.byte_len == 1000 && r2_marked(buf + 4096, 1000, 2, 5),
+			      "the peer's answer: status %d, %u bytes (lost with its close)", wc.status, wc.byte_len);
+			got = 1;
+		}
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+/*
+ * A close toward a peer that stops consuming (the protection review, N5). Port 2 posts its receives, lets its
+ * credits go, and then reads nothing more of what port 1 sends while its keep-alive goes on (rdmany_debug_rx_deaf, a
+ * hook that does something only in the suite's build of the library; keep-alive every 20 ms at both ends, the
+ * direct cable's too): the peer
+ * the review describes, heard and not consuming. Port 1 sends 64 messages of one frame, each its own unit (fewer
+ * than the 82 credits a channel's ring holds: the peer, deaf, gives no more), and closes: none is acknowledged, so its close stays to send them again (tb_r2_drain), and after a round or two the
+ * peer's ring is full and each unit waits for room. Before, a unit's wait ended only at the stall
+ * (RDMANY_LINK_STALL_MS, 6 s here; 30 s by default, and each unit had its own), whatever the drain's 2 s: the close
+ * took the stall at least, the back end's lock held. Now the waits of the drain's rounds end with the drain, which
+ * sends a few units per pass: the close returns within 2 s and a frame's wait (3.5 s allowed). Port 2's own close,
+ * once it reads again and its peer has departed, is held to the same bound: with the drain's bound made 60 s (the
+ * base's review, round 18, 5b) it drained toward the departed peer for the whole of it, and only this check sees it.
+ */
+#define R2_DEAF_MSGS 64u
+
+#ifndef main
+extern int rdmany_debug_rx_deaf(int on);
+
+static void sc_r2_drain_deaf_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_STALL_MS", "6000", 1);
+	setenv("RDMANY_SIM_HWFC", "1", 1);   /* a link that holds frames back (a full ring waits, never overruns) */
+	setenv("RDMANY_LINK_KEEPALIVE_DIRECT", "1", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_MS", "20", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 128, 8, 256);
+	uint8_t *buf = page_alloc(R2_DEAF_MSGS * 256);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_DEAF_MSGS * 256, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (oob_get("r2-deaf-ready", 10000) == 2) {
+		printf("  (r2-drain-deaf-peer: the hook does nothing in this build of the library: not run)\n");
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	for (uint32_t i = 0; i < R2_DEAF_MSGS; i++) {
+		fill(buf + i * 256, 200, i);
+		CHECK(post_send(&l, mr, buf + i * 256, 200, i) == 0, "post_send %u", i);
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", i, wc.status);
+	}
+	uint64_t t0 = now_ms();
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	uint64_t ms = now_ms() - t0;
+	oob_put("r2-deaf-closed", 1);
+	printf("  [port %u] the close took %llu ms toward a peer heard and not consuming\n", g_port,
+	       (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(ms < 3500, "the close took %llu ms, 3500 at most expected (the drain's 2 s and a frame's wait): its rounds "
+	      "waited for room at the peer up to the stall, past the drain's end", (unsigned long long)ms);
+}
+
+static void sc_r2_drain_deaf_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_SIM_HWFC", "1", 1);   /* a link that holds frames back (a full ring waits, never overruns) */
+	setenv("RDMANY_LINK_KEEPALIVE_DIRECT", "1", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_MS", "20", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, R2_DEAF_MSGS, 256);
+	uint8_t *buf = page_alloc(R2_DEAF_MSGS * 256);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_DEAF_MSGS * 256, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < R2_DEAF_MSGS; i++)
+		CHECK(post_recv(&l, mr, buf + i * 256, 256, i) == 0, "post_recv %u", i);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 200) == 0, "a completion before the peer sent anything");   /* the credits go */
+	if (rdmany_debug_rx_deaf(1) != 0) {
+		oob_put("r2-deaf-ready", 2);    /* not the suite's build of the library: not run */
+	} else {
+		oob_put("r2-deaf-ready", 1);
+		oob_get("r2-deaf-closed", 60000);
+		rdmany_debug_rx_deaf(0);
+	}
+	uint64_t t0 = now_ms();
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+	uint64_t ms = now_ms() - t0;
+	printf("  [port %u] this end's own close took %llu ms, its peer departed\n", g_port, (unsigned long long)ms);
+	fflush(stdout);
+	CHECK(ms < 3500, "this end's own close took %llu ms, 3500 at most expected (the drain's 2 s and a frame's wait): "
+	      "it drained toward a departed peer past the drain's bound", (unsigned long long)ms);
+}
+/*
+ * Rounds at a position that may not send first (an AMD host router's; the protection review, L17 and M6). Port 1 is
+ * such an end (RDMANY_TB_EMU_SEND_FIRST=0 on the emulated Linux link); port 2 lets its credits go and then reads
+ * nothing, heard all the while (rdmany_debug_rx_deaf, keep-alive every 20 ms). Port 1 sends 16 messages of 16 KiB (five
+ * frames each, each its own unit, within the simulator's window too) and leaves them unacknowledged: its time-outs send them all again, round after
+ * round, while the peer's ring fills. A round goes at the peer's word, and a peer that leaves with frames pending at
+ * an AMD router wedges it: at such a position a round lets at most 32 frames wait in the transmit path
+ * (backend_link.c, TB_AMD_INFLIGHT), and the rest waits for them to leave. The frames found waiting in port 1's link
+ * stay within 32, a unit's five, and the keep-alive's frame per lane; before, the rounds filled the transmit path
+ * (159 to 187 frames on the emulated Linux link). The simulator's link cannot say what waits in it: there only the
+ * rounds are checked.
+ */
+#define R2_AMD_MSGS 16u
+#define R2_AMD_LEN (16u << 10)
+
+static void sc_r2_amd_cap_a(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	long lanes = mute_lanes();
+
+	quiet_end();                            /* this end's position may not send first */
+	setenv("RDMANY_LINK_R2_RETRIES", "50", 1);  /* time-outs without an acknowledgement: not given up meanwhile */
+	setenv("RDMANY_LINK_R2_RTO_MS", "100", 1);  /* every message leaves before the first round (nothing new goes while
+						     * the rest of a round is owed) */
+	setenv("RDMANY_LINK_KEEPALIVE_DIRECT", "1", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_MS", "20", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 64, 8, 256);
+	uint8_t *buf = page_alloc(R2_AMD_MSGS * R2_AMD_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_AMD_MSGS * R2_AMD_LEN, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (oob_get("r2-amd-ready", 10000) == 2) {
+		printf("  (r2-round-amd-cap: the hook does nothing in this build of the library: not run)\n");
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	rdmany_debug_helper_stats(&(struct rdmany_helper_stats){ 0 }, 1);  /* from here on */
+	for (uint32_t i = 0; i < R2_AMD_MSGS; i++) {
+		fill(buf + (size_t)i * R2_AMD_LEN, R2_AMD_LEN, i);
+		CHECK(post_send(&l, mr, buf + (size_t)i * R2_AMD_LEN, R2_AMD_LEN, i) == 0, "post_send %u", i);
+		CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", i, wc.status);
+	}
+	nap_ms(1500);                           /* time-outs, and their rounds into a ring that fills */
+	struct rdmany_helper_stats st;
+	rdmany_debug_helper_stats(&st, 1);
+	long most = (long)st.tx_pending_max;
+	printf("  [port %u] %llu rounds, %llu frames sent again; the most frames waiting in the link: %ld\n", g_port,
+	       (unsigned long long)st.r2_rounds, (unsigned long long)st.r2_resent, most);
+	fflush(stdout);
+	oob_put("r2-amd-checked", 1);
+	CHECK(st.r2_rounds >= 2, "%llu rounds: the time-outs did not send the units again", (unsigned long long)st.r2_rounds);
+	if (most > 0)
+		CHECK(most <= 32 + 5 + lanes, "%ld frames of this end waited in its link while its rounds went toward a peer "
+		      "that took nothing (%d at most: the cap, a unit, and the keep-alive's frame per lane)", most,
+		      (int)(32 + 5 + lanes));
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_amd_cap_b(void)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+
+	setenv("RDMANY_LINK_KEEPALIVE_DIRECT", "1", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_MS", "20", 1);
+	setenv("RDMANY_LINK_KEEPALIVE_TIMEOUT_MS", "60000", 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, R2_AMD_MSGS, 256);
+	uint8_t *buf = page_alloc(R2_AMD_MSGS * R2_AMD_LEN);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_AMD_MSGS * R2_AMD_LEN, IBV_ACCESS_LOCAL_WRITE);
+	for (uint32_t i = 0; i < R2_AMD_MSGS; i++)
+		CHECK(post_recv(&l, mr, buf + (size_t)i * R2_AMD_LEN, R2_AMD_LEN, i) == 0, "post_recv %u", i);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	CHECK(poll_one(&l, &wc, 200) == 0, "a completion before the peer sent anything");   /* the credits go */
+	if (rdmany_debug_rx_deaf(1) != 0) {
+		oob_put("r2-amd-ready", 2);     /* not the suite's build of the library: not run */
+	} else {
+		oob_put("r2-amd-ready", 1);
+		oob_get("r2-amd-checked", 60000);
+		rdmany_debug_rx_deaf(0);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+#else
+static void sc_r2_amd_cap_a(void)
+{
+	printf("  (r2-round-amd-cap: the engine's own build only)\n");
+}
+
+static void sc_r2_amd_cap_b(void)
+{
+}
+
+static void sc_r2_drain_deaf_a(void)
+{
+	printf("  (r2-drain-deaf-peer: the engine's own build only)\n");
+}
+
+static void sc_r2_drain_deaf_b(void)
+{
+}
+#endif
+
+/*
+ * A receiver that takes one unit per round (the protection review, L17). Once connected, port 2 takes one unit of
+ * the peer's writes and then asks for the rest as if it had lost them (rdmany_debug_r2_greedy, a hook that does
+ * something only in the suite's build of the library); the first time it waits 100 ms first, so that the peer's
+ * window fills. Port 1 sends 40 messages of one
+ * frame, each its own unit. So each of port 2's requests faces the rest of the window and acknowledges one unit more.
+ *
+ * Before, each request made a round of the whole rest at once, as fast as the two ends could go (39 + 38 + ... frames
+ * in a few milliseconds), and each one-unit advance set the tries and the time-out back to their first values: the
+ * peer could go on for ever. Now a round at a request goes at once only when the peer has acknowledged all that this
+ * end had sent when the last round began, otherwise one per time-out, and the tries start again only then
+ * (backend_link.c, tb_r2_service and tb_r2_trim).
+ *
+ * r2-one-unit-per-round: 50 tries allowed, all 40 messages arrive whole and in order, and the frames sent again per
+ * time-out of 20 ms stay within one window (60 allowed; before, about 150 over the whole run, the 100 ms wait
+ * counted). r2-one-unit-per-round-given-up: 7 tries (the default), the link is given up after 7 such rounds (before,
+ * every message arrived after 39 rounds).
+ * The rounds that are tries are counted apart from the probes: while port 2 lets the window fill it is silent, and
+ * port 1 sends its oldest unit again alone at each time-out (20, 60, 140, 300 ms ... after the last send: the time-out
+ * doubles), a round not counted as a try (backend_link.c, tb_r2_tick). Their number follows how long port 2 stays
+ * silent, 100 ms by the hook and more on a loaded host: the check was rounds <= tries + 3, and a run under load with
+ * four probes failed with 11 rounds while the link was given up at the 8th try as it must. And when port 1 is late
+ * (a loaded host), port 2 wakes before the window has filled: a round then covers all that port 1 has sent, port 2
+ * takes that one unit, and the loss is made good, so the tries start again (as they must: a new loss); a run under load
+ * failed so with 9 rounds that are tries, two of them single-unit rounds made good before the seven of the last loss.
+ * Now the rounds that are tries (all but the probes, rdmany_helper_stats.r2_probes) must be at most the tries allowed
+ * for each loss, the losses made good (r2_recovered) and the last one: retries x (recovered + 1).
+ * RDMANY_TEST_R2_GREEDY_FILL_MS makes port 2's silence longer (a late host made certain);
+ * RDMANY_TEST_R2_TRIES_RESTART=1 puts the rule before L17 back (the tries starting again at each unit acknowledged)
+ * and the scenario must fail with it.
+ */
+#define R2_GREEDY_MSGS 40u
+
+#ifndef main
+extern int rdmany_debug_r2_greedy(int on);
+
+static void r2_greedy_a(int retries)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	struct rdmany_helper_stats st;
+	char v[16];
+
+	snprintf(v, sizeof(v), "%d", retries);
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_R2_RETRIES", v, 1);
+	host_open(&h);
+	link_create(&l, &h, 2, 128, 8, 256);
+	uint8_t *buf = page_alloc(R2_GREEDY_MSGS * 256);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_GREEDY_MSGS * 256, IBV_ACCESS_LOCAL_WRITE);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (oob_get("r2-greedy-posted", 10000) == 2) {
+		printf("  (r2-one-unit-per-round: the hook does nothing in this build of the library: not run)\n");
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	rdmany_debug_helper_stats(&st, 1);
+	uint64_t t0 = now_ms();
+	for (uint32_t i = 0; i < R2_GREEDY_MSGS; i++) {
+		fill(buf + i * 256, 200, i);
+		CHECK(post_send(&l, mr, buf + i * 256, 200, i) == 0, "post_send %u", i);
+		CHECK(poll_one(&l, &wc, 20000) == 1 && wc.status == IBV_WC_SUCCESS, "send %u: status %d", i, wc.status);
+	}
+	int got = (int)oob_get("r2-greedy-done", 60000);
+	uint64_t ms = now_ms() - t0;
+	rdmany_debug_helper_stats(&st, 0);
+	double per_rto = (double)st.r2_resent * 20.0 / (double)(ms > 20 ? ms : 20);
+	printf("  [port %u] %d of %u messages taken in %llu ms: %llu rounds (%llu of them probes toward a silent peer), "
+	       "%llu losses made good, %llu units acknowledged, %llu frames sent again, %.0f per time-out of 20 ms\n", g_port,
+	       got - 1, R2_GREEDY_MSGS, (unsigned long long)ms, (unsigned long long)st.r2_rounds,
+	       (unsigned long long)st.r2_probes, (unsigned long long)st.r2_recovered, (unsigned long long)st.r2_acked_units,
+	       (unsigned long long)st.r2_resent, per_rto);
+	fflush(stdout);
+	CHECK(st.r2_rounds >= (retries < (int)R2_GREEDY_MSGS ? (uint64_t)retries : R2_GREEDY_MSGS / 2),
+	      "%llu rounds: the peer did not ask unit by unit", (unsigned long long)st.r2_rounds);
+	CHECK(per_rto <= 1.5 * R2_GREEDY_MSGS, "%.0f frames sent again per time-out of 20 ms, %.0f at most expected (one "
+	      "window and a half): requests were served by whole-window rounds without a bound", per_rto,
+	      1.5 * R2_GREEDY_MSGS);
+	if (retries < (int)R2_GREEDY_MSGS) {
+		/* the rounds that are tries: all but the probes, the lone units sent toward the peer while it let the window
+		 * fill; at most the tries allowed for each loss, those made good and the last one (see above) */
+		uint64_t tries = st.r2_rounds - st.r2_probes, most = (uint64_t)retries * (st.r2_recovered + 1);
+		/* each start of the tries is progress: units of this end's acknowledged (backend_link.c, tb_r2_trim) */
+		CHECK(st.r2_recovered <= st.r2_acked_units, "%llu losses made good and %llu units acknowledged: the tries "
+		      "started again without progress", (unsigned long long)st.r2_recovered,
+		      (unsigned long long)st.r2_acked_units);
+		CHECK(tries <= most, "%llu rounds that are tries (%llu rounds, %llu probes), %llu at most with %d tries allowed "
+		      "and %llu losses made good: the tries started again at each unit acknowledged", (unsigned long long)tries,
+		      (unsigned long long)st.r2_rounds, (unsigned long long)st.r2_probes, (unsigned long long)most, retries,
+		      (unsigned long long)st.r2_recovered);
+		/* the link was given up: a send now fails */
+		if (post_send(&l, mr, buf, 200, 99) == 0)
+			CHECK(poll_one(&l, &wc, 10000) == 1 && wc.status != IBV_WC_SUCCESS, "a send after the peer took %d of %u "
+			      "messages: status %d (the link was not given up)", got - 1, R2_GREEDY_MSGS, wc.status);
+	}
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void r2_greedy_b(int retries)
+{
+	struct host h;
+	struct link l;
+	struct ibv_wc wc;
+	char v[16];
+	uint32_t i;
+
+	snprintf(v, sizeof(v), "%d", retries);
+	setenv("RDMANY_EAGER", "0", 1);
+	setenv("RDMANY_LINK_R2_RETRIES", v, 1);
+	host_open(&h);
+	link_create(&l, &h, 1, 8, R2_GREEDY_MSGS, 256);
+	uint8_t *buf = page_alloc(R2_GREEDY_MSGS * 256);
+	struct ibv_mr *mr = ibv_reg_mr(h.pd, buf, R2_GREEDY_MSGS * 256, IBV_ACCESS_LOCAL_WRITE);
+	for (i = 0; i < R2_GREEDY_MSGS; i++)
+		CHECK(post_recv(&l, mr, buf + i * 256, 256, i) == 0, "post_recv %u", i);
+	CHECK(link_connect(&l, 0) == 0, "connect");
+	if (rdmany_debug_r2_greedy(1) != 0) {
+		oob_put("r2-greedy-posted", 2); /* not the suite's build of the library: not run */
+		ibv_dereg_mr(mr);
+		link_destroy(&l);
+		host_close(&h);
+		return;
+	}
+	oob_put("r2-greedy-posted", 1);
+	for (i = 0; i < R2_GREEDY_MSGS; i++) {
+		int n = poll_one(&l, &wc, retries < (int)R2_GREEDY_MSGS ? 3000 : 30000);
+		if (n != 1 && retries < (int)R2_GREEDY_MSGS)
+			break;                  /* nothing more comes: the peer gave the link up (it says at its end) */
+		CHECK(n == 1, "message %u never came, nor an error", i);
+		if (wc.status != IBV_WC_SUCCESS)
+			break;
+		CHECK(wc.wr_id == i && wc.byte_len == 200 && same(buf + i * 256, 200, i), "message %u: the payload differs", i);
+	}
+	oob_put("r2-greedy-done", i + 1);
+	if (retries < (int)R2_GREEDY_MSGS)
+		CHECK(i < R2_GREEDY_MSGS, "all %u messages came with %d tries allowed: a peer that acknowledged one unit "
+		      "per round set the tries back at each unit", R2_GREEDY_MSGS, retries);
+	else
+		CHECK(i == R2_GREEDY_MSGS, "message %u: status %d", i, wc.status);
+	ibv_dereg_mr(mr);
+	link_destroy(&l);
+	host_close(&h);
+}
+
+static void sc_r2_greedy_a(void) { r2_greedy_a(50); }
+static void sc_r2_greedy_b(void) { r2_greedy_b(50); }
+static void sc_r2_greedy_up_a(void) { r2_greedy_a(7); }
+static void sc_r2_greedy_up_b(void) { r2_greedy_b(7); }
+#else
+static void sc_r2_greedy_a(void)
+{
+	printf("  (r2-one-unit-per-round: the engine's own build only)\n");
+}
+
+static void sc_r2_greedy_b(void)
+{
+}
+
+static void sc_r2_greedy_up_a(void)
+{
+	printf("  (r2-one-unit-per-round-given-up: the engine's own build only)\n");
+}
+
+static void sc_r2_greedy_up_b(void)
+{
+}
+#endif
+
+/* ---- FAIL lines of two processes at once -------------------------------------------------- */
+
+/*
+ * fail-lines-crossed: two processes fail at once onto one standard error, and each FAIL line must reach it whole, on a
+ * line of its own (fline_check). Ports 1 and 2 write FLX_LINES FAIL lines each, in two parts:
+ *  - on purpose, the first FLX_ON_PURPOSE lines: right after port 1's writer has made its first output of a line
+ *    (g_fline_hook), port 2 writes a line whole, and only then does port 1's writer go on. With the line in one
+ *    piece, port 2's line comes after port 1's; with the line in three pieces (RDMANY_TEST_FAIL_LINE_PIECES=1, the
+ *    suite's build only) it lands between port 1's prefix and its message, every time, as the other process's line
+ *    did in the refused run of rv-peer-restart-place-post;
+ *  - at once, the others: after a barrier, both write their lines as fast as they can.
+ * Then each waits until the other has written its last line, and ends with status 1: the runner kills the other
+ * processes once one has failed, and no line may be lost to that. The scenario fails on purpose, so it runs only when
+ * named: tests/rdmany/engine/run.sh runs it under fail_lines_whole (verdicts.sh), which wants each port's text (FLX_TEXT, the
+ * same words in run.sh) whole at the end of FLX_LINES FAIL lines of their own.
+ */
+#define FLX_LINES      220
+#define FLX_ON_PURPOSE 20
+#define FLX_WAIT_MS    10000
+#define FLX_TEXT "port %u fails while the other process fails too, and its long message stays whole on the FAIL " \
+	"line it began: one two three four five six seven eight nine ten eleven twelve; port %u's line ends here"
+
+struct flx_shared {
+	atomic_uint asked;              /* port 1's lines of the first part begun */
+	atomic_uint answered;           /* port 2's lines written in answer */
+	atomic_uint ready;              /* processes at the barrier of the second part */
+	atomic_uint done;               /* processes whose lines are all written */
+};
+
+static struct flx_shared *g_flx;
+
+static void flx_map(void)
+{
+	char path[192];
+	void *p;
+	int fd;
+
+	snprintf(path, sizeof(path), "%s/flx-shared", g_dir);
+	fd = open(path, O_RDWR | O_CREAT, 0600);
+	CHECK(fd >= 0, "%s: %s", path, strerror(errno));
+	CHECK(ftruncate(fd, 4096) == 0, "%s: %s", path, strerror(errno));
+	p = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	CHECK(p != MAP_FAILED, "%s: %s", path, strerror(errno));
+	close(fd);
+	g_flx = p;
+}
+
+/* 1 once *v has reached want; 0 if it has not within FLX_WAIT_MS */
+static int flx_wait(atomic_uint *v, unsigned int want)
+{
+	uint64_t end = now_ms() + FLX_WAIT_MS;
+
+	while (atomic_load(v) < want) {
+		if (now_ms() >= end)
+			return 0;
+		nap_us(20);
+	}
+	return 1;
+}
+
+static void flx_line(const char *part, int i)
+{
+	fline_check(__FILE__, __LINE__, part, "line %d of %d: " FLX_TEXT, i, FLX_LINES, g_port, g_port);
+}
+
+/* port 1, right after its writer's first output of a line: port 2 writes one now */
+static void flx_let_other_write(void)
+{
+	unsigned int i = atomic_fetch_add(&g_flx->asked, 1) + 1;
+
+	if (!flx_wait(&g_flx->answered, i)) {
+		g_fline_hook = NULL;
+		CHECK(0, "port 2 wrote no line within %d ms of port 1's line %u", FLX_WAIT_MS, i);
+	}
+}
+
+static void flx_at_once(int i)
+{
+	atomic_fetch_add(&g_flx->ready, 1);
+	CHECK(flx_wait(&g_flx->ready, 2), "the other process did not come to the barrier within %d ms", FLX_WAIT_MS);
+	for (; i <= FLX_LINES; i++)
+		flx_line("at once", i);
+	atomic_fetch_add(&g_flx->done, 1);
+	CHECK(flx_wait(&g_flx->done, 2), "the other process did not write its lines within %d ms", FLX_WAIT_MS);
+	exit(1);        /* both failed, their lines all written */
+}
+
+static void sc_flx_a(void)
+{
+	int i;
+
+	flx_map();
+	g_fline_hook = flx_let_other_write;
+	for (i = 1; i <= FLX_ON_PURPOSE; i++)
+		flx_line("on purpose", i);
+	g_fline_hook = NULL;
+	flx_at_once(i);
+}
+
+static void sc_flx_b(void)
+{
+	int i;
+
+	flx_map();
+	for (i = 1; i <= FLX_ON_PURPOSE; i++) {
+		CHECK(flx_wait(&g_flx->asked, (unsigned int)i), "port 1 began no line %d within %d ms", i,
+		      FLX_WAIT_MS);
+		flx_line("on purpose", i);
+		atomic_store(&g_flx->answered, (unsigned int)i);
+	}
+	flx_at_once(i);
+}
+
 /* ---- runner -------------------------------------------------------------------------------- */
 
 struct proc {
@@ -4077,26 +23674,274 @@ struct proc {
 	void (*fn)(void);
 };
 
+/* the connection manager's scenarios: in rdmany/engine/Makefile's build, with the manager linked in (not in the Linux link's
+ * build, nor in the provider's scenarios, which include this file) */
+#ifdef RDMANY_TEST_CM
+#include "test_cm.h"
+#endif
+
 #define MAX_PROCS 6
-#define SC_FAIL   1                     /* the scenario must fail */
+#define SC_FAIL   1                     /* the scenario must fail, for the reason its row names (.fails_with) */
 #define SC_NAMED  2                     /* run only when named on the command line */
 #define SC_CABLE  4                     /* a cable backend only (RDMANY_TEST_BACKEND set): skipped, with a line, elsewhere */
+#define SC_ORDER  8                     /* a target that lands a one-sided write in address order: x86-64, or another with
+                                         * RDMANY_LINK_ORDERED=1 (docs, section 22); skipped, with a line, elsewhere */
 
+/*
+ * A scenario that must fail (SC_FAIL) shows a property by failing without it: a switch takes the property away, and
+ * the scenario must then fail at the check that exists for that property, not anywhere else. A crash, a time-out, a
+ * setup error or another check that fails first prove nothing. So such a row names the failure it expects:
+ * .fails_with, a short piece of the message of that check's FAIL line ("[port N] FAIL file:line: condition:
+ * message", CHECK). The runner keeps the stderr of the scenario's processes, and the row passes only if the scenario
+ * failed, one of their FAIL lines holds that text, and no process crashed (a signal other than the runner's SIGKILL,
+ * or a line of a sanitizer or a fault: mf_crash_words); otherwise it prints the lines it saw and the row fails. A row
+ * with SC_FAIL and neither .fails_with nor .fails_line (below), or with either and no SC_FAIL, is an error of the
+ * table: every run says so and fails. The form:
+ *
+ *	{ "x-off-is-caught", "1,2", "RDMANY_TEST_X_OFF=1", SC_NAMED | SC_FAIL, { { 1, sc_x_a }, { 2, sc_x_b } },
+ *	  .fails_with = "the message's own words" },
+ *
+ * .fails_line: where the FAIL line does not tell the cause apart (two settings that end at the same check) and the
+ * library's own line says it: a piece of any line the processes wrote to stderr; a FAIL line is still required (the
+ * scenario failed at a check). With .fails_with too, both must hold.
+ * The text is matched as it is (no pattern), against the message as printed: take words that the check prints
+ * whatever its values, never a number that varies from run to run.
+ */
 struct scenario {
 	const char *name;
 	const char *group;
-	const char *env;                    /* "NAME=value" forced for this scenario, or NULL */
+	const char *env;                    /* "NAME=value [NAME=value ...]" forced for this scenario, or NULL */
 	int flags;
 	struct proc procs[MAX_PROCS];
+	const char *fails_with;             /* SC_FAIL: a piece of the FAIL line the scenario must fail with (above) */
+	const char *fails_line;             /* SC_FAIL: a piece of another line that names the cause (above) */
 };
 
+/* .fails_with is given on the rows that must fail only: the others leave it out, and the compiler need not say so for
+ * each (-Wextra's missing-field-initializers) */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmissing-field-initializers"
 static const struct scenario scenarios[] = {
 	{ "order", "1,2", NULL, 0, { { 1, sc_order_a }, { 2, sc_order_b } } },
+#ifdef RDMANY_TEST_CM
+	/* the connection manager in user space (test_cm.h), named in tests/run.sh */
+	{ "cm-connect", "1,2", NULL, SC_NAMED, { { 1, sc_cm_connect_a }, { 2, sc_cm_connect_b } } },
+	{ "cm-uc", "1,2", NULL, SC_NAMED, { { 1, sc_cm_uc_a }, { 2, sc_cm_uc_b } } },
+	{ "cm-reject", "1,2", NULL, SC_NAMED, { { 1, sc_cm_reject_a }, { 2, sc_cm_reject_b } } },
+	{ "cm-nolistener", "1,2", NULL, SC_NAMED, { { 1, sc_cm_nolistener_a }, { 2, sc_cm_nolistener_b } } },
+	{ "cm-backlog", "1,2,3", NULL, SC_NAMED,
+	  { { 1, sc_cm_backlog_a }, { 2, sc_cm_backlog_b }, { 3, sc_cm_backlog_c } } },
+	{ "cm-garbage", "1,2", NULL, SC_NAMED, { { 1, sc_cm_connect_a }, { 2, sc_cm_garbage_b } } },
+	{ "cm-designated", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_designated_a }, { 2, sc_cm_designated_b } } },
+	/* the two must-fail runs end at one check (no event channel, ENODEV): the manager's line names the cause */
+	{ "cm-off", "1,2", "RDMANY_CM=0", SC_NAMED | SC_FAIL, { { 1, sc_cm_connect_a }, { 2, sc_cm_connect_b } },
+	  .fails_with = "an event channel: ENODEV", .fails_line = "RDMANY_CM=0: the connection manager is off" },
+	{ "cm-devices", "1,2", "RDMANY_CM_DEVICES=nothere,rdmany0", SC_NAMED,
+	  { { 1, sc_cm_connect_a }, { 2, sc_cm_connect_b } } },
+	{ "cm-devices-none", "1,2", "RDMANY_CM_DEVICES=nothere", SC_NAMED | SC_FAIL,
+	  { { 1, sc_cm_connect_a }, { 2, sc_cm_connect_b } }, .fails_with = "an event channel: ENODEV",
+	  .fails_line = "names no device of this project's that is here" },
+	/* RDMANY_CM_DEVICES that selects nothing here: one line, once (test_cm.h, cm_devline_opens) */
+	{ "cm-devices-line-absent", "1,2", "RDMANY_CM_DEVICES=nothere,gone", SC_NAMED, { { 1, sc_cm_devline_absent } } },
+	{ "cm-devices-line-present", "1,2", "RDMANY_CM_DEVICES=nothere,rdmany0", SC_NAMED, { { 1, sc_cm_devline_present } } },
+	{ "cm-devices-line-absent-must-fail", "1,2", "RDMANY_CM_DEVICES=nothere,gone RDMANY_TEST_CM_NO_DEVICES_LINE=1",
+	  SC_NAMED | SC_FAIL, { { 1, sc_cm_devline_absent } },
+	  .fails_with = "the line that RDMANY_CM_DEVICES selects no device was printed 0 times" },
+	{ "cm-routed", "1", NULL, SC_NAMED, { { 1, sc_cm_routed } } },
+	{ "cm-nomarker", "1", NULL, SC_NAMED, { { 1, sc_cm_nomarker } } },
+	{ "cm-rogue", "1,2", NULL, SC_NAMED, { { 1, sc_cm_rogue_a }, { 2, sc_cm_rogue_b } } },
+	{ "cm-chanclose", "1,2", NULL, SC_NAMED, { { 1, sc_cm_chanclose_a }, { 2, sc_cm_chanclose_b } } },
+	{ "cm-rtu", "1,2", "RDMANY_CM_TIMEOUT_MS=500", SC_NAMED, { { 1, sc_cm_rtu_a }, { 2, sc_cm_rtu_b } } },
+	{ "cm-keepalive", "1,2", NULL, SC_NAMED, { { 1, sc_cm_keepalive_a }, { 2, sc_cm_keepalive_b } } },
+	{ "cm-limits", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_designated_a }, { 2, sc_cm_limits_b } } },
+	{ "cm-crypto", "1", NULL, SC_NAMED, { { 1, sc_cm_crypto } } },
+	{ "cm-handshake", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_designated_a }, { 2, sc_cm_handshake_b } } },
+	{ "cm-version", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_designated_a }, { 2, sc_cm_version_b } } },
+	{ "cm-peers", "1,2", "RDMANY_CM_PEERS=127.0.0.2", SC_NAMED, { { 1, sc_cm_peers_a }, { 2, sc_cm_peers_b } } },
+	{ "cm-parser", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_designated_a }, { 2, sc_cm_parser_b } } },
+	{ "cm-relisten", "1,2", NULL, SC_NAMED, { { 1, sc_cm_relisten }, { 2, sc_cm_relisten_b } } },
+	{ "cm-peers-named", "1,2", "RDMANY_CM_PEERS=127.0.0.1", SC_NAMED,
+	  { { 1, sc_cm_connect_a }, { 2, sc_cm_connect_b } } },
+	{ "cm-masks", "1,2", "RDMANY_DESIGNATED=127.0.0.1", SC_NAMED, { { 1, sc_cm_masks_a }, { 2, sc_cm_masks_b } } },
+	{ "cm-nocable", "1,2,3,82", NULL, SC_NAMED, { { 1, sc_cm_nocable_a }, { 3, sc_cm_nocable_b } } },
+	{ "cm-destroy-signalled", "1,2", "RDMANY_CM_DESTROY_GRACE=1 RCM_TEST_DESTROY_GRACE_US=100000", SC_NAMED,
+	  { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_signalled_b } } },
+	{ "cm-destroy-unread", "1,2", "RDMANY_CM_DESTROY_GRACE=1 RCM_TEST_DESTROY_GRACE_US=100000", SC_NAMED,
+	  { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_unread_b } } },
+	{ "cm-destroy-nonblock", "1,2", "RDMANY_CM_DESTROY_GRACE=1 RCM_TEST_DESTROY_GRACE_US=100000", SC_NAMED,
+	  { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_nonblock_b } } },
+	{ "cm-destroy-late-taker", "1,2", "RDMANY_CM_DESTROY_GRACE=1 RCM_TEST_DESTROY_GRACE_US=100000", SC_NAMED,
+	  { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_late_taker_b } } },
+	{ "cm-destroy-off", "1,2", "RDMANY_CM_DESTROY_GRACE=0 RCM_TEST_DESTROY_GRACE_US=100000", SC_NAMED,
+	  { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_off_b } } },
+	{ "cm-destroy-default", "1,2", NULL, SC_NAMED, { { 1, sc_cm_destroy_a }, { 2, sc_cm_destroy_default_b } } },
+	{ "cm-chanclose-blocked", "1,2", NULL, SC_NAMED,
+	  { { 1, sc_cm_chanclose_blocked_a }, { 2, sc_cm_chanclose_blocked_b } } },
+	{ "cm-destroy-dreq-rcvd", "1,2", NULL, SC_NAMED, { { 1, sc_cm_dreqrcvd_a }, { 2, sc_cm_dreqrcvd_b } } },
+#endif
 	{ "backpressure", "1,2", NULL, 0, { { 1, sc_backpressure_a }, { 2, sc_backpressure_b } } },
 	{ "wrap", "1,2", NULL, 0, { { 1, sc_wrap_a }, { 2, sc_wrap_b } } },
 	{ "wrap-small-arena", "1,2", "RDMANY_BOUNCE_LOG2=16", 0, { { 1, sc_wrap_a }, { 2, sc_wrap_b } } },
 	{ "limits", "1,2", NULL, 0, { { 1, sc_limits_a }, { 2, sc_limits_b } } },
+	{ "os-sge8", "1,2", NULL, 0, { { 1, sc_sge8_a }, { 2, sc_sge8_b } } },
+	{ "os-recv-zero-sge", "1,2", NULL, 0, { { 1, sc_recv_zero_a }, { 2, sc_recv_zero_b } } },
+	{ "os-keys", "1,2", NULL, 0, { { 1, sc_keys }, { 2, sc_keys_b } } },
+	{ "os-prot-recv-noflag", "1,2", NULL, 0, { { 1, recv_noflag_a }, { 2, recv_noflag_b } } },
+	{ "os-prot-sge-wrap", "1,2", NULL, 0, { { 1, sge_wrap_a }, { 2, sge_wrap_b } } },
+	{ "os-prot-recv-dereg", "1,2", NULL, 0, { { 1, recv_dereg_a }, { 2, recv_dereg_b } } },
+	{ "os-prot-mr-wrap", "1", NULL, 0, { { 1, sc_mr_wrap } } },
+	{ "os-prot-recv-dereg-reuse", "1,2", "RDMANY_EAGER=0", 0, { { 1, recv_reuse_a }, { 2, recv_reuse_b } } },
+	{ "os-prot-recv-dereg-alias", "1,2", "RDMANY_EAGER=0", 0, { { 1, recv_alias_a }, { 2, recv_alias_b } } },
+	{ "os-prot-read-dereg-alias", "1,2", NULL, SC_CABLE, { { 1, read_alias_a }, { 2, read_alias_b } } },
+	{ "os-write", "1,2", NULL, SC_CABLE, { { 1, sc_write_rc_a }, { 2, sc_write_rc_b } } },
+	{ "os-write-uc", "1,2", NULL, SC_CABLE, { { 1, sc_write_uc_a }, { 2, sc_write_uc_b } } },
+	{ "os-fastreduce", "1,2", NULL, SC_CABLE, { { 1, sc_fastreduce_a }, { 2, sc_fastreduce_b } } },
+	{ "os-ll128-order", "1,2", NULL, SC_CABLE | SC_ORDER, { { 1, ll128_target }, { 2, ll128_writer } } },
+	{ "os-imm", "1,2", NULL, SC_CABLE, { { 1, sc_imm_rc_a }, { 2, sc_imm_rc_b } } },
+	{ "os-imm-uc", "1,2", NULL, SC_CABLE, { { 1, sc_imm_uc_a }, { 2, sc_imm_uc_b } } },
+	{ "os-reset-held", "1,2", NULL, SC_CABLE, { { 1, reset_held_t }, { 2, reset_held_r } } },
+	{ "os-read", "1,2", NULL, SC_CABLE, { { 1, read_a }, { 2, read_b } } },
+	{ "os-read-rd1", "1,2", "RDMANY_TEST_MAX_RD=1", SC_CABLE, { { 1, read_a }, { 2, read_b } } },
+	{ "os-read-rd0", "1,2", "RDMANY_TEST_MAX_RD=0", SC_CABLE, { { 1, read_a }, { 2, read_b } } },
+	{ "os-order", "1,2", NULL, SC_CABLE, { { 1, order1_a }, { 2, order1_b } } },
+	{ "os-read-fence", "1,2", NULL, SC_CABLE, { { 1, fence_a }, { 2, fence_b } } },
+	{ "os-refusals", "1,2", NULL, 0, { { 1, refusals_side }, { 2, refusals_peer_uc } } },
+	{ "os-switch-off", "1,2", "RDMANY_RMA=0", 0, { { 1, refusals_side }, { 2, refusals_peer_uc } } },
+	{ "os-peer-without", "1,2", NULL, SC_CABLE, { { 1, peer_without_a }, { 2, peer_without_b } } },
+	{ "os-prot-key", "1,2", NULL, SC_CABLE, { { 1, sc_prot_key_a }, { 2, sc_prot_key_b } } },
+	{ "os-prot-qp-err", "1,2", NULL, SC_CABLE, { { 1, qp_err_a }, { 2, qp_err_b } } },
+	{ "os-post-before-up", "1,2", NULL, SC_CABLE, { { 1, post_before_up_a }, { 2, post_before_up_b } } },
+	{ "os-rseq-2g", "1,2", "RDMANY_TEST_RSEQ_START=0x7FFFFFF0 RDMANY_TEST_RMA_DELAY_READS_MS=300", SC_CABLE | SC_NAMED,
+	  { { 1, sc_rseq_2g_a }, { 2, rseq_b } } },
+	{ "os-rseq-4g", "1,2", "RDMANY_TEST_RSEQ_START=0xFFFFFFF0 RDMANY_TEST_RMA_DELAY_READS_MS=300", SC_CABLE | SC_NAMED,
+	  { { 1, sc_rseq_4g_a }, { 2, rseq_b } } },
+	{ "os-imm-forged-len", "1,2", NULL, SC_CABLE, { { 1, sc_forged_len_a }, { 2, sc_forged_len_b } } },
+	{ "os-read-budget", "1,2", NULL, SC_CABLE, { { 1, read_budget_a }, { 2, read_budget_b } } },
+	{ "os-read-budget-edge", "1,2", NULL, SC_CABLE, { { 1, read_edge_a }, { 2, read_edge_b } } },
+	{ "os-imm-forged-side", "1,2", NULL, SC_CABLE, { { 1, sc_forged_side_a }, { 2, sc_forged_side_b } } },
+	{ "os-prot-uc-cut", "1,2", "RDMANY_TEST_RMA_CUT_AT=4096", SC_CABLE, { { 1, uc_cut_t }, { 2, uc_cut_r } } },
+	/* named in tests/run.sh, not on a routed link: the requester's slow helper would starve its keep-alive */
+	{ "qp-reset-rebind", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_rebind_t }, { 2, sc_rebind_r } } },
+	{ "qp-reset-rebind-unbound", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_rebind_unbound_t }, { 2, sc_rebind_unbound_r } } },
+	{ "qp-reset-rebind-target-first", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, rbt_target }, { 2, rbt_requester } } },
+	{ "qp-reset-oneside-unbound", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error",
+	  SC_CABLE | SC_NAMED, { { 1, sc_o1_unbound_a }, { 2, sc_o1_unbound_b } } },
+	{ "qp-reset-oneside-bound", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error",
+	  SC_CABLE | SC_NAMED, { { 1, sc_o1_bound_a }, { 2, sc_o1_bound_b } } },
+	{ "qp-reset-oneside-up", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error",
+	  SC_CABLE | SC_NAMED, { { 1, sc_o1_up_a }, { 2, sc_o1_up_b } } },
+	{ "qp-settle-destroy", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, settle_destroy_a }, { 2, settle_destroy_b } } },
+	{ "drain-closed-send-first", "1,2", "RDMANY_EAGER=0", SC_CABLE | SC_NAMED,
+	  { { 1, sc_dr_closed_a }, { 2, sc_dr_closed_b } } },
+	{ "drain-killed-send-first", "1,2", "RDMANY_EAGER=0 RDMANY_LINK_KEEPALIVE_DIRECT=1 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=300",
+	  SC_CABLE | SC_NAMED,
+	  { { 1, sc_dr_killed_a }, { 2, sc_dr_killed_b } } },
+	{ "drain-pingpong-end", "1,2", "RDMANY_EAGER=0 RDMANY_QUIET_CLOSE=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_dr_pp_a }, { 2, sc_dr_pp_b } } },
+	{ "drain-never-up", "1,2", "RDMANY_EAGER=0 RDMANY_LINK_KEEPALIVE_DIRECT=1 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=300",
+	  SC_CABLE | SC_NAMED, { { 1, dn_a }, { 2, dn_b } } },
+	{ "rv-drain-never-up-wimm", "1,2", "RDMANY_EAGER=0 RDMANY_LINK_KEEPALIVE_DIRECT=1 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=300",
+	  SC_CABLE | SC_NAMED, { { 1, dnw_a }, { 2, dnw_b } } },
+	{ "rv-drain-never-up-wimm-err", "1,2", "RDMANY_EAGER=0", SC_CABLE | SC_NAMED, { { 1, dnwc_a }, { 2, dnwc_b } } },
+	{ "link-lost-once", "1,2", "RDMANY_EAGER=0 RDMANY_TEST_ON_LINK_LOSS=error", SC_CABLE | SC_NAMED,
+	  { { 1, ll_a }, { 2, ll_b } } },
+	{ "rv-send-split-session", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, ss_server }, { 1, ss_first }, { 1, ss_second } } },
+	{ "qp-passive-no-helper", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error", SC_CABLE | SC_NAMED,
+	  { { 1, nh_r }, { 2, nh_t } } },
+	/* the independent review's (2026-12-01): both fail today, each for the reason its comment gives */
+	{ "rv-reset-late-peer", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error", SC_CABLE | SC_NAMED,
+	  { { 1, sc_lp_t }, { 2, lp_requester } } },
+	{ "rv-reset-late-peer-unbound", "1,2", "RDMANY_PEER_WAIT_MS=1500 RDMANY_TEST_ON_LINK_LOSS=error",
+	  SC_CABLE | SC_NAMED, { { 1, sc_lp_unbound_t }, { 2, lp_requester } } },
+	{ "rv-peer-restart-stale", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, st_server }, { 1, st_first }, { 1, sc_st_second } } },
+	{ "rv-peer-restart-stale-honest", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, st_server }, { 1, st_first }, { 1, sc_st_second_honest } } },
+	{ "rv-arena-clear-race", "1,2", "RDMANY_DIRECT=0", SC_CABLE | SC_NAMED,
+	  { { 2, acr_server }, { 1, acr_first }, { 1, acr_second } } },
+	{ "rv-srq-drain-lastwqe", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sl_a }, { 2, sl_b } } },
+	{ "rv-held-burst", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, hb_server }, { 1, hb_first }, { 1, hb_second } } },
+#ifndef main
+	/* a frame meant for an earlier process of this end, in a fresh lane of the next (link_sim.c, RDMANY_SIM_STALE;
+	 * the engine's own simulation only, as their functions are) */
+	{ "stale-lane-before-hello", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_sl_server }, { 1, sc_sl_first }, { 1, sc_sl_second_before } } },
+	{ "stale-lane-after-hello", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_sl_server }, { 1, sc_sl_first }, { 1, sc_sl_second_hello } } },
+	{ "stale-lane-stream", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_sl_server }, { 1, sc_sl_first }, { 1, sc_sl_second_stream } } },
+	{ "stale-lane-all-before-hello", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_sl_server }, { 1, sc_sl_first }, { 1, sc_sl_second_all } } },
+	{ "stale-lane-peer-burst", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_pb_server }, { 1, sc_pb_first }, { 1, sc_pb_second } } },
+	{ "stale-lane-peer-burst-one-lane", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 2, sc_pb1_server }, { 1, sc_pb1_first }, { 1, sc_pb1_second } } },
+#endif
+	{ "rv-peer-restart-arena", "1,2", "RDMANY_DIRECT=0", SC_CABLE | SC_NAMED,
+	  { { 2, ar_server }, { 1, ar_first }, { 1, ar_second } } },
+	/* the review's measurement of the helper's walk of queue pairs not yet up (24b7ca0d): in no run */
+	{ "rv-unsettled-cost", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0", SC_CABLE | SC_NAMED,
+	  { { 1, uc_cost_side }, { 2, uc_cost_side } } },
+	{ "os-imm-forged-flag", "1,2", NULL, SC_CABLE, { { 1, sc_forged_flag_a }, { 2, sc_forged_flag_b } } },
+	{ "os-imm-forged-session", "1,2", NULL, SC_CABLE, { { 1, sc_fs_t }, { 2, sc_fs_a1 }, { 2, fs_second } } },
+	{ "os-imm-forged-reset", "1,2", NULL, SC_CABLE, { { 1, sc_fr_t }, { 2, sc_fr_a } } },
+	{ "os-imm-forged-partial", "1,2", NULL, SC_CABLE, { { 1, fp_target }, { 2, fp_requester } } },
+	{ "os-imm-forged-noflag", "1,2", NULL, SC_CABLE, { { 1, imm_noflag_t }, { 2, imm_noflag_r } } },
+	{ "os-imm-forged-zero", "1,2", NULL, SC_CABLE, { { 1, imm_zero_t }, { 2, imm_zero_r } } },
+	{ "os-imm-ring-wrap", "1,2", NULL, SC_CABLE, { { 1, ring_wrap_t }, { 2, ring_wrap_r } } },
+	{ "os-dereg-bind-race", "1,2", NULL, SC_CABLE, { { 1, db_race_a }, { 2, db_race_b } } },
+	{ "os-prot-stale", "1,2", NULL, SC_CABLE, { { 1, sc_prot_stale_a }, { 2, sc_prot_stale_b } } },
+	{ "os-prot-tag", "1,2", NULL, SC_CABLE, { { 1, sc_prot_tag_a }, { 2, sc_prot_tag_b } } },
+	{ "os-prot-before", "1,2", NULL, SC_CABLE, { { 1, sc_prot_before_a }, { 2, sc_prot_before_b } } },
+	{ "os-prot-after", "1,2", NULL, SC_CABLE, { { 1, sc_prot_after_a }, { 2, sc_prot_after_b } } },
+	{ "os-prot-wrap", "1,2", NULL, SC_CABLE, { { 1, sc_prot_wrap_a }, { 2, sc_prot_wrap_b } } },
+	{ "os-prot-noflag-mr", "1,2", NULL, SC_CABLE, { { 1, sc_prot_noflag_mr_a }, { 2, sc_prot_noflag_mr_b } } },
+	{ "os-prot-noflag-qp", "1,2", NULL, SC_CABLE, { { 1, sc_prot_noflag_qp_a }, { 2, sc_prot_noflag_qp_b } } },
+	{ "os-prot-pd", "1,2", NULL, SC_CABLE, { { 1, sc_prot_pd_a }, { 2, sc_prot_pd_b } } },
+	{ "os-prot-read-noflag", "1,2", NULL, SC_CABLE, { { 1, sc_prot_read_noflag_a }, { 2, sc_prot_read_noflag_b } } },
+	{ "os-prot-shape", "1,2", NULL, SC_CABLE, { { 1, sc_prot_shape_a }, { 2, sc_prot_shape_b } } },
+	{ "os-prot-shape-dropped", "1,2", "RDMANY_TEST_RMA_DROP_ANSWERS=1", SC_CABLE,
+	  { { 1, sc_prot_shape_a }, { 2, sc_prot_shape_b } } },
+	{ "os-prot-session", "1,2", NULL, SC_CABLE, { { 1, session_t }, { 2, session_a1 }, { 2, session_a2 } } },
+	{ "os-prot-tail", "1,2", NULL, SC_CABLE, { { 1, tail_a }, { 2, tail_b } } },
+	{ "os-dereg-race", "1,2", NULL, SC_CABLE, { { 1, dereg_a }, { 2, dereg_b } } },
+	{ "os-two-threads", "1,2", NULL, SC_CABLE, { { 1, threads_a }, { 2, threads_b } } },
+	{ "len-error-reliable", "1,2", NULL, 0, { { 1, lenerr_a }, { 2, lenerr_b } } },
+	{ "os-peer-leaves-reads", "1,2", NULL, SC_CABLE, { { 1, leave_t }, { 2, leave_a1 }, { 2, leave_a2 } } },
+	{ "os-uc-drop", "1,2", NULL, SC_CABLE, { { 1, uc_drop_a }, { 2, uc_drop_b } } },
+	{ "os-prot-uc-budget", "1,2", NULL, SC_CABLE, { { 1, uc_budget_a }, { 2, uc_budget_b } } },
+	{ "os-prot-late-read", "1,2", NULL, SC_CABLE, { { 1, late_read_a }, { 2, late_read_b } } },
+	{ "os-prot-engine-err", "1,2", NULL, SC_CABLE, { { 1, engine_err_a }, { 2, engine_err_b } } },
+	{ "os-prot-dereg-queued", "1,2", NULL, SC_CABLE, { { 1, dereg_queued_a }, { 2, dereg_queued_b } } },
+	{ "os-arm-lazy", "1,2", NULL, SC_CABLE, { { 1, sc_arm_lazy_a }, { 2, sc_arm_lazy_b } } },
+	{ "os-hold-forever", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_hold_forever_a }, { 2, sc_hold_forever_b } } },
+	{ "os-hold-naps", "1,2",
+	  "RDMANY_RMA_SPIN_US=0 RDMANY_RMA_NAP_MS=inf RDMANY_RMA_NAP_US=200",
+	  SC_CABLE | SC_NAMED, { { 1, sc_hold_forever_a }, { 2, sc_hold_naps_b } } },
+	/* os-hold-naps-default: the same with RDMANY_RMA_NAP_MS unset: the naps go on for ever by default */
+	{ "os-hold-naps-default", "1,2", "RDMANY_RMA_SPIN_US=0 RDMANY_RMA_NAP_US=200",
+	  SC_CABLE | SC_NAMED, { { 1, sc_hold_forever_a }, { 2, sc_hold_naps_b } } },
+	{ "os-write-nostray", "1,2", "RDMANY_EAGER=0", SC_CABLE, { { 1, ns_target }, { 2, ns_requester } } },
+	{ "atom-basic", "1,2", NULL, SC_CABLE, { { 1, atom_basic_a }, { 2, atom_basic_b } } },
+	{ "os-many-qps", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, many_qps_a }, { 2, many_qps_b } } },
+	{ "os-qp-index-clash", "1,2", NULL, SC_CABLE, { { 1, clash_a }, { 2, clash_b } } },
+	{ "atom-concurrent", "1,2", NULL, SC_CABLE, { { 1, atom_concurrent_a }, { 2, atom_concurrent_b } } },
+	{ "atom-peer-without", "1,2", NULL, SC_CABLE, { { 1, atom_without_a }, { 2, atom_without_b } } },
+	{ "atom-prot-align", "1,2", NULL, SC_CABLE, { { 1, sc_prot_at_align_a }, { 2, sc_prot_at_align_b } } },
+	{ "atom-prot-noflag-mr", "1,2", NULL, SC_CABLE, { { 1, sc_prot_at_noflag_mr_a }, { 2, sc_prot_at_noflag_mr_b } } },
+	{ "atom-prot-noflag-qp", "1,2", NULL, SC_CABLE, { { 1, sc_prot_at_noflag_qp_a }, { 2, sc_prot_at_noflag_qp_b } } },
+	{ "atom-prot-after", "1,2", NULL, SC_CABLE, { { 1, sc_prot_at_after_a }, { 2, sc_prot_at_after_b } } },
 	{ "peer-closes", "1,2", NULL, 0, { { 1, sc_closes_a }, { 2, sc_closes_b } } },
+	{ "rv-ahead-orderly-leave", "1,2", "RDMANY_EAGER=0", SC_NAMED, { { 1, aho_b }, { 2, aho_a } } },
 	{ "peer-closes-quiet", "1,2", NULL, 0, { { 1, sc_closes_quiet_a }, { 2, sc_closes_quiet_b } } },
 	/* a peer that closed in order, and this end's sends, under the provider's policies (see closes_policy_a) */
 	{ "peer-closes-send-after", "1,2", NULL, SC_NAMED,
@@ -4126,9 +23971,35 @@ static const struct scenario scenarios[] = {
 	  { { 1, sc_pingpong_end_norepost_a }, { 2, sc_pingpong_end_b } } },
 	{ "pingpong-end-unreliable", "1,2", "RDMANY_QUIET_CLOSE=1", SC_NAMED,
 	  { { 1, sc_pingpong_end_uc_a }, { 2, sc_pingpong_end_uc_b } } },
+	/* the same as ibv_rc_pingpong -e ends: the helper's pass completes the last send before the program polls two */
+	{ "pingpong-end-reliable-event", "1,2", "RDMANY_QUIET_CLOSE=1", SC_NAMED,
+	  { { 1, sc_pingpong_end_event_a }, { 2, sc_pingpong_end_b } } },
+#ifndef main
+	{ "pingpong-end-reliable-event-must-fail", "1,2", "RDMANY_QUIET_CLOSE=1 RDMANY_TEST_HELD_TAKEN_FAILS=1",
+	  SC_NAMED | SC_FAIL, { { 1, sc_pingpong_end_event_a }, { 2, sc_pingpong_end_b } },
+	  .fails_with = "the ping-pong would end with status 1 here" },
+#endif
 	{ "peer-closes-while-recv-waited", "1,2", NULL, SC_NAMED, { { 1, sc_recv_waited_a }, { 2, sc_recv_waited_b } } },
 	{ "peer-killed", "1,2", NULL, 0, { { 1, sc_killed_a }, { 2, sc_killed_b } } },
+	{ "peer-killed-stream", "1,2", NULL, SC_NAMED, { { 1, sc_killstream_a }, { 2, sc_killstream_b } } },
+	{ "cross-cq-progress", "1,2", NULL, SC_NAMED, { { 1, sc_xc_a }, { 2, sc_xc_b } } },
+	{ "cmatose-pattern", "1,2", NULL, SC_NAMED, { { 1, sc_cp_a }, { 2, sc_cp_b } } },
+	{ "queued-sends-idle", "1,2", NULL, SC_NAMED | SC_CABLE, { { 1, sc_qi_a }, { 2, sc_qi_b } } },
+	{ "peer-killed-stream-destroy", "1,2", NULL, SC_NAMED,
+	  { { 1, sc_killstream_destroy_a }, { 2, sc_killstream_b } } },
 	{ "peer-restart", "1,2", NULL, 0, { { 1, sc_restart_a }, { 2, sc_restart_b }, { 2, sc_restart_c } } },
+#ifndef main
+	/* the Linux link's device path over its emulated module (tests/phy/thunderbolt/linux/run.sh) */
+	{ "adopt-late-peer", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0", SC_CABLE | SC_NAMED,
+	  { { 1, ad_first_a }, { 2, ad_first_b }, { 1, ad_late_a2 }, { 2, ad_late_b2 } } },
+	{ "adopt-asleep", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0", SC_CABLE | SC_NAMED,
+	  { { 1, ad_first_a }, { 2, ad_first_b }, { 1, ad_asleep_a2 }, { 2, ad_late_b2 } } },
+	{ "adopt-lane-stuck", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0 RDMANY_TB_ADOPT_WAIT_MS=1500", SC_CABLE | SC_NAMED,
+	  { { 1, ad_stuck_first_a }, { 2, ad_stuck_first_b }, { 1, ad_stuck_a2 }, { 2, ad_stuck_b2 } } },
+	{ "adopt-never-comes", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0 RDMANY_TB_ADOPT_WAIT_MS=1500 RDMANY_PEER_WAIT_MS=4000",
+	  SC_CABLE | SC_NAMED,
+	  { { 1, ad_first_a }, { 2, ad_never_b }, { 1, ad_never_a2 } } },
+#endif
 	/* ISS-067: the new process writes no header at open and binds only once the survivor is flushed, so the
 	 * survivor must learn of the restart from its own link (backend_link.c voids the earlier header). Cables
 	 * only: the card's manager knows no session, a peer replaced before the survivor's once-a-second look
@@ -4144,17 +24015,58 @@ static const struct scenario scenarios[] = {
 	/* links that cannot tell that the peer's process is gone (the kernel's lanes, a Mac's cable): the peer is
 	 * found lost only by the keep-alive's silence, and the link must be kept for the peer's next process; and a
 	 * peer stopped, not gone, for longer than that (see "a peer lost in silence") */
+	{ "keepalive-slow-helper", "1,2", "RDMANY_LINK_KEEPALIVE_DIRECT=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_ka_slow_a }, { 2, sc_ka_slow_b } } },
 	{ "peer-lost-silent", "1,2", NULL, SC_CABLE | SC_NAMED,
 	  { { 1, sc_silent_a }, { 2, sc_restart_b }, { 2, sc_silent_c } } },
+	/* must fail: the cause a glue reads answers 0 whatever the engine recorded (RDMANY_TEST_QP_CAUSE_NONE, the
+	 * suite's builds only; verbs_front.c, rdmany_verbs_qp_fail_cause); through the provider, rdmanydv_qp_failure with it */
+	{ "peer-lost-silent-cause-is-caught", "1,2", "RDMANY_TEST_QP_CAUSE_NONE=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_silent_a }, { 2, sc_restart_b }, { 2, sc_silent_c } },
+	  .fails_with = "a queue pair whose peer was lost: its cause reads 0" },
 	{ "peer-stopped-silent", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_stopped_a }, { 2, sc_stopped_b } } },
 	{ "peer-mute-pending", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_mute_a }, { 2, sc_mute_b } } },
+	/* the first hellos of a link that cannot tell, fast at the open and again at the peer's departure, and bounded */
+	{ "hello-blind-start", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0", SC_CABLE | SC_NAMED,
+	  { { 1, sc_hb_start_a }, { 2, sc_hb_start_b } } },
+	{ "hello-blind-rearm", "1,2", "RDMANY_CONNECT_TIMEOUT_MS=0", SC_CABLE | SC_NAMED,
+	  { { 1, sc_hb_rearm_a }, { 2, sc_hb_rearm_b }, { 2, sc_hb_rearm_c } } },
+	{ "hello-blind-pileup", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_hb_pileup } } },
+	{ "peer-lane-unheard", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lane_unheard_a }, { 2, sc_lane_unheard_b } } },
+	{ "peer-lane-late", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lane_late_a }, { 2, sc_lane_late_b } } },
+	{ "peer-lane-wedged", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lane_wedged_a }, { 2, sc_lane_wedged_b } } },
+	{ "lane-stats-departed", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lane_departed_a }, { 2, sc_lane_departed_b } } },
+	/* a lane let go is closed with the link, not on the message path: the first messages do not wait for a slow close */
+	{ "stripe-letgo-slow-close", "1,2", "RDMANY_TB_EMU_VENDOR=0x106b RDMANY_TEST_TB_CLOSE_MS=11:300 RDMANY_CONNECT_TIMEOUT_MS=0",
+	  SC_CABLE | SC_NAMED,
+	  { { 1, sc_slc_a }, { 2, sc_slc_b } } },
+	/* the stripe's report lost, and sent again on the peer's next probe; without that, the lane stays unheard and the
+	 * probing end's line says so */
+	{ "stripe-report-lost", "1,2", "RDMANY_TEST_TBS_PROBE_MS=2 RDMANY_SIM_LAG=11:20000", SC_CABLE | SC_NAMED,
+	  { { 1, sc_report_lost_a }, { 2, sc_report_lost_b } } },
+	{ "stripe-report-lost-is-caught", "1,2",
+	  "RDMANY_TEST_TBS_PROBE_MS=2 RDMANY_SIM_LAG=11:20000 RDMANY_TEST_TBS_NO_REPORT_AGAIN=1 RDMANY_TEST_SRL_SESSIONS=200",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_report_lost_a }, { 2, sc_report_lost_b } },
+	  .fails_with = "the peer never said it heard this end on the second lane",
+	  .fails_line = "has not said it heard this end there after 8 hellos" },
+	/* under stage R1 the peer's closing hello raises no report (the report is sent again under stage R2 only); with the
+	 * earlier rule it raised one */
+	{ "stripe-closing-hello-r1", "1,2", "RDMANY_LINK_R2=0", SC_CABLE | SC_NAMED,
+	  { { 1, sc_closing_hello_a }, { 2, sc_closing_hello_b } } },
+	{ "stripe-closing-hello-r1-is-caught", "1,2", "RDMANY_LINK_R2=0 RDMANY_TEST_TBS_REPORT_R1=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_closing_hello_a }, { 2, sc_closing_hello_b } },
+	  .fails_with = "the peer's closing hello raised" },
 	/* port 1 a position that may not send first: nothing toward a peer that left until it says hello; and one that
 	 * may, as it was (see "a position that may not send first") */
 	{ "quiet-after-bye", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_quiet_bye_a }, { 2, sc_quiet_bye_b } } },
 	{ "quiet-after-bye-send-first", "1,2", NULL, SC_CABLE | SC_NAMED,
 	  { { 1, sc_quiet_bye_sf_a }, { 2, sc_quiet_bye_b } } },
+	{ "os-read-amd-cap", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, read_amd_a }, { 2, read_amd_b } } },
 	{ "quiet-after-kill", "1,2", NULL, SC_CABLE | SC_NAMED,
 	  { { 1, sc_quiet_kill_a }, { 2, sc_restart_b }, { 2, sc_quiet_kill_c } } },
+	/* the same, the peer killed before it answered on its lanes after the first (see sc_unheard_b) */
+	{ "quiet-after-kill-unheard", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_quiet_kill_a }, { 2, sc_unheard_b }, { 2, sc_quiet_kill_c } } },
 	{ "quiet-after-silence", "1,2", NULL, SC_CABLE | SC_NAMED,
 	  { { 1, sc_quiet_silence_a }, { 2, sc_quiet_silence_b } } },
 	{ "raw-hello-lookalike", "1,2", "RDMANY_LINK_ZC=4", SC_CABLE | SC_NAMED,
@@ -4168,14 +24080,333 @@ static const struct scenario scenarios[] = {
 	{ "win-stray", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_stray_a }, { 2, sc_win_stray_b } } },
 	/* a peer's messages where it was offered them: whole, nothing dropped */
 	{ "win-legit", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_legit_a }, { 2, sc_win_legit_b } } },
+	/* the same peer, into pages of the table no binding of this end backed */
+	{ "win-table", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_table_a }, { 2, sc_win_table_b } } },
+	/* the same peer, a raw store into a table page this end bound, with zero copy on */
+	{ "win-raw-table", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_win_raw_table_a }, { 2, sc_win_raw_table_b } } },
+	/* a receive of a binding whose peer's process was just replaced, offered before this end looked (see there): at
+	 * a post, and at a poll whose look is held */
+	{ "rv-peer-restart-place-post", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_rw_post_v }, { 2, sc_rw_first }, { 2, sc_rw_post_p2 } } },
+	{ "rv-peer-restart-place-poll", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_rw_poll_v }, { 2, sc_rw_first }, { 2, sc_rw_poll_p2 } } },
 	{ "reliable", "1,2", NULL, 0, { { 1, sc_reliable_a }, { 2, sc_reliable_b } } },
-	/* port 2's library as an older one: it does not announce that it acknowledges */
-	{ "reliable-old-peer", "1,2", "RDMANY_TEST_NO_TAKEN=2", 0, { { 1, sc_reliable_old_a }, { 2, sc_reliable_old_b } } },
+	/* stage R2 (see "lost and damaged frames sent again"): a cable backend's, run when named */
+	{ "r2-rc-retries", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_retry_a }, { 2, sc_r2_retry_b } } },
+	{ "r2-rc-retries-default", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_retry_dflt_a }, { 2, sc_r2_retry_dflt_b } } },
+	{ "r2-rc-retries-policy", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_policy_a }, { 2, sc_r2_policy_b } } },
+	{ "r2-rc-two-queue-pairs", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_two_a }, { 2, sc_r2_two_b } } },
+	{ "r2-uc-faults", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_uc_faults_a }, { 2, sc_r2_uc_faults_b } } },
+	/* lost frames on a stripe whose traffic is all on one lane */
+	{ "r2-stripe-one-lane", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_one_lane_a }, { 2, sc_r2_one_lane_b } } },
+	{ "r2-loss-answered", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_la_a }, { 2, sc_r2_la_b } } },
+	/* stage R2's default by link: a damaged frame made good, or the link ended there (tests/rdmany/engine/run.sh gives the
+	 * link and the settings) */
+	{ "link-r2-made-good", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_link_r2_good_b }, { 2, sc_link_r2_good_a } } },
+	{ "link-r2-ends-link", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_link_r2_ends_b }, { 2, sc_link_r2_ends_a } } },
+	/* a frame lost inside a unit that only the unit's check finds (plain links) */
+	{ "r2-drop-mid-unit", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_mid_a }, { 2, sc_r2_mid_b } } },
+	{ "r2-rc-faults", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_rc_faults_a }, { 2, sc_r2_rc_faults_b } } },
+	/* the marginal link's line (verbs_front.c): above the threshold, below it, at zero, silenced, at the exit */
+	{ "r2-marginal-above", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_above_a }, { 2, sc_r2_marginal_above_b } } },
+	{ "r2-marginal-below", "1,2", "RDMANY_LINK_R2_RTO_MS=2000", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_below_a }, { 2, sc_r2_marginal_below_b } } },
+	{ "r2-marginal-zero", "1,2", "RDMANY_LINK_R2_RTO_MS=2000", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_zero_a }, { 2, sc_r2_marginal_zero_b } } },
+	{ "r2-marginal-quiet", "1,2", "RDMANY_QUIET=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_quiet_a }, { 2, sc_r2_marginal_quiet_b } } },
+	{ "r2-marginal-open-at-exit", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_open_exit_a }, { 2, sc_r2_marginal_open_exit_b } } },
+	{ "r2-marginal-one-loss", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_one_loss_a }, { 2, sc_r2_marginal_one_loss_b } } },
+	{ "r2-marginal-five-losses", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_marginal_five_losses_a }, { 2, sc_r2_marginal_five_losses_b } } },
+	/* the line above the rate whatever the number of losses (RDMANY_TEST_MARGINAL_NO_FLOOR=1, the suite's build only):
+	 * "one loss" must fail so */
+	{ "r2-marginal-one-loss-no-floor-is-caught", "1,2", "RDMANY_TEST_MARGINAL_NO_FLOOR=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_r2_marginal_one_loss_a }, { 2, sc_r2_marginal_one_loss_b } },
+	  .fails_with = "the line was printed for one loss" },
+	/* the line at any count sent again (RDMANY_TEST_MARGINAL_ANY=1, the suite's build only): "below" must fail so */
+	{ "r2-marginal-below-any-is-caught", "1,2", "RDMANY_LINK_R2_RTO_MS=2000 RDMANY_TEST_MARGINAL_ANY=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_r2_marginal_below_a }, { 2, sc_r2_marginal_below_b } },
+	  .fails_with = "the line was printed below the threshold" },
+	/* the walk at exit: a child made by fork ends with exit() and leaves its parent's links alone; a lock another
+	 * thread holds at exit is not waited for (transport.c, nodes_detach_at_exit; backend_link.c, tb_lock_at_exit) */
+	{ "fork-child-exit", "1,2", NULL, SC_NAMED, { { 1, sc_fork_exit_a }, { 2, sc_fork_exit_b } } },
+	{ "fork-child-exit-any-pid-is-caught", "1,2", "RDMANY_TEST_EXIT_ANY_PID=1", SC_NAMED | SC_FAIL,
+	  { { 1, sc_fork_exit_a }, { 2, sc_fork_exit_b } }, .fails_with = "the peer saw a close at the child's exit" },
+	{ "exit-lock-held", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_exit_lock_held_a }, { 2, sc_exit_lock_held_b } } },
+	{ "exit-lock-held-unbounded-is-caught", "1,2", "RDMANY_TEST_EXIT_LOCK_UNBOUNDED=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_exit_lock_held_a }, { 2, sc_exit_lock_held_b } }, .fails_with = "the exit was still waiting after" },
+	/* the walk at exit over a link with no room, its lock free: the peer's window used up, or the link's ring full
+	 * (exit-lock-held above: a lock another thread holds) */
+	{ "exit-window-full", "1,2", "RDMANY_TB_HELPER_US=0 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=60000", SC_CABLE | SC_NAMED,
+	  { { 1, sc_exit_full_a }, { 2, sc_exit_full_b } } },
+	{ "exit-ring-full", "1,2",
+	  "RDMANY_TB_HELPER_US=0 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=60000 RDMANY_SIM_HWFC=1 RDMANY_LINK_ZC=1",
+	  SC_CABLE | SC_NAMED, { { 1, sc_exit_full_a }, { 2, sc_exit_full_b } } },
+	{ "r2-peer-without", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_without_a }, { 2, sc_r2_without_b } } },
+	/* units sent again after their receives completed: never applied, never counted as stray writes */
+	{ "r2-resent-closed", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_closed_a }, { 2, sc_r2_closed_b } } },
+	/* a queue pair waiting for its peer when the link is given up; an end that closes while its last unit is lost */
+	{ "r2-waiting-link-lost", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_waiting_a }, { 2, sc_r2_waiting_b } } },
+#ifndef main
+	/* a one-sided request waiting at a send-queue-only poller when its peer's process is replaced (rw_requester) */
+	{ "rma-wait-sendcq-read", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_rw_read_a }, { 2, rw_old }, { 2, rw_new } } },
+	{ "rma-wait-sendcq-write", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_rw_write_a }, { 2, rw_old }, { 2, rw_new } } },
+	{ "rma-wait-sendcq-atomic", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_rw_atomic_a }, { 2, rw_old }, { 2, rw_new } } },
+	{ "rma-wait-sendcq-read-waits-is-caught", "1,2", "RDMANY_TEST_RMA_END_WAITS=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_rw_read_a }, { 2, rw_old }, { 2, rw_new } },
+	  .fails_with = "was not failed within 5000 ms of the peer's replacement" },
+	/* the next client after one that ended in order without closing its device (cn_server), and its must-fail */
+	{ "closed-next", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_cn_server }, { 2, sc_cn_a }, { 2, sc_cn_b } } },
+	{ "closed-next-trigger-off-is-caught", "1,2", "RDMANY_TEST_CLOSED_TRIGGER_OFF=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_cn_server }, { 2, sc_cn_a }, { 2, sc_cn_b } },
+	  .fails_with = "was not failed after A's header read closed" },
+	/* the hello of client B taken between the transport's read of A's closed header and the back end's op */
+	/* client A's queue pair on one completion queue: an ordinary poller (Round 32, M1) */
+	{ "closed-next-shared", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_cns_server }, { 2, sc_cn_a }, { 2, sc_cn_b } } },
+	/* the old classification of a queue pair failed by held_progress (Round 32, M1) */
+	{ "closed-next-cause-from-chan-is-caught", "1,2", "RDMANY_TEST_CAUSE_FROM_CHAN=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_cn_server }, { 2, sc_cn_a }, { 2, sc_cn_b } },
+	  .fails_with = "its cause reads 2, not 1" },
+	{ "closed-race", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_cn_race_server }, { 2, sc_cn_a }, { 2, sc_cn_b } } },
+	/* the fault itself, D1's own must-fail (Round 32, M2) */
+	{ "closed-race-trigger-off-is-caught", "1,2", "RDMANY_TEST_CLOSED_TRIGGER_OFF=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_cn_race_server }, { 2, sc_cn_a }, { 2, sc_cn_b } },
+	  .fails_with = "the server's read toward client B failed" },
+	{ "closed-race-no-recheck-is-caught", "1,2", "RDMANY_TEST_CLOSED_NO_RECHECK=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_cn_race_server }, { 2, sc_cn_a }, { 2, sc_cn_b } },
+	  .fails_with = "the server's read toward client B: no completion" },
+	/* client A killed: B expected not served (the stated limit), C after B's orderly end served */
+	{ "closed-next-killed", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_cnk_server }, { 2, sc_cnk_a }, { 2, sc_cnk_b }, { 2, sc_cnk_c } } },
+	{ "closed-next-killed-trigger-off-is-caught", "1,2", "RDMANY_TEST_CLOSED_TRIGGER_OFF=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_cnk_server }, { 2, sc_cnk_a }, { 2, sc_cnk_b }, { 2, sc_cnk_c } },
+	  .fails_with = "the server's read toward client C failed" },
+	/* a peer's header read closed between two frames of a one-sided payload (the review's Round 30, D2) */
+	{ "closed-split", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, cs_server }, { 2, cs_client } } },
+	{ "closed-split-full-end-is-caught", "1,2", "RDMANY_TEST_CLOSED_FULL_END=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, cs_server }, { 2, cs_client } }, .fails_with = "body bytes landed" },
+	{ "closed-split-full-end-no-guard-is-caught", "1,2", "RDMANY_TEST_CLOSED_FULL_END=1 RDMANY_TEST_NO_OP_DST_GUARD=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, cs_server }, { 2, cs_client } },
+	  .fails_with = "the header page's bytes from 0x14 to 0x1014 changed" },
+	/* the answer of a read or an atomic after its request completed in error: not stored (la_requester) */
+	/* a one-sided request posted on a queue pair whose peer session has ended (item 6) */
+	{ "rma-after-end-read", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_ae_read_a }, { 2, ae_old }, { 2, ae_new } } },
+	{ "rma-after-end-write", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_ae_write_a }, { 2, ae_old }, { 2, ae_new } } },
+	{ "rma-after-end-atomic", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_ae_atomic_a }, { 2, ae_old }, { 2, ae_new } } },
+	{ "rma-after-closed-read", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_aec_read_a }, { 2, sc_aec_old } } },
+	{ "rma-after-end-read-silent-is-caught", "1,2", "RDMANY_TEST_RMA_POST_SILENT=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_ae_read_a }, { 2, ae_old }, { 2, ae_new } },
+	  .fails_with = "the line of a one-sided request refused at its post" },
+	{ "rma-late-answer-read", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_la_read_a }, { 2, la_responder } } },
+	{ "rma-late-answer-atomic", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_la_atomic_a }, { 2, la_responder } } },
+	{ "rma-late-answer-atomic-stored-is-caught", "1,2", "RDMANY_TEST_RMA_DATA_AFTER_FAIL=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_la_atomic_a }, { 2, la_responder } },
+	  .fails_with = "the fetch-and-add's buffer was written after its request completed in error" },
+	{ "rma-closed-late-answer-read", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lac_read_a }, { 2, sc_lac_responder } } },
+	{ "rma-closed-late-answer-atomic", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_lac_atomic_a }, { 2, sc_lac_responder } } },
+	{ "rma-closed-late-answer-read-stored-is-caught", "1,2", "RDMANY_TEST_RMA_DATA_AFTER_FAIL=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_lac_read_a }, { 2, sc_lac_responder } },
+	  .fails_with = "the read's buffer was written after its request completed in error" },
+	{ "rma-closed-late-answer-atomic-stored-is-caught", "1,2", "RDMANY_TEST_RMA_DATA_AFTER_FAIL=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_lac_atomic_a }, { 2, sc_lac_responder } },
+	  .fails_with = "the fetch-and-add's buffer was written after its request completed in error" },
+	{ "rma-late-answer-read-stored-is-caught", "1,2", "RDMANY_TEST_RMA_DATA_AFTER_FAIL=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_la_read_a }, { 2, la_responder } },
+	  .fails_with = "the read's buffer was written after its request completed in error" },
+#endif
+	/* a link given up at one end while both processes live on: the other end fails its requests, or stops, by its
+	 * own rule within the keep-alive's time-out and a pass */
+	{ "lost-peer-alive", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lp_a }, { 2, sc_lp_b } } },
+	{ "lost-peer-alive-two", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lp_two_a }, { 2, sc_lp_two_b } } },
+	{ "lost-peer-alive-srq", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lp_srq_a }, { 2, sc_lp_srq_b } } },
+	{ "lost-peer-alive-marked", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lp_marked_a }, { 2, sc_lp_marked_b } } },
+	/* the same with the end that gives up held to LP_GIVER_MS from its give-up to its requests back */
+	{ "lost-peer-gives-up", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lp_giver_a }, { 2, sc_lp_b } } },
+	{ "lost-peer-alive-stream", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_lps_a }, { 2, sc_lps_b } } },
+	/* must fail: a peer taken for lost is only said lost, its queue pairs left waiting (RDMANY_TEST_SILENCE_KEEPS_PEER,
+	 * the suite's build only); port 2 fails at its bound. Under the policy error or none: under abort the hook, which
+	 * the switch still tells, stops the process as it should */
+	{ "lost-peer-alive-keeps-is-caught", "1,2", "RDMANY_TEST_SILENCE_KEEPS_PEER=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_lp_a }, { 2, sc_lp_b } }, .fails_with = "requests came back failed within" },
+	{ "lost-peer-alive-stream-keeps-is-caught", "1,2", "RDMANY_TEST_SILENCE_KEEPS_PEER=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_lps_a }, { 2, sc_lps_b } }, .fails_with = "requests came back failed within" },
+	{ "r2-close-resent", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_close_a }, { 2, sc_r2_close_b } } },
+	/* a close toward a peer that stops consuming returns within the drain's time */
+	{ "r2-drain-deaf-peer", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_drain_deaf_a }, { 2, sc_r2_drain_deaf_b } } },
+	/* rounds at a position that may not send first let at most 32 frames wait in the transmit path */
+	{ "r2-round-amd-cap", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_amd_cap_a }, { 2, sc_r2_amd_cap_b } } },
+	/* a receiver that takes one unit per round: what is sent again per time-out stays bounded */
+	{ "r2-one-unit-per-round", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_r2_greedy_a }, { 2, sc_r2_greedy_b } } },
+	{ "r2-one-unit-per-round-given-up", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_greedy_up_a }, { 2, sc_r2_greedy_up_b } } },
+	/* stage R2 and the rules after the peer's orderly close: a message sent again, then taken, counts as done; one
+	 * still sent again counts as under way (verbs_front.c, held_done) */
+	{ "r2-pingpong-end-reliable-event", "1,2", "RDMANY_QUIET_CLOSE=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_pingpong_end_event_a }, { 2, sc_r2_pingpong_end_b } } },
+	{ "r2-pingpong-end-reliable", "1,2", "RDMANY_QUIET_CLOSE=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_pingpong_end_a }, { 2, sc_r2_pingpong_end_b } } },
+	{ "r2-peer-closes-sent-lost", "1,2", "RDMANY_QUIET_CLOSE=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_r2_sent_lost_a }, { 2, sc_r2_sent_lost_b } } },
 	{ "peer-never-comes", "1,2", NULL, 0, { { 1, sc_never_rc_a }, { 2, sc_never_b } } },
 	{ "peer-never-comes-unreliable", "1,2", NULL, 0, { { 1, sc_never_uc_a }, { 2, sc_never_b } } },
+	{ "peer-unheard-recv", "1,2", NULL, 0, { { 1, sc_uh_rc_a }, { 2, sc_uh_b } } },
+	{ "peer-unheard-recv-unreliable", "1,2", NULL, 0, { { 1, sc_uh_uc_a }, { 2, sc_uh_b } } },
+	{ "peer-unheard-recv-killed", "1,2", NULL, SC_CABLE, { { 1, sc_uh_killed_a }, { 2, sc_uh_killed_b } } },
+	{ "peer-unheard-recv-srq", "1,2", NULL, 0, { { 1, sc_uh_srq_a }, { 2, sc_uh_b } } },
+	{ "peer-unheard-recv-armed", "1,2", NULL, 0, { { 1, sc_uh_armed_a }, { 2, sc_uh_b } } },
+#if defined(RDMANY_TESTING) && !defined(main)
+	{ "peer-mute-recv", "1,2", NULL, SC_CABLE, { { 1, sc_uh_mute_a }, { 2, sc_uh_mute_b } } },
+	{ "peer-mute-recv-armed", "1,2", NULL, SC_CABLE, { { 1, sc_uh_mute_armed_a }, { 2, sc_uh_mute_b } } },
+	{ "peer-mute-recv-srq", "1,2", NULL, SC_CABLE, { { 1, sc_uh_mute_srq_a }, { 2, sc_uh_mute_b } } },
+	{ "peer-mute-recv-must-fail", "1,2", "RDMANY_TEST_RECV_UNHEARD_WAITS=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_uh_mute_a }, { 2, sc_uh_mute_b } }, .fails_with = "nothing came back of the two receive(s) waited on" },
+	{ "peer-mute-recv-armed-must-fail", "1,2", "RDMANY_TEST_RECV_UNHEARD_WAITS=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_uh_mute_armed_a }, { 2, sc_uh_mute_b } },
+	  .fails_with = "nothing came back of the two receive(s) waited on" },
+	{ "peer-mute-recv-srq-must-fail", "1,2", "RDMANY_TEST_RECV_UNHEARD_WAITS=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_uh_mute_srq_a }, { 2, sc_uh_mute_b } },
+	  .fails_with = "no LAST_WQE_REACHED for a queue pair on a shared receive queue whose peer was never heard" },
+#endif
+#if defined(RDMANY_TESTING) && !defined(main)
+	{ "peer-unheard-recv-must-fail", "1,2", "RDMANY_TEST_RECV_UNHEARD_WAITS=1", SC_NAMED | SC_FAIL,
+	  { { 1, sc_uh_rc_a }, { 2, sc_uh_b } }, .fails_with = "nothing came back of the two receive(s) waited on" },
+	{ "peer-unheard-recv-srq-must-fail", "1,2", "RDMANY_TEST_RECV_UNHEARD_WAITS=1", SC_NAMED | SC_FAIL,
+	  { { 1, sc_uh_srq_a }, { 2, sc_uh_b } },
+	  .fails_with = "no LAST_WQE_REACHED for a queue pair on a shared receive queue whose peer was never heard" },
+#endif
 	{ "seven-queue-pairs", "1,2", NULL, 0, { { 1, sc_seven_a }, { 2, sc_seven_b } } },
+	{ "setup-time", "1,2", NULL, SC_NAMED, { { 1, setup_time_side }, { 2, setup_time_side } } },
 	{ "eighth-qp-no-leak", "1,2", "RDMANY_PROF=1", SC_NAMED, { { 1, sc_eighth_a }, { 2, sc_eighth_b } } },
 	{ "two-threads", "1,2", NULL, 0, { { 1, sc_threads_a }, { 2, sc_threads_b } } },
+	/* the extended queue pair (qpex-*: the engine's design notes, section 27) */
+	{ "qpex-pingpong", "1,2", NULL, 0, { { 1, sc_qrdmany_pp_a }, { 2, sc_qrdmany_pp_b } } },
+	{ "qpex-pingpong-reliable", "1,2", NULL, 0, { { 1, sc_qrdmany_pp_rc_a }, { 2, sc_qrdmany_pp_rc_b } } },
+	{ "qpex-faults", "1,2", NULL, 0, { { 1, sc_qrdmany_faults_a }, { 2, sc_qrdmany_faults_b } } },
+	{ "qpex-onesided", "1,2", NULL, SC_CABLE, { { 1, sc_qrdmany_onesided_a }, { 2, sc_qrdmany_onesided_b } } },
+#ifndef main
+	/* completion events (events-*: the helper while a queue is armed, commit at post); engine only, a cable backend */
+	{ "events-short-naps", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_events_naps_a }, { 2, sc_events_naps_b } } },
+	{ "events-short-naps-off-is-caught", "1,2", "RDMANY_LINK_EVENT_US=0", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_events_naps_a }, { 2, sc_events_naps_b } }, .fails_with = "a queue armed: no short nap in 5 s" },
+	{ "events-hold-off-is-caught", "1,2", "RDMANY_LINK_EVENT_HOLD_MS=0", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_events_naps_a }, { 2, sc_events_naps_b } }, .fails_with = "disarmed, within the hold" },
+	{ "events-commit-at-post", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_events_commit_a }, { 2, sc_events_commit_b } } },
+	{ "events-commit-at-post-late-peer", "1,2", "RDMANY_TEST_EVCOMMIT_PEER_NAP_MS=500", SC_CABLE | SC_NAMED,
+	  { { 1, sc_events_commit_a }, { 2, sc_events_commit_b } } },
+#if defined(__linux__)
+	{ "events-arm-wakes", "1,2", "RDMANY_LINK_EVENT_HOLD_MS=1", SC_CABLE | SC_NAMED,
+	  { { 1, sc_events_wake_a }, { 2, sc_events_wake_b } } },
+	{ "events-arm-wakes-off-is-caught", "1,2", "RDMANY_LINK_EVENT_HOLD_MS=1 RDMANY_TEST_NO_ARM_WAKE=1",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_events_wake_a }, { 2, sc_events_wake_b } },
+	  .fails_with = "cut the helper's nap of the period short" },
+#endif
+	{ "events-commit-off-is-caught", "1,2", "RDMANY_TEST_COMMIT_AT_POST=0", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_events_commit_a }, { 2, sc_events_commit_b } },
+	  .fails_with = "the message did not leave at its post" },
+	{ "events-first-message-late-echo", "1,2", NULL, SC_CABLE | SC_NAMED,
+	  { { 1, sc_events_late_echo_a }, { 2, sc_events_late_echo_b } } },
+	{ "events-first-message-late-echo-off-is-caught", "1,2", "RDMANY_TB_HELPER_US=0",
+	  SC_CABLE | SC_NAMED | SC_FAIL, { { 1, sc_events_late_echo_a }, { 2, sc_events_late_echo_b } },
+	  .fails_with = "nothing brought the queue pair up" },
+#endif
+	/* the engine suite's test build only (RDMANY_TESTING): a batch stopped part-way by an inline copy with no memory,
+	 * and the all-or-nothing switched off, which must fail */
+	{ "qpex-inline-nomem", "1,2", NULL, SC_NAMED, { { 1, sc_qrdmany_nomem_a }, { 2, sc_qrdmany_nomem_b } } },
+	{ "qpex-partial-is-caught", "1,2", "RDMANY_TEST_QRDMANY_PARTIAL=1", SC_FAIL | SC_NAMED,
+	  { { 1, sc_qrdmany_faults_a }, { 2, sc_qrdmany_faults_b } },
+	  .fails_with = "a request of a batch that failed was posted" },
+	/* shared receive queues (srq-*: the engine's design notes, section 23) */
+	{ "srq-many-qps", "1,2", NULL, 0, { { 1, sc_srq_many_a }, { 2, sc_srq_many_b } } },
+	{ "srq-many-qps-reliable", "1,2", NULL, 0, { { 1, sc_srq_many_rc_a }, { 2, sc_srq_many_rc_b } } },
+	{ "srq-empty-rnr", "1,2", NULL, 0, { { 1, sc_srq_empty_a }, { 2, sc_srq_empty_b } } },
+	{ "srq-empty-rnr-reliable", "1,2", NULL, 0, { { 1, sc_srq_empty_rc_a }, { 2, sc_srq_empty_rc_b } } },
+	{ "srq-limit", "1,2", NULL, 0, { { 1, sc_srq_limit_a }, { 2, sc_srq_limit_b } } },
+	{ "srq-last-wqe", "1,2", NULL, 0, { { 1, sc_srq_lastwqe_a }, { 2, sc_srq_lastwqe_b } } },
+	{ "srq-peer-leaves", "1,2", NULL, 0, { { 1, sc_srq_leaves_a }, { 2, sc_srq_leaves_b } } },
+	{ "srq-peer-sends-then-closes", "1,2", NULL, 0, { { 1, sc_srq_closes_a }, { 2, sc_srq_closes_b } } },
+	{ "srq-peer-killed", "1,2", NULL, 0, { { 1, sc_srq_killed_a }, { 2, sc_srq_killed_b } } },
+	{ "srq-len-error", "1,2", NULL, 0, { { 1, sc_srq_len_a }, { 2, sc_srq_len_b } } },
+	{ "srq-refusals", "1,2", NULL, 0, { { 1, sc_srq_refusals } } },
+	{ "srq-prot-recv-noflag", "1,2", NULL, 0, { { 1, sc_srq_prot_recv_noflag } } },
+	{ "srq-prot-recv-dereg", "1,2", NULL, 0, { { 1, sc_srq_prot_recv_dereg_a }, { 2, sc_srq_prot_recv_dereg_b } } },
+	{ "srq-prot-recv-dereg-alias", "1,2", NULL, 0, { { 1, sc_srq_prot_recv_alias_a }, { 2, sc_srq_prot_recv_alias_b } } },
+	{ "srq-fair", "1,2", NULL, 0, { { 1, sc_srq_fair_a }, { 2, sc_srq_fair_b } } },
+	{ "srq-large", "1,2", NULL, 0, { { 1, sc_srq_large_a }, { 2, sc_srq_large_b } } },
+	{ "srq-mixed", "1,2", NULL, 0, { { 1, sc_srq_mixed_a }, { 2, sc_srq_mixed_b } } },
+	{ "srq-pingpong-end-reliable", "1,2", "RDMANY_QUIET_CLOSE=1", 0, { { 1, sc_srq_pp_a }, { 2, sc_srq_pp_b } } },
+	/* must fail: the feature off at the receiver, a shared queue flushed at a peer's close, a limit that never fires */
+	{ "srq-off-is-caught", "1,2", NULL, SC_FAIL | SC_NAMED, { { 1, sc_srq_many_a }, { 2, sc_srq_off_b } },
+	  .fails_with = "create_srq: Operation not supported" },
+	{ "srq-flush-on-close-is-caught", "1,2", "RDMANY_TEST_SRQ_FLUSH_ON_CLOSE=1", SC_FAIL | SC_NAMED,
+	  { { 1, sc_srq_leaves_a }, { 2, sc_srq_leaves_b } },
+	  .fails_with = "no receive of the shared queue may be flushed" },
+	{ "srq-no-limit-is-caught", "1,2", "RDMANY_TEST_SRQ_NO_LIMIT=1", SC_FAIL | SC_NAMED,
+	  { { 1, sc_srq_limit_a }, { 2, sc_srq_limit_b } },
+	  .fails_with = "the limit did not fire with three receives left" },
+	/* datagrams (docs, section 1): address handles alone, then datagram queue pairs (cable back ends only) */
+	{ "ud-ah", "1,2", NULL, 0, { { 1, sc_ud_ah_a }, { 2, sc_ud_ah_b } } },
+	{ "ud-unicast", "1,2", NULL, SC_CABLE, { { 1, sc_ud_unicast_a }, { 2, sc_ud_unicast_b } } },
+	{ "ud-pingpong", "1,2", NULL, SC_CABLE, { { 1, sc_ud_pingpong_a }, { 2, sc_ud_pingpong_b } } },
+	{ "ud-drops", "1,2", NULL, SC_CABLE, { { 1, sc_ud_drops_a }, { 2, sc_ud_drops_b } } },
+	{ "ud-peer-left", "1,2", NULL, SC_CABLE, { { 1, sc_ud_left_a }, { 2, sc_ud_left_b } } },
+	{ "ud-never-came", "1,2", "RDMANY_UD_WAIT_MS=300", SC_CABLE, { { 1, sc_ud_never_a } } },
+	{ "ud-peer-without", "1,2", NULL, SC_CABLE, { { 1, sc_ud_without_a }, { 2, sc_ud_without_b } } },
+	{ "ud-dummy-qp", "1,2", NULL, SC_CABLE, { { 1, sc_ud_dummy_a }, { 2, sc_ud_dummy_b } } },
+	{ "ud-with-rc", "1,2", NULL, SC_CABLE, { { 1, sc_ud_with_rc_a }, { 2, sc_ud_with_rc_b } } },
+	{ "ud-destroy-busy", "1,2", NULL, SC_CABLE, { { 1, sc_ud_busy_a }, { 2, sc_ud_busy_b } } },
+	/* the window-write rule asked of datagrams: nothing lands outside a posted receive */
+	{ "ud-win-stray", "1,2", NULL, SC_CABLE, { { 1, sc_ud_win_a }, { 2, sc_ud_win_b } } },
+#ifndef main
+	/* two cables, two devices per process: a datagram reaches only the queue pairs behind its own cable */
+	{ "ud-other-cable", "1,2,4,5", NULL, SC_CABLE, { { 1, sc_ud_other_cable_x }, { 2, sc_ud_other_cable_y } } },
+	/* a datagram's source LID and GID are its cable's far end, whatever its header claims */
+	{ "ud-forged-source", "1,2,4,5", NULL, SC_CABLE,
+	  { { 1, sc_ud_forged_source_x }, { 2, sc_ud_forged_source_y } } },
+	/* an answer made from a received GRH is addressed to a GID of the asker's table */
+	{ "ud-reply-gid", "1,2", NULL, SC_CABLE, { { 1, sc_ud_reply_gid_a }, { 2, sc_ud_reply_gid_b } } },
+	/* datagrams sent all the same toward an end with RDMANY_UD=0: dropped at its link */
+	{ "ud-off-drop", "1,2,4,5", NULL, SC_CABLE, { { 1, sc_ud_off_drop_x }, { 2, sc_ud_off_drop_y } } },
+	/* a link's helper sends only its own link's queued messages: two processes, two cables, a send each, crosswise.
+	 * The keep-alive on the cables turns a wait for ever into a named failure */
+	{ "helper-own-link", "1,2,4,5",
+	  "RDMANY_EAGER=0 RDMANY_LINK_KEEPALIVE_DIRECT=1 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=300", SC_CABLE | SC_NAMED,
+	  { { 1, sc_hol }, { 2, sc_hol } } },
+	{ "helper-own-link-glue", "1,2,4,5",
+	  "RDMANY_EAGER=0 RDMANY_LINK_KEEPALIVE_DIRECT=1 RDMANY_LINK_KEEPALIVE_TIMEOUT_MS=300", SC_CABLE | SC_NAMED,
+	  { { 1, sc_hol_glue }, { 2, sc_hol_glue } } },
+#endif
+	/* a receive into a region without local write is refused at the post */
+	{ "ud-recv-readonly", "1,2", NULL, SC_CABLE, { { 1, sc_ud_recv_readonly }, { 2, sc_ud_recv_readonly } } },
+	/* a datagram toward this device's own address is delivered here (one process, no peer) */
+	{ "ud-loopback", "1,2", NULL, SC_CABLE, { { 1, sc_ud_loopback } } },
+	/* a receive whose region is deregistered after the post copies nothing and fails alone */
+	{ "ud-prot-recv-dereg", "1,2", NULL, SC_CABLE, { { 1, sc_ud_prot_recv_dereg_a }, { 2, sc_ud_prot_recv_dereg_b } } },
+	/* a receive dies with the region its key names, not with another region over the same memory */
+	{ "ud-prot-recv-dereg-alias", "1,2", NULL, SC_CABLE,
+	  { { 1, sc_ud_prot_recv_dereg_alias_a }, { 2, sc_ud_prot_recv_dereg_alias_b } } },
+	/* a device closed with a datagram waiting in a queue pair left alive: the close is the device's last, its link
+	 * closes there; the must-fail run keeps the waiting datagram at the close (a switch of the engine suite's build) */
+	{ "ud-close-waiting", "1,2", NULL, SC_CABLE, { { 1, sc_ud_close_waiting_a }, { 2, sc_ud_close_waiting_b } } },
+	/* a device closed with a connected queue pair left alive and a send of it waiting, then used again: the close
+	 * destroys the queue pair (its must-fail run is test_verbs_asan's, in tests/run.sh) */
+	{ "close-qp-queued", "1,2", NULL, SC_CABLE, { { 1, sc_close_queued_uc } } },
+	{ "close-qp-queued-rc", "1,2", NULL, SC_CABLE, { { 1, sc_close_queued_rc } } },
+	{ "rv-close-qp-busy", "1,2", NULL, SC_CABLE | SC_NAMED, { { 1, sc_rv_close_busy } } },
+#ifndef main
+	{ "ud-close-waiting-must-fail", "1,2", "RDMANY_TEST_CLOSE_KEEPS_QPS=1", SC_CABLE | SC_NAMED | SC_FAIL,
+	  { { 1, sc_ud_close_waiting_a }, { 2, sc_ud_close_waiting_b } },
+	  .fails_with = "the link there outlived its last context" },
+#endif
+	/* the must-fail run of datagrams: switched off at both ends, the unicast scenario cannot run */
+	{ "ud-off-must-fail", "1,2", "RDMANY_UD=0", SC_CABLE | SC_FAIL, { { 1, sc_ud_unicast_a }, { 2, sc_ud_unicast_b } },
+	  .fails_with = "create_qp(UD): Operation not supported" },
 	{ "mesh-of-three", "1,2,3", NULL, 0, { { 1, mesh_side }, { 2, mesh_side }, { 3, mesh_side } } },
 	/* the card's three-port run: the Mac (1) with a Linux host on each of 2 and 3 */
 	{ "mesh-mac-and-linux", "1,2,3", "RDMANY_SIM_CAPS=1:mac1", 0,
@@ -4186,7 +24417,8 @@ static const struct scenario scenarios[] = {
 	{ "two-uplinks-abi2", "1,2,3", "RDMANY_SIM_CAPS=1:mac2", 0,
 	  { { 1, sc_uplinks_mac }, { 2, sc_uplinks_dual } } },
 	/* the model must catch a transport that does not fence: this one has to fail */
-	{ "no-fence-is-caught", "1,2", "RDMANY_SIM_DROP_FENCE=1", SC_FAIL, { { 1, sc_order_small_a }, { 2, sc_order_small_b } } },
+	{ "no-fence-is-caught", "1,2", "RDMANY_SIM_DROP_FENCE=1", SC_FAIL, { { 1, sc_order_small_a }, { 2, sc_order_small_b } },
+	  .fails_with = "payload differs" },
 	/* routed links (backend sim-route): a process is a node, the port column is its number */
 	{ "ring3-all-paths", "11,20,21,30,31,10", NULL, SC_NAMED, { { 1, sc_ring3 }, { 2, sc_ring3 }, { 3, sc_ring3 } } },
 	{ "ring4-opposite", "11,20,21,30,31,40,41,10", NULL, SC_NAMED,
@@ -4202,16 +24434,36 @@ static const struct scenario scenarios[] = {
 	/* scale: limits that must hold or fail loudly (engine only; run once by run.sh, whatever the backend) */
 	{ "scale-nodes-detached-at-exit", "1", NULL, SC_NAMED, { { 1, sc_scale_nodes_exit } } },
 	/* port 2 as another release of the library: another header version, another layout (eight channel slots) */
-	{ "scale-header-version", "1,2", "RDMANY_TEST_HDR_VERSION=2:2", SC_NAMED,
+	{ "scale-header-version", "1,2", "RDMANY_TEST_HDR_VERSION=2:99", SC_NAMED,
 	  { { 1, sc_scale_hdr_version }, { 2, sc_scale_hdr_version } } },
 	{ "scale-header-layout", "1,2", "RDMANY_TEST_HDR_LAYOUT=2:0x87c", SC_NAMED,
 	  { { 1, sc_scale_hdr_layout }, { 2, sc_scale_hdr_layout } } },
+	{ "scale-header-v1", "1,2", "RDMANY_TEST_HDR_VERSION=2:1", SC_NAMED,
+	  { { 1, sc_scale_hdr_v1 }, { 2, sc_scale_hdr_v1 } } },
+	{ "scale-header-v2", "1,2", "RDMANY_TEST_HDR_VERSION=2:2", SC_NAMED,
+	  { { 1, sc_scale_hdr_v2 }, { 2, sc_scale_hdr_v2 } } },
 	{ "scale-route-nodes", "10,20,11,21", NULL, SC_NAMED, { { 1, sc_scale_route_nodes } } },
 	{ "scale-peer-slots", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20", "RDMANY_SIM_WINDOW_LOG2=20", SC_NAMED,
 	  { { 1, sc_scale_slots_a }, { 2, sc_scale_slots_b } } },
 	{ "scale-devices", "1", NULL, SC_NAMED, { { 1, sc_scale_devices } } },
+	{ "reg-memlock", "1", NULL, SC_NAMED, { { 1, reg_memlock } } },
+	{ "scale-fd-limit", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20", "RDMANY_SIM_WINDOW_LOG2=20", SC_NAMED,
+	  { { 2, sc_scale_fd_limit } } },
 	{ "scale-max-qp", "1,2", NULL, SC_NAMED, { { 1, sc_scale_max_qp } } },
+	{ "scale-qpn-form", "1,2", "RDMANY_TEST_QPN_INDEX_BITS=4", SC_NAMED, { { 1, sc_scale_qpn_form } } },
+	{ "scale-qpn-unique", "1,2", NULL, SC_NAMED, { { 1, sc_scale_qpn_unique } } },
+	{ "scale-eager-budget", "1,2", NULL, SC_NAMED, { { 1, sc_eager_budget_a }, { 2, sc_eager_budget_b } } },
+	{ "scale-256-qps", "1,2", NULL, SC_NAMED, { { 1, sc_qps256_a }, { 2, sc_qps256_b } } },
+	{ "scale-stale-qpn", "1,2", "RDMANY_PEER_WAIT_MS=500", SC_NAMED, { { 1, stale_side }, { 2, stale_side } } },
+	{ "scale-index-range", "1,2", NULL, SC_NAMED, { { 1, index_range_side }, { 2, index_range_peer } } },
+	/* loopback (docs section 29): one process, its device toward itself; the cable's peer (2) is not there */
+	{ "rc-loopback", "1,2", NULL, 0, { { 1, sc_loopback_rc } } },
+	{ "uc-loopback", "1,2", NULL, 0, { { 1, sc_loopback_uc } } },
+	{ "loopback-other", "1,2", NULL, 0, { { 1, loopback_other_a }, { 2, loopback_other_b } } },
+	/* two processes' FAIL lines at once, crossed on purpose: it fails by design, run.sh judges its lines */
+	{ "fail-lines-crossed", "1,2", NULL, SC_NAMED, { { 1, sc_flx_a }, { 2, sc_flx_b } } },
 };
+#pragma GCC diagnostic pop
 
 /* A process of the scenario ended. 1: it had said that its policy would stop it (policy_stop_expected) and it ended
  * as such a stop ends, by SIGABRT (the provider's abort() on Linux) or with POLICY_EXIT (the test's hook, and the
@@ -4234,10 +24486,88 @@ static int policy_stop_seen(const struct scenario *sc, uint32_t port, pid_t pid,
 	return -1;
 }
 
+/* The lines a process of a must-fail scenario wrote to its stderr (the file err), printed under "  | ", at most
+ * MF_LINES of them. MF_SEEN when one of them is a FAIL line that holds the row's .fails_with; MF_LINE when one holds
+ * its .fails_line; MF_FAIL when one is a FAIL line; MF_CRASH when one says that something crashed (a sanitizer's
+ * report, a fault: mf_crash_words). The file is removed. */
+#define MF_LINES 100
+#define MF_SEEN  1
+#define MF_CRASH 2
+#define MF_LINE  4
+#define MF_FAIL  8
+
+static const char *const mf_crash_words[] = {
+	"Segmentation fault", "Aborted", "core dumped", "Sanitizer", "runtime error:"
+};
+
+static int mf_read(const struct scenario *sc, uint32_t port, const char *err)
+{
+	FILE *f = fopen(err, "r");
+	char line[1024];
+	int seen = 0, k = 0, more = 0;
+
+	if (!f) {
+		if (errno == ENOENT)    /* stopped by the runner (another process failed) before it opened its file */
+			printf("  | (port %u: no stderr: the process was stopped before it opened its file)\n", port);
+		else
+			printf("  | (port %u: its stderr could not be read back: %s)\n", port, strerror(errno));
+		return 0;
+	}
+	while (fgets(line, sizeof(line), f)) {
+		size_t len = strlen(line);
+
+		/* a line longer than the buffer comes in pieces: the reason is looked for in each */
+		if (len && line[len - 1] == '\n')
+			line[--len] = 0;
+		if (strstr(line, "] FAIL ")) {
+			seen |= MF_FAIL;
+			if (sc->fails_with && *sc->fails_with && strstr(line, sc->fails_with))
+				seen |= MF_SEEN;
+		}
+		if (sc->fails_line && *sc->fails_line && strstr(line, sc->fails_line))
+			seen |= MF_LINE;
+		for (size_t w = 0; w < sizeof(mf_crash_words) / sizeof(mf_crash_words[0]); w++)
+			if (strstr(line, mf_crash_words[w]))
+				seen |= MF_CRASH;
+		if (k++ < MF_LINES)
+			printf("  | %s\n", line);
+		else
+			more++;
+	}
+	if (more)
+		printf("  | (port %u: %d more lines)\n", port, more);
+	fclose(f);
+	unlink(err);
+	return seen;
+}
+
+/* Rows that must fail and name no reason, or name one and need not fail: errors of the table (struct scenario). */
+static int table_check(void)
+{
+	int bad = 0;
+
+	for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
+		const struct scenario *sc = &scenarios[i];
+		int has = (sc->fails_with && *sc->fails_with) || (sc->fails_line && *sc->fails_line);
+
+		if ((sc->flags & SC_FAIL) && !has)
+			printf("test_verbs: %s must fail (SC_FAIL) and names no failure it expects (.fails_with, "
+			       ".fails_line): an error of the scenario table\n", sc->name);
+		else if (!(sc->flags & SC_FAIL) && has)
+			printf("test_verbs: %s names a failure it expects (.fails_with, .fails_line) and is no "
+			       "scenario that must fail (SC_FAIL): an error of the scenario table\n", sc->name);
+		else
+			continue;
+		bad++;
+	}
+	return bad;
+}
+
 static int run_scenario(const struct scenario *sc)
 {
 	pid_t pids[MAX_PROCS] = { 0 };
-	int failed = 0, n = 0, expect_fail = sc->flags & SC_FAIL;
+	int failed = 0, n = 0, expect_fail = sc->flags & SC_FAIL, reason_seen = 0, crashed = 0;
+	char errs[MAX_PROCS][192];
 	uint64_t t0 = now_ms();
 
 	/* RDMANY_TEST_DIR: where the fabric directories go (default a tmpfs) */
@@ -4246,6 +24576,27 @@ static int run_scenario(const struct scenario *sc)
 		base = access("/dev/shm", W_OK) ? "/tmp" : "/dev/shm";
 	snprintf(g_dir, sizeof(g_dir), "%s/rdmany-test-%d-%s", base, (int)getpid(), sc->name);
 	mkdir(g_dir, 0700);
+	/* a must-fail scenario's processes write their stderr beside the fabric directory, one file each, read back
+	 * once they have ended (mf_read) */
+	for (int i = 0; i < MAX_PROCS; i++)
+		snprintf(errs[i], sizeof(errs[i]), "%s.stderr-%d", g_dir, i);
+#ifdef RDMANY_TEST_CM
+	/* the connection manager's scenarios: a port that is free now, the same for all their processes (test_cm.h) */
+	if (!strncmp(sc->name, "cm-", 3)) {
+		int port = cm_pick_port();
+		char v[16];
+
+		if (port) {
+			snprintf(v, sizeof(v), "%d", port);
+			setenv("RCM_TEST_PORT", v, 1);
+		} else {
+			unsetenv("RCM_TEST_PORT");
+		}
+	}
+#endif
+	/* what this process printed before must not be printed again by each child at its exit (a file's buffer) */
+	fflush(stdout);
+	fflush(stderr);
 	for (int i = 0; i < MAX_PROCS && sc->procs[i].fn; i++, n++) {
 		pids[i] = fork();
 		if (pids[i] == 0) {
@@ -4264,16 +24615,29 @@ static int run_scenario(const struct scenario *sc)
 				setenv("RDMANY_NODE", num, 1);
 				setenv("RDMANY_NODES", sc->group, 1);
 			}
+			/* stage R2 is on by default (backend_link.c, TB_R2_DEFAULT): its own scenarios turn it on at
+			 * both ends all the same, so that they hold whatever the default, unless the environment says
+			 * otherwise (the runs with it off that must fail: RDMANY_LINK_R2=0) or a side turns it off itself
+			 * (r2-peer-without) */
+			if (!strncmp(sc->name, "r2-", 3))
+				setenv("RDMANY_LINK_R2", "1", 0);
 			if (sc->env) {
-				char copy[128];
+				/* one or more NAME=value, separated by spaces */
+				char copy[256], *save = NULL;
 				snprintf(copy, sizeof(copy), "%s", sc->env);
-				char *eq = strchr(copy, '=');
-				*eq = 0;
-				setenv(copy, eq + 1, 1);
+				for (char *tok = strtok_r(copy, " ", &save); tok; tok = strtok_r(NULL, " ", &save)) {
+					char *eq = strchr(tok, '=');
+					if (!eq)
+						continue;
+					*eq = 0;
+					setenv(tok, eq + 1, 1);
+				}
 			}
-			if (expect_fail)
-				if (!freopen("/dev/null", "w", stderr))
+			if (expect_fail) {
+				if (!freopen(errs[i], "w", stderr))
 					_exit(9);
+				setvbuf(stderr, NULL, _IONBF, 0);       /* a process killed keeps what it wrote */
+			}
 			sc->procs[i].fn();
 			_exit(0);
 		}
@@ -4286,8 +24650,10 @@ static int run_scenario(const struct scenario *sc)
 				stopped = policy_stop_seen(sc, sc->procs[k].port, pid, status);
 		if (stopped > 0)
 			continue;
-		if (pid > 0 && WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL)
+		if (pid > 0 && WIFSIGNALED(status) && WTERMSIG(status) != SIGKILL) {
 			fprintf(stderr, "  a process of %s died on signal %d\n", sc->name, WTERMSIG(status));
+			crashed = 1;    /* a must-fail scenario does not fail so (the runner's own SIGKILL aside) */
+		}
 		if (pid > 0 && (stopped < 0 || !WIFEXITED(status) || WEXITSTATUS(status))) {
 			if (!failed)
 				/* one side failed: the others would wait for it until their timeouts */
@@ -4301,9 +24667,35 @@ static int run_scenario(const struct scenario *sc)
 	snprintf(cmd, sizeof(cmd), "rm -rf %s", g_dir);
 	if (system(cmd))
 		failed++;
-	int ok = expect_fail ? failed > 0 : failed == 0;
-	printf("%-22s %s (%llu ms)%s\n", sc->name, ok ? "ok" : "FAILED", (unsigned long long)(now_ms() - t0),
-	       expect_fail ? "  [failure expected and seen]" : "");
+	int with = sc->fails_with && *sc->fails_with, line = sc->fails_line && *sc->fails_line;
+	if (expect_fail) {
+		printf("  %s must fail", sc->name);
+		if (with)
+			printf(" with \"%s\" in a FAIL line", sc->fails_with);
+		if (line)
+			printf("%s \"%s\" in a line, at a check", with ? " and" : " with", sc->fails_line);
+		printf("%s; what its processes wrote to stderr:\n",
+		       with || line ? "" : " (no reason named: an error of the table)");
+		int bits = 0;
+		for (int i = 0; i < n; i++)
+			bits |= mf_read(sc, sc->procs[i].port, errs[i]);
+		crashed |= !!(bits & MF_CRASH);
+		reason_seen = (with || line) && (!with || (bits & MF_SEEN)) &&
+			      (!line || ((bits & MF_LINE) && (bits & MF_FAIL)));
+	}
+	int ok = expect_fail ? failed > 0 && reason_seen && !crashed : failed == 0;
+	const char *why = "";
+	if (expect_fail && !with && !line)
+		why = "  [must fail, and names no failure it expects: an error of the table]";
+	else if (expect_fail && !failed)
+		why = "  [failure expected, not seen]";
+	else if (expect_fail && crashed)
+		why = "  [failed, but not for its reason: a process crashed (a signal, or a line above)]";
+	else if (expect_fail && !reason_seen)
+		why = "  [failed, but not for its reason: no line above holds the text it must fail with]";
+	else if (expect_fail)
+		why = "  [failed for its reason]";
+	printf("%-22s %s (%llu ms)%s\n", sc->name, ok ? "ok" : "FAILED", (unsigned long long)(now_ms() - t0), why);
 	fflush(stdout);
 	return ok ? 0 : 1;
 }
@@ -4317,21 +24709,51 @@ int main(int argc, char **argv)
 	if (slack && *slack && prctl(PR_SET_TIMERSLACK, strtoul(slack, NULL, 0), 0, 0, 0))
 		perror("test_verbs: RDMANY_TEST_TIMER_SLACK_NS (prctl)");
 #endif
+	/* --list: the scenarios run when none is named, one per line (the runners count a verdict line for each) */
+	if (argc == 2 && !strcmp(argv[1], "--list")) {
+		for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++)
+			if (!(scenarios[i].flags & SC_NAMED))
+				printf("%s\n", scenarios[i].name);
+		return 0;
+	}
+	/* a must-fail row that names no reason fails every run, whatever scenarios it asks for */
+	failures += table_check();
 	for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]); i++) {
 		int wanted = argc < 2 && !(scenarios[i].flags & SC_NAMED);
 		for (int a = 1; a < argc; a++)
 			wanted |= !strcmp(argv[a], scenarios[i].name);
 		/* without the write-combining model a missing fence cannot be seen */
 		const char *model = getenv("RDMANY_SIM_MODEL");
-		if ((scenarios[i].flags & SC_FAIL) && model && !strcmp(model, "none"))
+		if (wanted && (scenarios[i].flags & SC_FAIL) && model && !strcmp(model, "none")) {
+			printf("%-22s skipped (no write-combining model: a missing fence cannot be seen)\n", scenarios[i].name);
 			wanted = 0;
+		}
 		const char *be = getenv("RDMANY_TEST_BACKEND");
 		if (wanted && (scenarios[i].flags & SC_CABLE) && (!be || !*be || !strcmp(be, "shm"))) {
 			printf("%-22s skipped (a cable backend's scenario: RDMANY_TEST_BACKEND is not set)\n", scenarios[i].name);
 			wanted = 0;
 		}
+#if !defined(__x86_64__)
+		const char *ord = getenv("RDMANY_LINK_ORDERED");
+		if (wanted && (scenarios[i].flags & SC_ORDER) && !(ord && *ord && atoi(ord))) {
+			printf("%-22s skipped (an arm64 target lands a write's bytes in no guaranteed order unless "
+			       "RDMANY_LINK_ORDERED=1: docs, section 22)\n", scenarios[i].name);
+			wanted = 0;
+		}
+#endif
 		if (wanted)
 			failures += run_scenario(&scenarios[i]);
+	}
+	/* a name that is no scenario of this build fails: never an "all scenarios ok" over scenarios that did not run */
+	for (int a = 1; a < argc; a++) {
+		int known = 0;
+
+		for (size_t i = 0; i < sizeof(scenarios) / sizeof(scenarios[0]) && !known; i++)
+			known = !strcmp(argv[a], scenarios[i].name);
+		if (!known) {
+			printf("test_verbs: no scenario named %s in this build\n", argv[a]);
+			failures++;
+		}
 	}
 	printf(failures ? "test_verbs: %d scenario(s) FAILED\n" : "test_verbs: all scenarios ok\n", failures);
 	return failures != 0;

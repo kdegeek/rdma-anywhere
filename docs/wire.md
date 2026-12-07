@@ -5,6 +5,10 @@ same version; the format may change in any release before 1.0. From 1.0 on,
 a change is versioned (a version number or a feature bit) and old and new
 ends either agree or refuse each other with a message.
 
+In 0.2 the check is already made: an end whose transport header has another
+version or layout than this end's is refused at once, with a line naming
+both, and there is no fallback toward a peer of another version.
+
 When the promise is made it covers at least the following, each with its
 version or feature bit, and a recorded exchange decoded by the other host
 (a Mac and a Linux host must read each other's recordings):
@@ -13,19 +17,28 @@ version or feature bit, and a recorded exchange decoded by the other host
    magic (`RDMT`) and version, the burst header, the kinds (hello,
    acknowledgement, goodbye, operations, wrapped raw segments), the hello's
    contents and its feature bits (raw frames, the controllers' flow control,
-   keep-alive).
+   keep-alive, lanes, the resend stage and its check, one-sided operations,
+   atomics, datagrams).
 2. **The block each end writes in the other's memory**
-   (`rdmany/include/rdmany/transport.h`): the header (magic `RDMB`) and its
-   feature word, the channel slots, records and credits with their eager
-   forms.
-3. **The reliable stage's addition to that block**: the header's "taken"
-   feature bit, the channel slot's flag word at offset 0x10 and its count at
-   0x18, with the rules for writing and reading them.
-4. **The route layer's fields** in the burst header (destination, source, hop
+   (`rdmany/include/rdmany/transport.h`): the header (magic `RDMB`), its
+   version (3 in 0.2) and its layout word, which a peer of another version
+   or layout is refused on, with a line; the table of channel slots, one per
+   queue pair index; the records (16 bytes: a head, and a tail that carries
+   an immediate) and the credits with their eager forms.
+3. **The reliable stage's words in a channel slot**: its flag word at
+   offset 0x10 and its count of messages taken at 0x18, with the rules for
+   writing and reading them.
+4. **The operations that ride the frame stream**: one-sided requests and
+   answers (a 48-byte header: key, the two queue pairs, a request number,
+   kind, flags, refusal code, length) and datagrams (a 64-byte header with
+   the queue pair numbers, QKey, LID, flags, immediate data and GIDs).
+5. **Stage R2**: the sequence each unit takes, the acknowledgements and the
+   requests to send again, and the CRC-32C check each unit carries.
+6. **The route layer's fields** in the burst header (destination, source, hop
    budget), its beacons, and the stripe's unit header (lanes).
-5. **The rules that are behaviour and not bytes**: who may send a lane's
+7. **The rules that are behaviour and not bytes**: who may send a lane's
    first frame, the keep-alive periods and what silence means, the goodbye.
-6. **The addresses a queue pair is given**: the LID as "port or node, plus
+8. **The addresses a queue pair is given**: the LID as "port or node, plus
    one", and the two GID forms the engine reads (the link-local form with
    bytes 9 and 10 `RD`, and `::ffff:10.82.<cable>.<port>`).
 
@@ -53,4 +66,5 @@ written for, and some of its words carry that primitive's vocabulary, which
 The kernel interfaces are versioned separately:
 `rdmany/sys/linux/uapi/rdmany-abi.h` (the module's user-access commands;
 its version is checked by the provider at start) and the Mac extension's interface
-(`phy/thunderbolt/macos/user/tbdirect_abi.h`, `TBD_ABI`).
+(`phy/thunderbolt/macos/kernel/rdmany_tb-macos-abi.h`, `RTBM_ABI`; the library
+builds against its copy in `phy/thunderbolt/macos/user/`).

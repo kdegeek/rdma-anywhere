@@ -1,0 +1,4 @@
+ProductName:		macOS
+ProductVersion:		26.3
+BuildVersion:		25D125
+arm64

@@ -41,8 +41,8 @@ into two (or three) modules needs. Nothing of it is done.
 4. **Parameters.** `reg_max_mb` and `trust_max` stay with `rdmany`; `tb` goes
    with `rdmany_tb`; `soft` and `soft_listen` go with the software cable.
 5. **The user-access header** describes the RDMA device, not the Thunderbolt
-   layer: it is `rdmany/sys/linux/uapi/rdmany-abi.h` already (renamed before
-   the split); the identifiers inside it keep their `rdmany_tb_`/`RDMANY_TB_`
+   layer: it is `rdmany/sys/linux/uapi/rdmany-abi.h` already; the
+   identifiers inside it keep their `rdmany_tb_`/`RDMANY_TB_`
    names until the split renames them with the module. The driver identifier
    and the modalias the provider matches (`rdmany:...`) stay with `rdmany`.
 6. **Builds and packages.** One Kbuild per module (or one Kbuild with two

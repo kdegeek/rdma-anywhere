@@ -38,7 +38,7 @@ enum {
 /* One device, as its provider sees it now. */
 struct verbs_darwin_dev {
 	/*
-	 * The device's name ("rdmany0"); unique in the process, with no
+	 * The device's name ("rdma_en3", "rdmany0"); unique in the process, with no
 	 * '/' in it.
 	 */
 	char name[IBV_SYSFS_NAME_MAX];
@@ -173,6 +173,23 @@ struct verbs_darwin_ops {
 	 * every record is handed out, as a plain read() hands it out.
 	 */
 	int (*comp_event_alive)(struct ibv_cq *cq);
+
+	/*
+	 * The same for the asynchronous events of a provider whose queue
+	 * pairs and shared receive queues live in the process and that counts
+	 * their events, as a kernel does (see verbs_darwin_async_close()
+	 * below): ibv_get_async_event() reads a context's asynchronous
+	 * descriptor through the layer's reader, which asks this entry about
+	 * each record that names an object (element is its address, compared
+	 * by value, never followed; event_type tells its kind) before the
+	 * library follows it. Non-zero: the object is alive and the event is
+	 * now counted as read, the provider keeping the object until the
+	 * application has acknowledged it. 0: the object was destroyed, the
+	 * record is dropped. A record of a port or of the device is handed
+	 * out without asking. The rules of comp_event_alive() hold. NULL:
+	 * every record is handed out, as a plain read() hands it out.
+	 */
+	int (*async_event_alive)(uint64_t element, uint32_t event_type);
 };
 
 /*
@@ -248,5 +265,23 @@ int verbs_darwin_async_event(struct ibv_context *context, uint64_t element,
  */
 unsigned int verbs_darwin_comp_close(struct ibv_cq *cq,
 				     unsigned int (*closed)(struct ibv_cq *cq));
+
+/*
+ * verbs_darwin_async_close(): the queue pair or shared receive queue whose
+ * address is element is being destroyed and the destruction is sure to
+ * succeed. As verbs_darwin_comp_close(), on context's asynchronous
+ * descriptor, with async_event_alive() in the place of comp_event_alive():
+ * under the layer's lock calls closed(element), which marks the object gone
+ * in the provider's count and returns the number of its events written and
+ * not read; then, if that is not 0, drops every record on the descriptor
+ * that names the object and puts the others back in their order. Returns
+ * how many it dropped. Call it before the object's memory may be given to
+ * another and before waiting for the application's acknowledgements of the
+ * events read (upstream's ibv_cmd_destroy_qp() and ibv_cmd_destroy_srq()
+ * wait so, on the count the kernel gives back). Never blocks; keeps errno.
+ */
+unsigned int verbs_darwin_async_close(struct ibv_context *context,
+				      uint64_t element,
+				      unsigned int (*closed)(uint64_t element));
 
 #endif /* INFINIBAND_DARWIN_H */

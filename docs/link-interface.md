@@ -1,10 +1,15 @@
 # The contract between `rdmany` and a physical layer
 
-Written from the code as it is in 0.x; it may change before 1.0. A physical layer is anything
-that moves frames between two hosts; `rdmany` builds RDMA on top of it. A
-physical layer that has its own RDMA engine (a RoCE or InfiniBand card) is
-not a link: it is a provider of its own beside `rdmany`, under the same
-`libibverbs`.
+Written from the code as it is in 0.x; it may change before 1.0.
+
+`phy/<layer>/<host>/` is what "a driver for each transport" means: each
+physical layer has its folder per host. A physical layer comes in two kinds:
+- a **link**, which moves frames between two hosts, and on which `rdmany`
+  builds RDMA: the Thunderbolt/USB4 cable, the software cable, the simulated
+  links. This document is the contract of a link;
+- a **card with its own RDMA engine** (InfiniBand, RoCE), which brings its
+  own provider under the same `libibverbs`, as rdma-core's drivers do on
+  Linux. Its driver and that provider live together in its folder.
 
 A physical layer provides, **per host**, up to two pieces:
 
@@ -151,13 +156,10 @@ How the two sides become two modules: `docs/kernel-module-split.md`.
 
 ## 4. The macOS kernel piece
 
-The Mac kernel extension (`phy/thunderbolt/macos/kernel/`, version 0.4.2,
+The Mac kernel extension (`phy/thunderbolt/macos/kernel/`,
 interface 4: `rdmany_tb-macos-abi.h`, with a copy for the link driver in
 `phy/thunderbolt/macos/user/`, checked equal by the build and by `make check`)
 compiles the link core in place (`core_build.c`) with a Mac back end
 (`hw_mac.cpp`) for ring mode, and keeps kernel-mediated rules of its own
 (`kmed.c`) for the mode where it submits every frame; its IOKit shell is
 `rdmany_tb.cpp`, and its tests run anywhere (`tests/phy/thunderbolt/macos/`).
-The link driver also speaks interface 3 (`phy/thunderbolt/macos/user/tbdirect_abi.h`,
-`TBD_ABI` checked at open), the interface of an earlier prototype of the
-extension that is not part of this tree.

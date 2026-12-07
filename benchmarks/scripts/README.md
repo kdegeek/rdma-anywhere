@@ -16,15 +16,18 @@ Examples (placeholders in angle brackets):
 
 ```sh
 # a Mac and a Linux host, Mac in ring mode, one lane, five rounds
-RDMANY_LANES=- DEV=<device> sh benchmarks/scripts/perf-pair.sh server lat                      # on the Linux host
+RDMANY_LANES=- DEV=<device> EXTRA='-a <server address>' sh benchmarks/scripts/perf-pair.sh server lat   # on the Linux host
 RDMANY_LANES=- RDMANY_TB_MODE=ring DEV=<device> sh benchmarks/scripts/perf-pair.sh client lat <server address>   # on the Mac
 python3 -I benchmarks/scripts/perf-summary.py perf-out/lat-client-*.txt
 
 # two lanes, the server sending (-R at both ends)
-RDMANY_LANES=-,11 SWAP=1 DEV=<device> sh benchmarks/scripts/perf-pair.sh server bw
+RDMANY_LANES=-,11 SWAP=1 DEV=<device> EXTRA='-a <server address>' sh benchmarks/scripts/perf-pair.sh server bw
 RDMANY_LANES=-,11 SWAP=1 DEV=<device> sh benchmarks/scripts/perf-pair.sh client bw <server address>
 python3 -I benchmarks/scripts/perf-summary.py perf-out/bw-server-*.txt      # the sending end prints the rate
 ```
+
+The server's `-a` names the address its listener binds; without it,
+`rdmany_perf` binds the device's designated address, else 127.0.0.1.
 
 ## Not written, and what they would do
 

@@ -2,7 +2,7 @@
 /*
  * rtbm_tool - user-level trials of the Mac kernel extension rdmany_tb (bundle rdmany_tb.kext, interface 4,
  * ../rdmany_tb-macos-abi.h): one command per trial of the extension's test ladder. IOKit and
- * CoreFoundation only. No command needs a privilege except `teardown`.
+ * CoreFoundation only. No command needs a privilege except `teardown` and `router`.
  *
  * Build, on the Mac, in this directory (Apple clang 15 or later; no warning expected):
  *   xcrun --sdk macosx clang -std=gnu11 -O2 -Wall -Wextra -o rtbm_tool rtbm_tool.c -framework IOKit -framework CoreFoundation
@@ -15,7 +15,9 @@
  *                               state is published at each change of the lane's state; its tx_pending is
  *                               the count AT THE LAST UPDATE (a claim, a release, a change of state, a
  *                               janitor pass: every 50 ms to 1 s while a lane is parked), not a live count:
- *                               `info` (INFO) is live
+ *                               `info` (INFO) is live. untested=1 (-1: the property is missing): the
+ *                               running system is not one the extension was tried on (it attached all the
+ *                               same), and a "#" line asks for a report
  *   info  <cable> [ch]          INFO, every field (no claim)
  *   maps  <cable> [ch] <mode>   claim; MAP of every type the level allows, each other type refused; a second
  *                               MAP of a type refused; the system's own mapping call refused; UNMAP of each,
@@ -44,18 +46,52 @@
  *   teardown <cable> [ch]       the administrator's teardown of a lane nobody owns: ROOT ONLY; the ladder
  *                               never calls it
  *
+ * The router at a cable (selectors 13 to 15: CFG_READ, CFG_WRITE, PORTS; never PATH_OPEN or PATH_CLOSE). ROOT
+ * ONLY: each command opens the cable's channel 0 service without a claim (any lane state; a lane owned by another
+ * process stays its own), reads INFO, asks UNLOCK ROUTER and says plainly why the extension refuses it (this process
+ * not root; router access off in the property list: both answer not-privileged). <route>: 0 only, the router at the
+ * cable (the extension's calls pass route 0 to the family; another route is refused before anything is opened).
+ * <adapter>: an adapter number of that router (the cable's lane adapter is `list`'s lane_port, `info`'s
+ * lane_port_number). <space>: 0 hops, 1 adapter, 2 router, 3 counters. <dword>: a dword offset in that space.
+ *   router ports <cable>        PORTS: every adapter (number, type as the USB4 adapter types, state, hop limits);
+ *                               for each lane adapter, read only, its USB4 port capability found by following the
+ *                               adapter's capability chain (ADP_CS_1, then each header's next pointer, at most 16),
+ *                               PORT_CS_18 and PORT_CS_19; then the pulse line of this cable's link reset
+ *   router read <cable> <route> <adapter> <space> <dword> [count]
+ *                               CFG_READ of `count` dwords (default 1, at most 64) from <dword>
+ *   router write <cable> <route> <adapter> <space> <dword> <value> --yes
+ *                               CFG_READ, CFG_WRITE of <value> to that one dword, CFG_READ; refused without --yes
+ *   router pulse <cable> <route> <adapter> <dword> <bit> <ms> [--relink S] [--yes]
+ *                               a link reset from software, in the adapter space (1): CFG_READ of <dword>; refused
+ *                               if <bit> (0..31) reads 1 already; CFG_WRITE of the word with the bit set; one sleep
+ *                               of <ms> (1..1000); CFG_WRITE of the word as read (the bit clear), made in every case,
+ *                               a refused set or a signal included; CFG_READ. Every value and answer is printed
+ *                               ("pulse step=..." lines, times from the set). Without --yes only the downstream port
+ *                               reset of the cable's own lane adapter: <adapter> the service's lane adapter, <dword>
+ *                               its USB4 port capability (found as by `ports`) + 19 (PORT_CS_19), <bit> 0. When the
+ *                               write-back or the read finds the service gone (the link went: on an M1 Mac the
+ *                               write-back 12 ms after the set found it so), it waits up to --relink S (default 10, at most
+ *                               120, 0 not at all) for the cable's next service (the same pair of domain UUIDs), opens
+ *                               it, unlocks ROUTER and reads the register once. PASS: the set answered success and the
+ *                               bit reads 0 at the end (on the same service, or on the next one).
+ *                               On an M1 Mac, `rtbm_tool router pulse <cable> 0 1 39 0 10` (lane adapter 1,
+ *                               PORT_CS_19 at dword 39, the USB4 port capability being at 20, bit 0, 10 ms) is the
+ *                               pulse seen on the bench to take the link down and bring it back within 2 s, four
+ *                               times out of four
+ *
  * Options of every command that claims: --hop N (the wire hop both ways; 0, the default, the first free from 8,
  * as the library), --ring N (default 256), --e2e N (end-to-end flow control, bit 0 transmit ring, bit 1 receive
- * ring; default 3, the library's; both ends must agree), --old (the claim asks for interface 3's behaviour:
- * teardown at close, grants at once), --limit S (the command's own time bound; each command has a default).
+ * ring; default 3, the library's; both ends must agree), --eager (the eager claim, RTBM_CLAIM_EAGER: teardown at
+ * close, grants at once), --limit S (the command's own time bound; each command has a default).
  *
  * A PEER is any process at the other end of the cable that holds a lane on the same wire hop and sends at least
  * one frame: `rtbm_tool sink` where this extension runs, or a process of the library (its hello frames are
  * frames to this tool; before its own handshake it ignores this tool's frames). This tool's frames carry
  * "RTBM", a kind (probe, reply, data) and a number in their first 16 bytes.
  *
- * hold and sink, kernel-mediated, end with a "# probe" line: the status page's probe words (extension 0.4.2 on;
- * "none" before), where the family ran the extension's receive completions since the service started.
+ * hold and sink, kernel-mediated, end with a "# probe" line: the status page's probe words, where the family ran
+ * the extension's receive completions since the service started (only those during the claims' posting bursts are
+ * looked at, and the words are as of the last claim).
  *
  * Output: one line per check, "ok", "FAIL" or "UNTESTED" (a rule the setting did not let the tool exercise),
  * then "PASS <command>" or "FAIL <command>". Lines starting "#" are information; READY, HEARD, WAITING,
@@ -114,7 +150,7 @@ struct frame_head {
 struct opts {
 	int cable, channel;
 	uint32_t mode, hop, ring, e2e;
-	int old, stream, other;
+	int eager, stream, other;
 	unsigned limit, wait_peer, seconds, hear, frames, wait_ms;
 	const char *go;
 };
@@ -399,7 +435,7 @@ static io_service_t find_lane(int cable, int channel)
 
 static void print_service(int cable, int channel, io_service_t s, const struct cable *c)
 {
-	int64_t abi = -1, ch = -1, st = -1, pend = -1, lp = -1, np = -1, route = -1, ceil = -1, router = -1, lim = -1;
+	int64_t abi = -1, ch = -1, st = -1, pend = -1, lp = -1, np = -1, route = -1, ceil = -1, router = -1, lim = -1, unt = -1;
 	char ver[32];
 	uint64_t id = 0;
 
@@ -414,12 +450,17 @@ static void print_service(int cable, int channel, io_service_t s, const struct c
 	prop_num(s, RTBM_PROP_TRUST_MAX, &ceil);
 	prop_num(s, RTBM_PROP_ROUTER, &router);
 	prop_num(s, RTBM_PROP_REG_LIMIT_MB, &lim);
+	prop_num(s, RTBM_PROP_UNTESTED, &unt);  /* the running system is not one the extension was tried on */
 	IORegistryEntryGetRegistryEntryID(s, &id);
 	printf("cable=%d channel=%d channel_prop=%lld abi=%lld version=%s state=%s state_n=%lld tx_pending=%lld lane_port=%lld "
-	       "nhi_port=%lld route=0x%llx ceiling=%lld router=%lld reg_limit_mb=%lld end=%u peer=%s entry=0x%llx\n", cable,
-	       channel, (long long)ch, (long long)abi, ver, st < 0 ? "-" : stname((uint64_t)st), (long long)st, (long long)pend,
-	       (long long)lp, (long long)np, (unsigned long long)route, (long long)ceil, (long long)router, (long long)lim,
-	       c->end, c->remote, (unsigned long long)id);
+	       "nhi_port=%lld route=0x%llx ceiling=%lld router=%lld reg_limit_mb=%lld end=%u peer=%s entry=0x%llx "
+	       "untested=%lld\n",
+	       cable, channel, (long long)ch, (long long)abi, ver, st < 0 ? "-" : stname((uint64_t)st), (long long)st,
+	       (long long)pend, (long long)lp, (long long)np, (unsigned long long)route, (long long)ceil, (long long)router,
+	       (long long)lim, c->end, c->remote, (unsigned long long)id, (long long)unt);
+	if (unt == 1)
+		printf("# cable=%d channel=%d: an untested system for this extension: please report the result (the Mac's model, "
+		       "the macOS version and build, the extension's version, what ran)\n", cable, channel);
 }
 
 /* ---- one lane, through its user client ------------------------------------------------------ */
@@ -549,7 +590,7 @@ static void geometry(struct rtbm_claim *cl, const struct opts *o, uint32_t mode,
 	cl->e2e = o->e2e;
 	cl->hop_out = cl->hop_in = o->hop;
 	cl->tx_qflags = cl->rx_qflags = mode == RTBM_MODE_RING ? 8u : RTBM_UNSET32;
-	cl->flags = o->old ? RTBM_CLAIM_OLD : 0;
+	cl->flags = o->eager ? RTBM_CLAIM_EAGER : 0;
 	cl->tx_irq_mode = cl->tx_idx_mode = cl->rx_irq_mode = cl->rx_idx_mode = RTBM_UNSET32;
 }
 
@@ -683,7 +724,7 @@ static int map_must(struct lane *l, uint32_t type, void **out)
 }
 
 /* The pages every command that moves frames needs: status page, both buffers, and in ring mode the read-only views
- * of both rings. Ring mode under --old: the hand-over at once. */
+ * of both rings. Ring mode under --eager: the hand-over at once. */
 static int lane_handover(struct lane *l);
 
 static int lane_base_maps(struct lane *l)
@@ -714,7 +755,7 @@ static int lane_base_maps(struct lane *l)
 	if (map_must(l, RTBM_MEM_RX_DESC, &p))
 		return -1;
 	l->rxd = p;
-	if (l->cl.flags & RTBM_CLAIM_OLD)
+	if (l->cl.flags & RTBM_CLAIM_EAGER)
 		return lane_handover(l);
 	return 0;
 }
@@ -1020,7 +1061,7 @@ static void check_words(struct lane *l, const char *when)
 	      "producer %u, ring %u)", when, txc, rxc, l->ring);
 }
 
-/* Ring mode, heard (or --old): UNLOCK DESC, the kernel's indexes against this tool's, UNLOCK REGS, the writable maps;
+/* Ring mode, heard (or --eager): UNLOCK DESC, the kernel's indexes against this tool's, UNLOCK REGS, the writable maps;
  * from here on this process writes the descriptors and stores the index words, as the library does. */
 static int lane_handover(struct lane *l)
 {
@@ -1078,8 +1119,8 @@ static int lane_handover(struct lane *l)
 	lane_unmap(l, RTBM_MEM_TX_DESC);        /* the read-only views of the quiet stage */
 	lane_unmap(l, RTBM_MEM_RX_DESC);
 	l->handed = 1;
-	if (l->co.rx_head == l->co.rx_tail && (l->cl.flags & RTBM_CLAIM_OLD)) {
-		/* old behaviour, and the kernel gave the receive ring nothing: this process posts it, as interface 3 */
+	if (l->co.rx_head == l->co.rx_tail && (l->cl.flags & RTBM_CLAIM_EAGER)) {
+		/* the eager claim, and the kernel gave the receive ring nothing: this process posts it */
 		for (uint32_t i = 0; i + 1 < l->ring; i++)
 			if (rx_post_desc(l))
 				return -1;
@@ -1200,7 +1241,7 @@ static int cmd_maps(const struct opts *o)
 
 	if (lane_open(&l, o, o->mode == RTBM_MODE_RING) || claim_or_fail(&l, o, o->mode))
 		goto out;
-	maps_pass(&l, o->old ? "of the claim (old behaviour)" : "of the quiet stage");
+	maps_pass(&l, o->eager ? "of the eager claim" : "of the quiet stage");
 	if (o->wait_peer && !g_fail) {
 		if (lane_base_maps(&l))
 			goto out;
@@ -1446,20 +1487,22 @@ static int cmd_revoke(int argc, char **argv, const struct opts *o)
 
 /* ---- hold, sink, adopt, teardown ------------------------------------------------------------ */
 
-/* the status page's probe (0.4.2 on): where the family ran the extension's receive completions */
+/* the status page's probe: where the family ran the extension's receive completions */
 static void probe_line(const struct lane *l)
 {
 	const volatile struct rtbm_status *st = l->st;
 
 	if (!st || l->mode != RTBM_MODE_KMED)
 		return;
-	if (!st->probe) {
-		printf("# probe: none (an extension before 0.4.2)\n");
+	if (st->probe != RTBM_PROBE_CLAIMS) {
+		printf("# probe: not written (probe word %u)\n", st->probe);
 		return;
 	}
-	printf("# probe: receive completions %u, inside the extension's own submit %u (deepest %u), during a claim's "
-	       "posting %u, without the service's gate %u, off its work loop %u\n", st->rx_cb_all, st->rx_cb_in_submit,
-	       st->rx_cb_depth_max, st->rx_cb_posting, st->rx_cb_ungated, st->rx_cb_off_loop);
+	/* written at the end of each claim's posting burst and at each claim, not per completion */
+	printf("# probe (as of the last claim): receive completions %u; during the claims' posting bursts: inside the "
+	       "extension's own submit %u (deepest %u), while a claim posted %u, without the service's gate %u, off its "
+	       "work loop %u\n", st->rx_cb_all, st->rx_cb_in_submit, st->rx_cb_depth_max, st->rx_cb_posting,
+	       st->rx_cb_ungated, st->rx_cb_off_loop);
 }
 
 static int cmd_hold(const struct opts *o)
@@ -1473,7 +1516,7 @@ static int cmd_hold(const struct opts *o)
 
 	if (lane_open(&l, o, ring) || claim_or_fail(&l, o, o->mode) || lane_base_maps(&l))
 		goto out;
-	heard = (l.cl.flags & RTBM_CLAIM_OLD) || wait_heard(&l, o->hear);
+	heard = (l.cl.flags & RTBM_CLAIM_EAGER) || wait_heard(&l, o->hear);
 	if (heard)
 		printf("HEARD\n");
 	else
@@ -1546,7 +1589,7 @@ static int cmd_sink(const struct opts *o)
 
 	if (lane_open(&l, o, o->mode == RTBM_MODE_RING) || claim_or_fail(&l, o, o->mode) || lane_base_maps(&l))
 		goto out;
-	heard = (l.cl.flags & RTBM_CLAIM_OLD) != 0;
+	heard = (l.cl.flags & RTBM_CLAIM_EAGER) != 0;
 	t0 = now_ns();
 	end = t0 + (uint64_t)secs * NS;
 	printf("SINK for %u s\n", secs);
@@ -1631,7 +1674,7 @@ static int cmd_teardown(const struct opts *o)
 	uint32_t n = 1;
 
 	if (geteuid() != 0) {
-		printf("teardown is an administrator's command: run it as root (the ladder never does)\n");
+		printf("teardown is an administrator's command: run it as root (no test of this tool does)\n");
 		return 2;
 	}
 	if (!lane_open(&l, o, 0)) {
@@ -1700,10 +1743,11 @@ static int cmd_info(const struct opts *o)
 		printf("%-18s %u (%s)\n", "state", i.state, stname(i.state));
 		P(abi); P(rx_slots); P(tx_cmds); P(ring_size); P(tx_ring_hop); P(rx_ring_hop); P(tx_wire_hop); P(peer_wire_hop);
 		P(mode); P(channel);
-		printf("%-18s 0x%x%s%s%s%s%s%s\n", "flags", i.flags, i.flags & RTBM_INFO_KVIEW ? " kview" : "",
+		printf("%-18s 0x%x%s%s%s%s%s%s%s%s%s\n", "flags", i.flags, i.flags & RTBM_INFO_KVIEW ? " kview" : "",
 		       i.flags & RTBM_INFO_LINK_ALIVE ? " link-alive" : "", i.flags & RTBM_INFO_OWNER_SELF ? " owner-self" : "",
 		       i.flags & RTBM_INFO_OWNER_OTHER ? " owner-other" : "", i.flags & RTBM_INFO_STOPPING ? " stopping" : "",
-		       i.flags & RTBM_INFO_REGS_REVOKED ? " regs-revoked" : "");
+		       i.flags & RTBM_INFO_REGS_REVOKED ? " regs-revoked" : "", i.flags & RTBM_INFO_PATHS_FIRST ? " paths-first" : "",
+		       i.flags & RTBM_INFO_RX_SHORT ? " rx-short" : "", i.flags & RTBM_INFO_UNTESTED_SYSTEM ? " untested-system" : "");
 		P(trust_ceiling); P(router_access); P(unlock); P(heard); P(tx_pending); P(rx_pending);
 		printf("%-18s %u (%s)\n", "reason", i.reason, reason_name(i.reason));
 		P(adoptions); P(claim_flags); P(e2e);
@@ -1732,7 +1776,13 @@ static int usage(void)
 		"       rtbm_tool sink <cable> [ch] kmed|ring [--seconds S]\n"
 		"       rtbm_tool adopt <cable> [ch] kmed|ring [--other-geometry] [--wait-ms N]\n"
 		"       rtbm_tool teardown <cable> [ch]                        (root only; never called by the ladder)\n"
-		"options of the commands that claim: --hop N --ring N --e2e N --old --limit S (see the head of rtbm_tool.c)\n");
+		"       rtbm_tool router ports <cable>                         (router: root, and router access in the property list)\n"
+		"       rtbm_tool router read <cable> <route> <adapter> <space> <dword> [count]\n"
+		"       rtbm_tool router write <cable> <route> <adapter> <space> <dword> <value> --yes\n"
+		"       rtbm_tool router pulse <cable> <route> <adapter> <dword> <bit> <ms> [--relink S] [--yes]\n"
+		"options of the commands that claim: --hop N --ring N --e2e N --eager --limit S (see the head of rtbm_tool.c)\n"
+		"router: route 0 only (the router at the cable); space 0 hops, 1 adapter, 2 router, 3 counters; pulse: the\n"
+		"  adapter space, <ms> 1..1000; without --yes only the downstream port reset of the cable's lane adapter\n");
 	return 2;
 }
 
@@ -1761,8 +1811,8 @@ static int parse(int argc, char **argv, struct opts *o)
 	o->wait_ms = 5000;
 	for (int i = 2; i < argc; i++) {
 		const char *a = argv[i];
-		if (!strcmp(a, "--old")) {
-			o->old = 1;
+		if (!strcmp(a, "--eager")) {
+			o->eager = 1;
 		} else if (!strcmp(a, "--stream")) {
 			o->stream = 1;
 		} else if (!strcmp(a, "--other-geometry")) {
@@ -1817,14 +1867,517 @@ static unsigned default_limit(const char *cmd, const struct opts *o)
 	return 20;
 }
 
+/* SIGTERM and SIGINT end a command in order; SIGALRM after `limit` seconds is the command's own bound. */
+static void signals(unsigned limit)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = on_signal;
+	sigemptyset(&sa.sa_mask);
+	sigaction(SIGTERM, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGALRM, &sa, NULL);
+	alarm(limit);
+}
+
+/* ---- router: the local router at a cable (selectors 13 to 15, behind UNLOCK ROUTER) ---------------- */
+
+/* The adapter configuration space (USB4): ADP_CS_1 (dword 1) bits 7:0 point at the first capability; each
+ * capability's first dword holds the next pointer in bits 7:0 and its ID in bits 15:8. The USB4 port capability
+ * (ID 6) holds PORT_CS_19 at its dword 19, whose bit 0 is the downstream port reset. On the M1's routers, as read
+ * on the bench: lane adapter 1, its lane capability at dword 17 pointing at the USB4 port capability at dword 20, so
+ * PORT_CS_19 at dword 39, read 0x0000001e (on an M1 Mac). */
+#define RT_SPACE_ADAPTER  1u
+#define RT_ADP_CS_1       1u
+#define RT_CAP_USB4_PORT  0x06u
+#define RT_PORT_CS_18     18u
+#define RT_PORT_CS_19     19u
+#define RT_DPR_BIT        0u
+#define RT_CAP_LINKS      16        /* capabilities followed at most */
+#define RT_ADAPTER_MAX    63u       /* adapter numbers are 6 bits */
+#define RT_DWORD_END      8192u     /* dword offsets are 13 bits */
+#define RT_READ_MAX       64u
+#define RT_PULSE_MS_MAX   1000u
+#define RT_RELINK_MAX     120u
+#define RT_PORTS_MAX      64u
+
+struct ropts {
+	const char *sub;
+	int cable, yes;
+	uint32_t route, adapter, space, dword, count, value, bit, ms;
+	unsigned limit, relink;
+};
+
+static uint64_t g_gone_ns;              /* when the opened service's end was announced (atomic builtins) */
+
+static void on_router_interest(void *ctx, io_service_t s, uint32_t type, void *arg)
+{
+	(void)ctx;
+	(void)s;
+	(void)arg;
+	if (type == kIOMessageServiceIsTerminated)
+		__atomic_store_n(&g_gone_ns, now_ns(), __ATOMIC_SEQ_CST);
+}
+
+static const char *space_name(uint32_t s)
+{
+	static const char *const n[] = { "hops", "adapter", "router", "counters" };
+	return s < 4 ? n[s] : "unknown";
+}
+
+static const char *adapter_kind(uint32_t t)
+{
+	switch (t & 0xFFFFFFu) {
+	case 0x000000: return "unused";
+	case 0x000001: return "lane";
+	case 0x000002: return "host-interface";
+	case 0x0e0101: return "displayport-in";
+	case 0x0e0102: return "displayport-out";
+	case 0x100101: return "pcie-down";
+	case 0x100102: return "pcie-up";
+	case 0x200101: return "usb3-down";
+	case 0x200102: return "usb3-up";
+	default: return "other";
+	}
+}
+
+static double ms_since(uint64_t t0)
+{
+	return (double)(now_ns() - t0) / 1e6;
+}
+
+/* The cable's channel 0 service (retained), with its pair of domain UUIDs and its registry entry; or, `want_key`
+ * given, the channel 0 service of that pair of UUIDs whose entry is not `not_entry` (the cable's next service after
+ * its link came back). 0 if none. */
+static io_service_t cable_service(int cable, const char *want_key, uint64_t not_entry, char *key, size_t keyn,
+				  uint64_t *entry)
+{
+	struct cable c[MAX_CABLES];
+	int n = scan(c, MAX_CABLES);
+	io_service_t out = 0;
+
+	for (int i = 0; i < n; i++) {
+		uint64_t id = 0;
+		IORegistryEntryGetRegistryEntryID(c[i].svc, &id);
+		if (!out && (want_key ? !strcmp(c[i].key, want_key) && id != not_entry : i == cable)) {
+			out = c[i].svc;
+			if (key)
+				snprintf(key, keyn, "%s", c[i].key);
+			if (entry)
+				*entry = id;
+		} else {
+			IOObjectRelease(c[i].svc);
+		}
+	}
+	return out;
+}
+
+static kern_return_t cfg_read(struct lane *l, uint32_t adapter, uint32_t space, uint32_t dword, uint32_t *v)
+{
+	uint64_t in[3] = { adapter, space, dword }, out = 0;
+	uint32_t n = 1;
+	kern_return_t r = IOConnectCallScalarMethod(l->conn, RTBM_SEL_CFG_READ, in, 3, &out, &n);
+
+	*v = (uint32_t)out;
+	return r == KERN_SUCCESS && n < 1 ? kIOReturnUnderrun : r;
+}
+
+static kern_return_t cfg_write(struct lane *l, uint32_t adapter, uint32_t space, uint32_t dword, uint32_t v)
+{
+	uint64_t in[4] = { adapter, space, dword, v };
+	return IOConnectCallScalarMethod(l->conn, RTBM_SEL_CFG_WRITE, in, 4, NULL, NULL);
+}
+
+/* UNLOCK ROUTER, and the extension's refusal said plainly: both "not an administrator" and "router access off in
+ * the property list" answer not-privileged, told apart here by this process's user and INFO's router_access. */
+static int router_unlock(struct lane *l, const struct rtbm_info *inf)
+{
+	struct rtbm_unlock_out u;
+	kern_return_t r = lane_unlock(l, RTBM_UNLOCK_ROUTER, &u);
+
+	if (r == KERN_SUCCESS && (u.unlock & RTBM_UNLOCKED_ROUTER)) {
+		printf("# UNLOCK ROUTER held (levels 0x%x)\n", u.unlock);
+		return 0;
+	}
+	if (r != kIOReturnNotPrivileged)
+		fail("UNLOCK ROUTER: 0x%x (%s)%s", (unsigned)r, rname(r), r == KERN_SUCCESS ? ": the level is not in the answer" :
+		     "");
+	else if (geteuid() != 0)
+		fail("UNLOCK ROUTER refused (not-privileged): this process is not an administrator: run it as root (sudo)%s",
+		     inf->router_access ? "" : "; router access is also off in the extension's property list");
+	else if (!inf->router_access)
+		fail("UNLOCK ROUTER refused (not-privileged): router access is off in the extension's property list (\"%s\" "
+		     "missing or false; INFO router_access 0)", RTBM_PROP_ROUTER);
+	else
+		fail("UNLOCK ROUTER refused (not-privileged) although this process is root and INFO says router access is on");
+	return -1;
+}
+
+/* Open `svc` (taken over; no claim: any lane state, an owner in another process included), INFO, UNLOCK ROUTER.
+ * `notify`: ask for the notice of the service's end (the pulse's account of when the link went). */
+static int router_open(struct lane *l, io_service_t svc, int notify, struct rtbm_info *inf)
+{
+	kern_return_t r;
+
+	memset(l, 0, sizeof(*l));
+	l->svc = svc;
+	if ((r = IOServiceOpen(svc, mach_task_self(), 0, &l->conn)) != KERN_SUCCESS) {
+		l->conn = 0;
+		fail("IOServiceOpen: 0x%x (%s)", (unsigned)r, rname(r));
+		return -1;
+	}
+	if (notify && (l->note_port = IONotificationPortCreate(kIOMainPortDefault))) {
+		IONotificationPortSetDispatchQueue(l->note_port, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+		if (IOServiceAddInterestNotification(l->note_port, svc, kIOGeneralInterest, on_router_interest, NULL, &l->note) !=
+		    KERN_SUCCESS)
+			l->note = 0;
+	}
+	if ((r = lane_info(l, inf)) != KERN_SUCCESS) {
+		fail("INFO: 0x%x (%s)", (unsigned)r, rname(r));
+		return -1;
+	}
+	printf("# service: lane adapter %u, route string 0x%llx, router version 0x%x, lane state %s, router access %u in the "
+	       "property list, this process %s root\n", inf->lane_port_number, (unsigned long long)inf->route_string,
+	       inf->router_tb_version, stname(inf->state), inf->router_access, geteuid() == 0 ? "is" : "is not");
+	return router_unlock(l, inf);
+}
+
+/* The dword of capability `id` in an adapter's configuration space, read only, at most RT_CAP_LINKS links: 1 found,
+ * 0 the chain ends without it, -1 a read failed (said). */
+static int find_cap(struct lane *l, uint32_t adapter, uint32_t id, uint32_t *at)
+{
+	uint32_t w, off;
+	kern_return_t r;
+
+	*at = 0;
+	if ((r = cfg_read(l, adapter, RT_SPACE_ADAPTER, RT_ADP_CS_1, &w)) != KERN_SUCCESS) {
+		fail("adapter %u: ADP_CS_1 (dword %u) unread: 0x%x (%s)", adapter, RT_ADP_CS_1, (unsigned)r, rname(r));
+		return -1;
+	}
+	off = w & 0xFFu;
+	for (int link = 0; off && link < RT_CAP_LINKS; link++) {
+		if ((r = cfg_read(l, adapter, RT_SPACE_ADAPTER, off, &w)) != KERN_SUCCESS) {
+			fail("adapter %u: capability header at dword %u unread: 0x%x (%s)", adapter, off, (unsigned)r, rname(r));
+			return -1;
+		}
+		if (((w >> 8) & 0xFFu) == id) {
+			*at = off;
+			return 1;
+		}
+		off = w & 0xFFu;
+	}
+	return 0;
+}
+
+static int router_ports(struct lane *l, const struct rtbm_info *inf, int cable)
+{
+	struct rtbm_port p[RT_PORTS_MAX];
+	size_t sz = sizeof(p);
+	uint32_t pulse_dword = 0;
+	kern_return_t r = IOConnectCallStructMethod(l->conn, RTBM_SEL_PORTS, NULL, 0, p, &sz);
+
+	if (!expect("PORTS", r, KERN_SUCCESS))
+		return -1;
+	unsigned n = (unsigned)(sz / sizeof(p[0]));
+	printf("# %u adapters of the router at cable %d (types as the USB4 adapter types)\n", n, cable);
+	for (unsigned i = 0; i < n; i++) {
+		int own = p[i].number == inf->lane_port_number;
+		uint32_t cap, cs18 = 0, cs19 = 0;
+		printf("adapter=%u type=0x%06x kind=%s state=0x%x max_in_hop=%u max_out_hop=%u%s\n", p[i].number,
+		       p[i].adapter_type, adapter_kind(p[i].adapter_type), p[i].state, p[i].max_in_hop, p[i].max_out_hop,
+		       own ? " cable_lane=1" : "");
+		if ((p[i].adapter_type & 0xFFFFFFu) != 0x000001u || p[i].number > RT_ADAPTER_MAX)
+			continue;
+		int f = find_cap(l, p[i].number, RT_CAP_USB4_PORT, &cap);
+		if (f <= 0) {
+			if (!f)
+				printf("#   adapter %u: no USB4 port capability in its chain\n", p[i].number);
+			continue;
+		}
+		kern_return_t r18 = cfg_read(l, p[i].number, RT_SPACE_ADAPTER, cap + RT_PORT_CS_18, &cs18);
+		kern_return_t r19 = cfg_read(l, p[i].number, RT_SPACE_ADAPTER, cap + RT_PORT_CS_19, &cs19);
+		printf("#   adapter %u: USB4 port capability at dword %u; PORT_CS_18 (dword %u) 0x%08x (%s); PORT_CS_19 (dword %u) "
+		       "0x%08x (%s), downstream port reset (bit 0) %u\n", p[i].number, cap, cap + RT_PORT_CS_18, cs18, rname(r18),
+		       cap + RT_PORT_CS_19, cs19, rname(r19), cs19 & 1u);
+		if (r18 != KERN_SUCCESS || r19 != KERN_SUCCESS)
+			g_fail = 1;
+		if (own)
+			pulse_dword = cap + RT_PORT_CS_19;
+	}
+	if (pulse_dword)
+		printf("# the link reset of this cable (as root): rtbm_tool router pulse %d 0 %u %u %u 10\n", cable,
+		       inf->lane_port_number, pulse_dword, RT_DPR_BIT);
+	else
+		printf("# this cable's lane adapter (%u) showed no USB4 port capability: no pulse line\n", inf->lane_port_number);
+	return 0;
+}
+
+static int router_read(struct lane *l, const struct ropts *o)
+{
+	for (uint32_t i = 0; i < o->count; i++) {
+		uint32_t v;
+		kern_return_t r = cfg_read(l, o->adapter, o->space, o->dword + i, &v);
+		if (r != KERN_SUCCESS) {
+			fail("CFG_READ adapter %u space %u dword %u: 0x%x (%s)", o->adapter, o->space, o->dword + i, (unsigned)r,
+			     rname(r));
+			return -1;
+		}
+		printf("adapter=%u space=%u(%s) dword=%u value=0x%08x\n", o->adapter, o->space, space_name(o->space), o->dword + i,
+		       v);
+	}
+	return 0;
+}
+
+static int router_write(struct lane *l, const struct ropts *o)
+{
+	uint32_t before, after;
+	kern_return_t r = cfg_read(l, o->adapter, o->space, o->dword, &before);
+
+	if (r != KERN_SUCCESS) {
+		fail("CFG_READ before the write: 0x%x (%s): nothing written", (unsigned)r, rname(r));
+		return -1;
+	}
+	printf("write step=read adapter=%u space=%u(%s) dword=%u value=0x%08x\n", o->adapter, o->space, space_name(o->space),
+	       o->dword, before);
+	r = cfg_write(l, o->adapter, o->space, o->dword, o->value);
+	printf("write step=write value=0x%08x result=0x%x(%s)\n", o->value, (unsigned)r, rname(r));
+	expect("CFG_WRITE", r, KERN_SUCCESS);
+	r = cfg_read(l, o->adapter, o->space, o->dword, &after);
+	if (r == KERN_SUCCESS)
+		printf("write step=read value=0x%08x\n", after);
+	else
+		fail("CFG_READ after the write: 0x%x (%s)", (unsigned)r, rname(r));
+	return 0;
+}
+
+/* After a pulse whose write-back or read found the service gone: the cable's next service (same pair of domain
+ * UUIDs, another registry entry), looked for every 250 ms up to o->relink seconds, opened (no claim), unlocked,
+ * and the register read once: the bit must read 0. */
+static void relink_read(const char *key, uint64_t old_entry, const struct ropts *o, uint32_t mask)
+{
+	struct lane l;
+	struct rtbm_info inf;
+	io_service_t s = 0;
+	uint64_t t0 = now_ns(), entry = 0;
+	uint32_t v;
+	kern_return_t r;
+
+	for (unsigned i = 0; i <= o->relink * 4u && !g_stop; i++) {
+		if ((s = cable_service(-1, key, old_entry, NULL, 0, &entry)))
+			break;
+		nap_us(250000);
+	}
+	if (!s) {
+		fail("no new service of this cable within %u s: the link has not come back (yet); the register is not read",
+		     o->relink);
+		return;
+	}
+	printf("# the cable's new service after %.1f s (entry 0x%llx)\n", ms_since(t0) / 1000.0, (unsigned long long)entry);
+	if (!router_open(&l, s, 0, &inf)) {
+		r = cfg_read(&l, o->adapter, RT_SPACE_ADAPTER, o->dword, &v);
+		if (r == KERN_SUCCESS) {
+			printf("pulse step=relink-read adapter=%u dword=%u value=0x%08x bit%u=%u\n", o->adapter, o->dword, v, o->bit,
+			       (v & mask) ? 1u : 0u);
+			check(!(v & mask), "bit %u of adapter %u dword %u reads %u on the cable's new service", o->bit, o->adapter,
+			      o->dword, (v & mask) ? 1u : 0u);
+		} else {
+			fail("CFG_READ on the new service: 0x%x (%s)", (unsigned)r, rname(r));
+		}
+	}
+	lane_close(&l);
+}
+
+/* read; set the bit; one sleep of o->ms; write the word back as read (the bit clear), whatever came before; read.
+ * Every value and answer printed with its time from the set. */
+static void router_pulse(struct lane *l, const struct rtbm_info *inf, const struct ropts *o, const char *key,
+			 uint64_t entry)
+{
+	uint32_t mask = 1u << o->bit, before, back = 0, cap = 0;
+	int own = o->adapter == inf->lane_port_number, f, dpr;
+	kern_return_t rs, rw, rr;
+	uint64_t t0, gone;
+
+	/* what the named register is (read only): this cable's lane adapter, PORT_CS_19 of its USB4 port capability, bit 0 */
+	if ((f = find_cap(l, o->adapter, RT_CAP_USB4_PORT, &cap)) < 0)
+		return;
+	dpr = f > 0 && o->dword == cap + RT_PORT_CS_19 && o->bit == RT_DPR_BIT;
+	if (f > 0)
+		printf("# adapter %u (%s %u): USB4 port capability at dword %u, PORT_CS_19 at dword %u; dword %u bit %u is %s\n",
+		       o->adapter, own ? "this cable's lane adapter, INFO" : "NOT this cable's lane adapter, which is", inf->lane_port_number,
+		       cap, cap + RT_PORT_CS_19, o->dword, o->bit, dpr ? "the downstream port reset" : "NOT the downstream port reset");
+	else
+		printf("# adapter %u (%s %u): no USB4 port capability in its chain\n", o->adapter,
+		       own ? "this cable's lane adapter, INFO" : "NOT this cable's lane adapter, which is", inf->lane_port_number);
+	if (!(own && dpr) && !o->yes) {
+		fail("refused: not the downstream port reset of this cable's lane adapter; --yes pulses it anyway (nothing "
+		     "written)");
+		return;
+	}
+	if ((rr = cfg_read(l, o->adapter, RT_SPACE_ADAPTER, o->dword, &before)) != KERN_SUCCESS) {
+		fail("CFG_READ adapter %u dword %u: 0x%x (%s): nothing written", o->adapter, o->dword, (unsigned)rr, rname(rr));
+		return;
+	}
+	printf("pulse step=read adapter=%u space=1(adapter) dword=%u value=0x%08x bit%u=%u\n", o->adapter, o->dword, before,
+	       o->bit, (before & mask) ? 1u : 0u);
+	if (before & mask) {
+		fail("bit %u reads 1 already: a pulse would not leave the register as it found it; nothing written", o->bit);
+		return;
+	}
+	fflush(stdout);
+	t0 = now_ns();
+	rs = cfg_write(l, o->adapter, RT_SPACE_ADAPTER, o->dword, before | mask);
+	printf("pulse step=set value=0x%08x result=0x%x(%s) t_ms=%.1f\n", before | mask, (unsigned)rs, rname(rs), ms_since(t0));
+	/* one sleep (a signal shortens it); the write-back is made in every case, a refused set included */
+	nap_us(o->ms * 1000u);
+	rw = cfg_write(l, o->adapter, RT_SPACE_ADAPTER, o->dword, before);
+	printf("pulse step=clear value=0x%08x result=0x%x(%s) t_ms=%.1f\n", before, (unsigned)rw, rname(rw), ms_since(t0));
+	rr = cfg_read(l, o->adapter, RT_SPACE_ADAPTER, o->dword, &back);
+	if (rr == KERN_SUCCESS)
+		printf("pulse step=read value=0x%08x bit%u=%u result=0x%x(%s) t_ms=%.1f\n", back, o->bit, (back & mask) ? 1u : 0u,
+		       (unsigned)rr, rname(rr), ms_since(t0));
+	else
+		printf("pulse step=read value=- result=0x%x(%s) t_ms=%.1f\n", (unsigned)rr, rname(rr), ms_since(t0));
+	nap_us(50000);                          /* the notice of the service's end, if the link went, has time to come */
+	if ((gone = __atomic_load_n(&g_gone_ns, __ATOMIC_SEQ_CST)))
+		printf("# the service's end was announced %.1f ms after the set: the link went\n", (double)(gone - t0) / 1e6);
+	if (!expect("CFG_WRITE setting the bit", rs, KERN_SUCCESS))
+		return;
+	if (rw == KERN_SUCCESS && rr == KERN_SUCCESS) {
+		check(!(back & mask), "bit %u reads 0 after the pulse (the register 0x%08x, 0x%08x before)%s", o->bit, back,
+		      before, gone ? "" : "; the service is still there (the link did not go)");
+		if (back != before)
+			printf("# other bits of the register changed meanwhile (0x%08x to 0x%08x): not this tool's writes\n", before,
+			       back);
+		return;
+	}
+	printf("# the write-back answered %s and the read %s: the service is going or gone (on an M1 Mac the write-back 12 ms "
+	       "later found it gone, and the bit read 0 afterwards)\n", rname(rw), rname(rr));
+	if (!o->relink) {
+		untested("the register after the link's return: not read (--relink 0)");
+		return;
+	}
+	lane_close(l);
+	relink_read(key, entry, o, mask);
+}
+
+static int router_parse(int argc, char **argv, struct ropts *o)
+{
+	unsigned v[8], n = 0;
+
+	memset(o, 0, sizeof(*o));
+	o->relink = 10;
+	o->count = 1;
+	if (argc < 4)
+		return -1;
+	o->sub = argv[2];
+	for (int i = 3; i < argc; i++) {
+		if (!strcmp(argv[i], "--yes")) {
+			o->yes = 1;
+		} else if (!strcmp(argv[i], "--limit") || !strcmp(argv[i], "--relink")) {
+			unsigned x;
+			if (i + 1 >= argc || num(argv[i + 1], &x))
+				return -1;
+			if (!strcmp(argv[i], "--limit"))
+				o->limit = x;
+			else
+				o->relink = x;
+			i++;
+		} else if (n < 8 && !num(argv[i], &v[n])) {
+			n++;
+		} else {
+			return -1;
+		}
+	}
+	if (n < 1 || v[0] >= MAX_CABLES || o->relink > RT_RELINK_MAX)
+		return -1;
+	o->cable = (int)v[0];
+	if (!strcmp(o->sub, "ports"))
+		return n == 1 ? 0 : -1;
+	if (n < 5)
+		return -1;
+	o->route = v[1];
+	o->adapter = v[2];
+	if (o->adapter > RT_ADAPTER_MAX)
+		return -1;
+	if (!strcmp(o->sub, "read") || !strcmp(o->sub, "write")) {
+		o->space = v[3];
+		o->dword = v[4];
+		if (!strcmp(o->sub, "read") && n == 6)
+			o->count = v[5];
+		else if (!strcmp(o->sub, "write") && n == 6)
+			o->value = v[5];
+		else if (n != 5 || !strcmp(o->sub, "write"))
+			return -1;
+		return o->space > 3 || o->dword >= RT_DWORD_END || !o->count || o->count > RT_READ_MAX ||
+		       o->count > RT_DWORD_END - o->dword ? -1 : 0;
+	}
+	if (!strcmp(o->sub, "pulse")) {
+		if (n != 6)
+			return -1;
+		o->space = RT_SPACE_ADAPTER;
+		o->dword = v[3];
+		o->bit = v[4];
+		o->ms = v[5];
+		return o->dword >= RT_DWORD_END || o->bit > 31 || !o->ms || o->ms > RT_PULSE_MS_MAX ? -1 : 0;
+	}
+	return -1;
+}
+
+static int cmd_router(int argc, char **argv)
+{
+	struct ropts o;
+	struct lane l;
+	struct rtbm_info inf;
+	char key[84], verdict_name[32];
+	uint64_t entry = 0;
+	io_service_t s;
+
+	if (router_parse(argc, argv, &o))
+		return usage();
+	snprintf(verdict_name, sizeof(verdict_name), "router %s", o.sub);
+	if (strcmp(o.sub, "ports") && o.route != 0) {
+		printf("route 0x%x refused: the extension's router calls reach only the router at the cable (route 0); nothing "
+		       "opened\n", o.route);
+		return 2;
+	}
+	if (!strcmp(o.sub, "write") && !o.yes) {
+		printf("router write changes the router's configuration: give --yes to make it (nothing opened, nothing "
+		       "written)\n");
+		return 2;
+	}
+	signals(o.limit ? o.limit : 20 + (!strcmp(o.sub, "pulse") ? o.relink : 0));
+	memset(&l, 0, sizeof(l));
+	if (!(s = cable_service(o.cable, NULL, 0, key, sizeof(key), &entry))) {
+		fail("no service of interface 4 for cable %d (rtbm_tool list shows them)", o.cable);
+		return verdict(verdict_name);
+	}
+	printf("# cable %d: domains %s, channel 0's service (entry 0x%llx), opened without a claim\n", o.cable, key,
+	       (unsigned long long)entry);
+	if (router_open(&l, s, !strcmp(o.sub, "pulse"), &inf))
+		goto out;
+	if (!strcmp(o.sub, "ports"))
+		router_ports(&l, &inf, o.cable);
+	else if (!strcmp(o.sub, "read"))
+		router_read(&l, &o);
+	else if (!strcmp(o.sub, "write"))
+		router_write(&l, &o);
+	else
+		router_pulse(&l, &inf, &o, key, entry);
+out:
+	lane_close(&l);
+	return verdict(verdict_name);
+}
+
 int main(int argc, char **argv)
 {
 	struct opts o;
-	struct sigaction sa;
 	const char *cmd;
 	int need_mode, need_cable;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc >= 2 && !strcmp(argv[1], "router"))
+		return cmd_router(argc, argv);
 	if (argc < 2 || parse(argc, argv, &o))
 		return usage();
 	cmd = argv[1];
@@ -1840,13 +2393,7 @@ int main(int argc, char **argv)
 		if (!o.wait_peer)
 			o.wait_peer = 10;
 	}
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = on_signal;
-	sigemptyset(&sa.sa_mask);
-	sigaction(SIGTERM, &sa, NULL);
-	sigaction(SIGINT, &sa, NULL);
-	sigaction(SIGALRM, &sa, NULL);
-	alarm(o.limit ? o.limit : default_limit(cmd, &o));
+	signals(o.limit ? o.limit : default_limit(cmd, &o));
 
 	if (!strcmp(cmd, "list"))
 		return cmd_list();
@@ -1855,8 +2402,8 @@ int main(int argc, char **argv)
 	if (!strcmp(cmd, "maps"))
 		return cmd_maps(&o);
 	if (!strcmp(cmd, "quiet")) {
-		if (o.old) {
-			fprintf(stderr, "quiet tests the quiet stage, which the old behaviour (--old) does not have\n");
+		if (o.eager) {
+			fprintf(stderr, "quiet tests the quiet stage, which the eager claim (--eager) does not have\n");
 			return 2;
 		}
 		return cmd_quiet(&o);

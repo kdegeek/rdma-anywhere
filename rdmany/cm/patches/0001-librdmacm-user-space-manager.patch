@@ -1,0 +1,63 @@
+SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+
+librdmacm: a connection manager in user space (rdma-anywhere)
+
+Against rdma-core 61.0. Every change is under #ifdef RDMANY_UCMA_USER, so the file keeps its meaning
+everywhere else:
+
+- cma.c, after its includes: the write() of a command to the kernel's ucma descriptor, the opening of an
+  event channel (open_cdev) and its close() go to the connection manager in user space (rdmany/cm/rcm.h,
+  rdmany_ucma_write, rdmany_ucma_open, rdmany_ucma_close). Every write() and the one close() of this file
+  are those; the macros change nothing else.
+- cma.c, ucma_shutdown(): rdma_disconnect() on a device of transport "unspecified" (rdma-anywhere's on
+  Linux) moves the queue pair to the error state, as for InfiniBand, instead of failing with EINVAL.
+- cma.c, rdma_create_qp_ex(): a queue pair this library made is reported to the manager
+  (rdmany_ucma_qp_made), which tells the provider that its statuses are read (rdmanydv_qp_reads_status,
+  rdmany/include/rdmanydv.h): such a queue pair fails as an error, not with a process stop.
+
+Nothing else of librdmacm changes: the library still takes the "no AF_IB" path by itself (the manager refuses
+an AF_IB bind, which is how librdmacm probes for it), and its version check finds no kernel manager and
+assumes ABI 4, which the manager answers.
+
+--- a/librdmacm/cma.c
++++ b/librdmacm/cma.c
+@@ -61,6 +61,16 @@
+ #include <util/rdma_nl.h>
+ #include <ccan/list.h>
+ 
++#ifdef RDMANY_UCMA_USER
++/* rdma-anywhere: no kernel connection manager stands behind this library. Its commands, its event channels and
++ * their close go to the connection manager in user space (rdmany/cm/rcm.h), which answers them as the kernel's
++ * ucma interface does. Every write() of this file is such a command. */
++#include "rcm.h"
++#define write(fd, buf, len) rdmany_ucma_write(fd, buf, len)
++#define open_cdev(name, cdev) rdmany_ucma_open()
++#define close(fd) rdmany_ucma_close(fd)
++#endif
++
+ #define CMA_INIT_CMD(req, req_size, op)		\
+ do {						\
+ 	memset(req, 0, req_size);		\
+@@ -1687,6 +1697,10 @@
+ 
+ 	id->pd = qp->pd;
+ 	id->qp = qp;
++#ifdef RDMANY_UCMA_USER
++	/* rdma-anywhere: the provider is told that this queue pair's statuses are read (rdmanydv_qp_reads_status) */
++	rdmany_ucma_qp_made(qp);
++#endif
+ 	return 0;
+ err2:
+ 	ibv_destroy_qp(qp);
+@@ -2033,6 +2047,11 @@
+ 		return ucma_modify_qp_err(id);
+ 	case IBV_TRANSPORT_IWARP:
+ 		return ucma_modify_qp_sqd(id);
++#ifdef RDMANY_UCMA_USER
++	case IBV_TRANSPORT_UNSPECIFIED:
++		/* rdma-anywhere's devices (node type unspecified): as for InfiniBand */
++		return ucma_modify_qp_err(id);
++#endif
+ 	default:
+ 		return ERR(EINVAL);
+ 	}

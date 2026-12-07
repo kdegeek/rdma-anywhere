@@ -1025,7 +1025,10 @@ static int rdmany_route_open(const struct rdmany_link_ops *lower, const struct r
 	v->l.cable_id = (lo * 31u + hi) & 0xFFu;
 	v->l.rx_window = g.window;
 	v->l.speed = c->low->speed;
-	v->l.caps = RDMANY_LINK_CAP_KEEPALIVE | RDMANY_LINK_CAP_RAW_PIECES;
+	/* Stage R2 where the cable can: a virtual link hands out its bursts in the order they came, so a unit sent
+	 * again reaches the backend, and a burst a relay dropped (its transit queue full) becomes a loss the far end
+	 * asks to be made good. A damaged frame on the cable still gives the cable up (cable_pump). */
+	v->l.caps = RDMANY_LINK_CAP_KEEPALIVE | RDMANY_LINK_CAP_RAW_PIECES | (c->low->caps & RDMANY_LINK_CAP_R2);
 	/* A cable whose host interface dozes without frames (link.h, keep_frame_us; the AMD policy of
 	 * tb_link_linux.c): the backend keeps a frame leaving on this virtual link while its owner polls, as on a
 	 * plain link, and the warm option's padding likewise. The register part of a keeper needs nothing here:

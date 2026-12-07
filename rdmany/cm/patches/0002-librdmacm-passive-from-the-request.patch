@@ -1,0 +1,28 @@
+SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+
+librdmacm: a passive rdma_getaddrinfo is passive on every system (rdma-anywhere)
+
+Against rdma-core 61.0, applied after 0001. Not under an #ifdef: on glibc the change is a no-op.
+
+- addrinfo.c, ucma_convert_to_rai(): whether the answer is passive (the address in ai_src_addr, RAI_PASSIVE
+  set) or active (in ai_dst_addr) is taken from the request's RAI_PASSIVE, no longer from the AI_PASSIVE of
+  the result getaddrinfo() returned. POSIX does not specify a result's ai_flags. glibc copies the request's
+  flags into each result, so there the two tests agree. macOS returns 0 in every result, so a passive request
+  came back active there: rdma_create_ep() of a server resolved toward its own address instead of binding to
+  it, and a server that asked for no address (cmatose, udaddy, rdma_server's default) got ai_src_addr NULL and
+  failed in rdma_bind_addr() with EINVAL.
+
+--- a/librdmacm/addrinfo.c
++++ b/librdmacm/addrinfo.c
+@@ -173,7 +173,10 @@
+ 		}
+ 	}
+ 
+-	if (ai->ai_flags & AI_PASSIVE) {
++	/* rdma-anywhere: passive as the request asked. A result's ai_flags are not specified by POSIX: glibc
++	 * copies the request's into each result, macOS returns 0, which made every passive answer an active one
++	 * there (the address in ai_dst_addr, none in ai_src_addr). */
++	if (hints->ai_flags & RAI_PASSIVE) {
+ 		rai->ai_flags = RAI_PASSIVE;
+ 		if (ai->ai_canonname)
+ 			rai->ai_src_canonname = strdup(ai->ai_canonname);

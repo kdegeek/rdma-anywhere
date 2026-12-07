@@ -1,134 +1,186 @@
 # Environment variables
 
-Generated from the sources at each export: every `RDMANY_*` variable the code reads, with
-the files that read it, and apart the files that only set it for a child or a scenario
-(tests and tools). Variables are read once, at the first use. What each one does is said
-where it is read; the provider's user-facing ones are in `docs/semantics.md`, and
-`docs/building.md` ("Running") shows the first ones to use. Names and defaults may change
-before 1.0, and no older name is read as a fallback.
+Generated at each export: every `RDMANY_*` variable a plain build reads, the system whose
+binaries read it, and the files that read it. The public checks hold this page against the
+strings of the plain binaries of each system (`tools/hooks/env_page.py`): a name a plain binary
+holds is listed here, and a name listed here is held by one. Variables are read once, at the
+first use. What each one does is said where it is read; the provider's user-facing ones are in
+`docs/semantics.md`, and `docs/building.md` ("Running") shows the first ones to use. Test
+switches exist only in a testing build and are listed in `tests/switches.md`.
 
-| Variable | Read by | Set by |
+| Variable | System | Read by |
 |---|---|---|
-| `RDMANY_BACKEND` | `rdmany/engine/link_route.c`, `rdmany/engine/verbs_front.c`, `tests/rdmany/verbs/scenarios.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_BOUNCE_LOG2` | `rdmany/engine/transport.c` |  |
-| `RDMANY_BOUNCE_ROTATE` | `rdmany/engine/transport.c` |  |
-| `RDMANY_BUS_BASE` | `rdmany/engine/transport.c` |  |
-| `RDMANY_CONNECT_TIMEOUT_MS` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_DEBUG` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/engine/link_route.c`, `rdmany/engine/link_stripe.c`, `rdmany/engine/transport.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_DESIGNATED` | `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/provider_macos.c`, `tests/rdmany/sys/macos/test_objects.c` |  |
-| `RDMANY_DEVICES` | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/sys/macos/provider_macos.c` |  |
-| `RDMANY_DEVTEST_DLID0` | `tools/diag/rdmany_devtest.c` |  |
-| `RDMANY_DIRECT` | `rdmany/engine/transport.c` |  |
-| `RDMANY_EAGER` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_EAGER_MAX_BYTES` | `rdmany/engine/transport.c` |  |
-| `RDMANY_JOIN` | `rdmany/verbs/provider.c` |  |
-| `RDMANY_JOIN_DEVICES` | `rdmany/verbs/provider.c`, `tests/rdmany/verbs/test_join.c` |  |
-| `RDMANY_LANES` | `rdmany/engine/link_stripe.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c`, `tests/rdmany/engine/test_verbs.c`, `tests/rdmany/verbs/scenarios.c` |  |
-| `RDMANY_LANES_AHEAD` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_GAP_MS` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_HOME` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_JOIN` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_LEGACY` | `rdmany/engine/link_stripe.c`, `rdmany/sys/macos/provider_macos.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_LANES_POLL` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_SPLIT_MIN` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_SPREAD` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_STATS` | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LANES_UNIT` | `rdmany/engine/link_stripe.c` |  |
-| `RDMANY_LAZY_CREDITS` | `rdmany/engine/transport.c` |  |
-| `RDMANY_LINK_HELPER_PIN` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_KEEPALIVE_DIRECT` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_KEEPALIVE_MS` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_KEEPALIVE_TIMEOUT_MS` | `rdmany/engine/backend_link.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_LINK_PEER_WINDOW` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_STALL_MS` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_WINDOW_LOG2` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LINK_ZC` | `rdmany/engine/backend_link.c`, `rdmany/sys/macos/provider_macos.c` |  |
-| `RDMANY_LINK_ZC_MIN` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_LOCK_MEMORY` | `rdmany/verbs/provider.c` |  |
-| `RDMANY_NODE` | `rdmany/engine/link_route.c`, `rdmany/verbs/provider.c`, `tests/rdmany/sys/macos/test_objects.c`, `tests/rdmany/verbs/scenarios.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_NODES` | `rdmany/engine/link_route.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_ON_LINK_LOSS` | `rdmany/verbs/provider.c` | `tests/rdmany/verbs/policy.c`, `tools/diag/rdmany_devtest.c` |
-| `RDMANY_ON_PEER_CLOSE` | `rdmany/verbs/provider.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_OPEN_WAIT_US` | `rdmany/engine/transport.c` |  |
-| `RDMANY_PEER_WAIT_MS` | `rdmany/engine/verbs_front.c` | `tests/rdmany/engine/test_verbs.c`, `tools/diag/rdmany_devtest.c` |
-| `RDMANY_PERF_GAP_POLL` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_METAL` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_QOS` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_QPT` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_SKEW` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_TOUCH` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PERF_WAKE_POLL` | `tools/diag/rdmany_perf.c` |  |
-| `RDMANY_PROF` | `rdmany/engine/transport.c`, `rdmany/engine/verbs_front.c` | `tests/rdmany/engine/test_races.c` |
-| `RDMANY_QOS` | `rdmany/engine/transport.c` |  |
-| `RDMANY_QUIET_CLOSE` | `rdmany/engine/verbs_front.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_RC` | `rdmany/verbs/provider.c`, `tests/rdmany/sys/macos/test_objects.c`, `tools/diag/rdmany_devtest.c` |  |
-| `RDMANY_ROUTE_BEACON_MS` | `rdmany/engine/link_route.c` |  |
-| `RDMANY_ROUTE_DEVICES` | `rdmany/verbs/provider.c`, `tests/rdmany/sys/macos/test_objects.c`, `tests/rdmany/verbs/scenarios.c` |  |
-| `RDMANY_ROUTE_POOL` | `rdmany/engine/link_route.c` |  |
-| `RDMANY_ROUTE_RELAY` | `rdmany/engine/link_route.c` |  |
-| `RDMANY_ROUTE_WINDOW` | `rdmany/engine/link_route.c` |  |
-| `RDMANY_SIM` | `phy/sim/backend_sim.c`, `phy/sim/link_sim.c`, `phy/thunderbolt/linux/user/tb_link_linux.c`, `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/provider_macos.c`, `tests/rdmany/sys/macos/test_objects.c`, `tests/rdmany/verbs/scenarios.c` | `tests/rdmany/engine/test_races.c`, `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_SIM_CAPS` | `phy/sim/backend_sim.c` |  |
-| `RDMANY_SIM_DROP_FENCE` | `phy/sim/backend_sim.c` |  |
-| `RDMANY_SIM_GROUP` | `phy/sim/backend_sim.c`, `phy/sim/link_sim.c`, `phy/thunderbolt/linux/user/tb_link_linux.c`, `rdmany/sys/macos/provider_macos.c`, `tests/rdmany/engine/test_verbs.c`, `tests/rdmany/sys/macos/test_objects.c`, `tests/rdmany/verbs/scenarios.c` |  |
-| `RDMANY_SIM_HWFC` | `phy/sim/link_sim.c` |  |
-| `RDMANY_SIM_LAG` | `phy/sim/link_sim.c` |  |
-| `RDMANY_SIM_MODEL` | `phy/sim/backend_sim.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_SIM_MUTE` | `phy/sim/link_sim.c` |  |
-| `RDMANY_SIM_POSTED` | `phy/sim/link_sim.c` |  |
-| `RDMANY_SIM_REFUSE` | `phy/sim/link_sim.c` |  |
-| `RDMANY_SIM_SEED` | `phy/sim/backend_sim.c` |  |
-| `RDMANY_SIM_WINDOW_LOG2` | `phy/sim/backend_sim.c` |  |
-| `RDMANY_SIM_WIRE` | `phy/sim/backend_sim.c` |  |
-| `RDMANY_SLOW_CHECK_BUSY` | `rdmany/engine/transport.c` |  |
-| `RDMANY_SLOW_CHECK_MS` | `rdmany/engine/transport.c` |  |
-| `RDMANY_TB_ADOPT_WAIT_MS` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_CABLE_ID` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_DOORBELL` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_E2E` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_EARLY` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_EARLY_CHECK` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_EMU` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_EMU_KEEPS_RX` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_EMU_KEEP_ONE` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_EMU_PEER_GONE` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_EMU_SEND_FIRST` | `phy/thunderbolt/linux/user/tb_link_linux.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_TB_EMU_VENDOR` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_HELPER_US` | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/verbs/provider.c`, `tests/rdmany/sys/macos/test_objects.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_TB_HOP` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_IDXCHECK` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_KEEP` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_KEEPAWAKE` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_KEEP_FRAME_US` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_KEEP_READ_US` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_KEEP_WARM_MBPS` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_KEEP_WRITE_US` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_MODE` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_OLD` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_PEER_HOP` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_PORT` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_PROBE_LOADS` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_QFLAGS` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_QOS` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_REMAKE` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_RESTEER` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_RING` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_RX_AFTER_TX` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_RX_DEPTH` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_TB_RX_LAZY` | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_SERVICE` | `phy/thunderbolt/macos/user/tb_link_macos.c` |  |
-| `RDMANY_TB_UUID_CASE` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TB_UUID_ORDER` | `phy/thunderbolt/linux/user/tb_link_linux.c` |  |
-| `RDMANY_TEST_BACKEND` | `tests/rdmany/engine/test_verbs.c`, `tests/rdmany/verbs/scenarios.c` |  |
-| `RDMANY_TEST_DIR` | `tests/rdmany/engine/test_races.c`, `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_TEST_GLUE_EVENT_COUNT` | `rdmany/verbs/provider.c` | `tools/diag/rdmany_devtest.c` |
-| `RDMANY_TEST_HDR_LAYOUT` | `rdmany/engine/transport.c` |  |
-| `RDMANY_TEST_HDR_VERSION` | `rdmany/engine/transport.c` |  |
-| `RDMANY_TEST_NO_OPEN_BRINGUP` | `rdmany/engine/transport.c` | `tests/rdmany/engine/test_verbs.c` |
-| `RDMANY_TEST_NO_TAKEN` | `rdmany/engine/transport.c`, `tests/rdmany/verbs/scenarios.c` | `tools/diag/rdmany_devtest.c` |
-| `RDMANY_TEST_ON_LINK_LOSS` | `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_TEST_TIMER_SLACK_NS` | `tests/rdmany/engine/test_verbs.c` |  |
-| `RDMANY_TEST_WIN_ANYWHERE` | `rdmany/engine/backend_link.c` |  |
-| `RDMANY_TEST_WIN_KEEP_PEER` | `rdmany/engine/backend_link.c` |  |
+| `RDMANY_ATOMIC` | both | `rdmany/engine/backend_link.c`, `rdmany/engine/verbs_front.c` |
+| `RDMANY_BACKEND` | both | `integrations/libfabric/prov/rdmany/src/rdmany_mux.h`, `rdmany/engine/link_route.c`, `rdmany/engine/verbs_front.c` |
+| `RDMANY_BOUNCE_LOG2` | both | `rdmany/engine/transport.c` |
+| `RDMANY_BOUNCE_ROTATE` | both | `rdmany/engine/transport.c` |
+| `RDMANY_BRIDGE_CHECK` | macos | `rdmany/sys/macos/rdmany_bridge_darwin.c` |
+| `RDMANY_BUS_BASE` | both | `rdmany/engine/transport.c` |
+| `RDMANY_CM` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_DEBUG` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_DESTROY_GRACE` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_DEVICES` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_LISTEN` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_PEERS` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CM_TIMEOUT_MS` | both | `rdmany/cm/rcm.c` |
+| `RDMANY_CONNECT_TIMEOUT_MS` | both | `rdmany/engine/transport.c` |
+| `RDMANY_DEBUG` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/engine/link_route.c`, `rdmany/engine/link_stripe.c`, `rdmany/engine/transport.c`, `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_DESIGNATED` | both | `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/rdmany_names.h` |
+| `RDMANY_DEVICES` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_DEVICE_NAMES` | macos | `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_DEVTEST_DLID0` | both | `tools/diag/rdmany_devtest.c` |
+| `RDMANY_DIRECT` | both | `rdmany/engine/transport.c` |
+| `RDMANY_EAGER` | both | `rdmany/engine/transport.c` |
+| `RDMANY_EAGER_MAX_BYTES` | both | `rdmany/engine/transport.c` |
+| `RDMANY_EAGER_PAIR_BYTES` | both | `rdmany/engine/transport.c` |
+| `RDMANY_EVENT_TRACE` | both | `rdmany/verbs/provider.c` |
+| `RDMANY_JOIN` | both | `integrations/libfabric/prov/rdmany/src/rdmany_verbs.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_JOIN_DEVICES` | both | `integrations/libfabric/prov/rdmany/src/rdmany_verbs.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_LANES` | both | `rdmany/engine/link_stripe.c`, `rdmany/sys/macos/provider_macos.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_LANES_AHEAD` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_GAP_MS` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_HOME` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_JOIN` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_POLL` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_SPLIT_MIN` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_SPREAD` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_STATS` | both | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/link_stripe.c` |
+| `RDMANY_LANES_UNIT` | both | `rdmany/engine/link_stripe.c` |
+| `RDMANY_LAZY_CREDITS` | both | `rdmany/engine/transport.c` |
+| `RDMANY_LINK_EVENT_HOLD_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_EVENT_US` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_HELPER_PIN` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_KEEPALIVE_DIRECT` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_KEEPALIVE_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_KEEPALIVE_TIMEOUT_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_ORDERED` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_PEER_WINDOW` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_R2` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_R2_FRAMES` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_R2_NOCHECK` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_R2_RETRIES` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_R2_RTO_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_STALL_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_WINDOW_LOG2` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LINK_ZC` | both | `rdmany/engine/backend_link.c`, `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_LINK_ZC_MIN` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_LOCK_MEMORY` | both | `rdmany/verbs/provider.c` |
+| `RDMANY_LOOPBACK` | both | `rdmany/engine/verbs_front.c` |
+| `RDMANY_MAC_LINK` | macos | `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_NODE` | both | `rdmany/cm/rcm.c`, `rdmany/engine/link_route.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_NODES` | both | `rdmany/engine/link_route.c` |
+| `RDMANY_ON_LINK_LOSS` | both | `rdmany/verbs/provider.c` |
+| `RDMANY_ON_PEER_CLOSE` | both | `rdmany/verbs/provider.c` |
+| `RDMANY_OPEN_WAIT_US` | both | `rdmany/engine/transport.c` |
+| `RDMANY_PEER_WAIT_MS` | both | `rdmany/engine/verbs_front.c` |
+| `RDMANY_PERF_GAP_POLL` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_METAL` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_QOS` | macos | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_QPT` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_SKEW` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_TOUCH` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PERF_WAKE_POLL` | both | `tools/diag/rdmany_perf.c` |
+| `RDMANY_PRIVILEGED_QKEY` | macos | `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_PROF` | both | `rdmany/engine/transport.c`, `rdmany/engine/verbs_front.c` |
+| `RDMANY_QOS` | both | `rdmany/engine/transport.c` |
+| `RDMANY_QUIET` | both | `rdmany/engine/verbs_front.c` |
+| `RDMANY_QUIET_CLOSE` | both | `rdmany/engine/verbs_front.c` |
+| `RDMANY_RC` | both | `rdmany/verbs/provider.c`, `tools/diag/rdmany_devtest.c` |
+| `RDMANY_RMA` | both | `rdmany/engine/backend_link.c`, `rdmany/engine/verbs_front.c` |
+| `RDMANY_RMA_NAP_MS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_RMA_NAP_US` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_RMA_PROGRESS` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_RMA_SPIN_US` | both | `rdmany/engine/backend_link.c` |
+| `RDMANY_ROUTE_BEACON_MS` | both | `rdmany/engine/link_route.c` |
+| `RDMANY_ROUTE_DEVICES` | both | `rdmany/verbs/provider.c` |
+| `RDMANY_ROUTE_POOL` | both | `rdmany/engine/link_route.c` |
+| `RDMANY_ROUTE_RELAY` | both | `rdmany/engine/link_route.c` |
+| `RDMANY_ROUTE_WINDOW` | both | `rdmany/engine/link_route.c` |
+| `RDMANY_SIM` | both | `integrations/libfabric/prov/rdmany/src/rdmany_mux.h`, `phy/sim/backend_sim.c`, `phy/sim/link_sim.c`, `phy/thunderbolt/linux/user/tb_link_linux.c`, `rdmany/engine/verbs_front.c`, `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_SIM_CAPS` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SIM_DAMAGE` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_DROP` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_DROP_FENCE` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SIM_GROUP` | both | `phy/sim/backend_sim.c`, `phy/sim/link_sim.c`, `phy/thunderbolt/linux/user/tb_link_linux.c`, `rdmany/sys/macos/provider_macos.c` |
+| `RDMANY_SIM_HWFC` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_LAG` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_MODEL` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SIM_MUTE` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_POSTED` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_R2_COSTS` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_RECORD` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_REFUSE` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_SEED` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SIM_STALE` | both | `phy/sim/link_sim.c` |
+| `RDMANY_SIM_WINDOW_LOG2` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SIM_WIRE` | both | `phy/sim/backend_sim.c` |
+| `RDMANY_SLOW_CHECK_BUSY` | both | `rdmany/engine/transport.c` |
+| `RDMANY_SLOW_CHECK_MS` | both | `rdmany/engine/transport.c` |
+| `RDMANY_SRQ` | both | `rdmany/engine/verbs_front.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_SRQ_CREDITS` | both | `rdmany/engine/verbs_front.c` |
+| `RDMANY_TB_ADOPT_WAIT_MS` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_CABLE_ID` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_DOORBELL` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_E2E` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_EARLY` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_EARLY_CHECK` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_EMU` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_DAMAGE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_DEAF` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_DROP` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_KEEPS_RX` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_KEEP_ONE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_LANES_MAX` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_LATE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_PEER_GONE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_SEND_FIRST` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_EMU_VENDOR` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_HELPER_US` | both | `phy/thunderbolt/macos/user/tb_link_macos.c`, `rdmany/engine/backend_link.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_TB_HOP` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_IDXCHECK` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_KEEP` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_KEEPAWAKE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_KEEP_FRAME_US` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_KEEP_READ_US` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_KEEP_WARM_MBPS` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_KEEP_WRITE_US` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_MODE` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_PEER_HOP` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_PORT` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_PROBE_LOADS` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_QFLAGS` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_QOS` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_REMAKE` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_RESTEER` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_RING` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_RX_AFTER_TX` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_RX_DEPTH` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_RX_LAZY` | both | `phy/thunderbolt/linux/user/tb_link_linux.c`, `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_SERVICE` | macos | `phy/thunderbolt/macos/user/tb_link_macos.c` |
+| `RDMANY_TB_UUID_CASE` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_TB_UUID_ORDER` | linux | `phy/thunderbolt/linux/user/tb_link_linux.c` |
+| `RDMANY_UD` | both | `rdmany/engine/backend_link.c`, `rdmany/verbs/provider.c` |
+| `RDMANY_UD_WAIT_MS` | both | `rdmany/engine/verbs_front.c` |
 
-121 variables.
+151 variables.
+
+## Notes on some variables
+
+- `RDMANY_QUIET`: 1 silences the library's advisory lines, meaning lines printed when nothing failed (today the marginal-link line alone); it never silences a line that explains a failure (a lost peer, a refused far end, a policy stop).
+
+## Test-only names that plain builds read
+
+These names are meant for the tests, and plain builds of this release read them all the same
+(`docs/semantics.md`, "Known limits of 0.2"). Setting one changes only the process that sets
+it; do not set them.
+
+- `RDMANY_TEST_DEVINFO_ROOT`
+- `RDMANY_TEST_GLUE_EVENT_COUNT`
+- `RDMANY_TEST_HDR_LAYOUT`
+- `RDMANY_TEST_HDR_VERSION`
+- `RDMANY_TEST_NO_OPEN_BRINGUP`
+- `RDMANY_TEST_NO_PAGE_WAIT`
+- `RDMANY_TEST_QPN_INDEX_BITS`
+- `RDMANY_TEST_RMA_BYPASS`
+- `RDMANY_TEST_RMA_SRC`
+- `RDMANY_TEST_WEDGE_MS`

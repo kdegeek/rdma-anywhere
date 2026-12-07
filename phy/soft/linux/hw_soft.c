@@ -59,6 +59,7 @@ struct soft_lane {
 	u32 e2e_sent, e2e_got;
 	bool e2e_synced;
 	bool running, paths;
+	u32 rx_shown;				/* trials: the receive index last written (grants_sent, grants_lost) */
 };
 
 static u32 *soft_word(struct soft_lane *sl, bool tx)
@@ -80,6 +81,14 @@ static void soft_idx_write(struct lcore_lane *ln, bool tx, u32 word)
 	struct soft_lane *sl = ln->hw;
 
 	WRITE_ONCE(*soft_word(sl, tx), word);
+	if (!tx && (word & 0xFFFF) != sl->rx_shown) {
+		/* more descriptors shown: a grant, which leaves only on an active transmit path */
+		sl->rx_shown = word & 0xFFFF;
+		if (sl->paths)
+			sl->sp->grants_sent++;
+		else
+			sl->sp->grants_lost++;
+	}
 	soft_env_kick(sl->sp);
 }
 
@@ -241,6 +250,7 @@ static int soft_paths_off(struct lcore_lane *ln)
 	int ret = 0;
 
 	mutex_lock(&soft_lock);
+	sp->paths_offs++;
 	if (((w >> 16) % ln->ring_size) != sl->tx_cons) {
 		sp->paths_off_over_pending++;
 		if (sp->hazard) {
@@ -338,6 +348,57 @@ static void *soft_buf(struct soft_lane *sl, bool tx, u64 addr, u32 len)
 }
 
 /*
+ * lcore_hw_ops.buf_clear: the buffer's bytes at addresses addr to addr + len - 1 (a descriptor's
+ * address: an offset from the buffer's base, soft_slot_addr()), or all of them for len 0; outside
+ * the buffer, nothing. Under the pump's lock, so that no frame is copied into a slot while it is
+ * being zeroed: what lands comes before or after, whole.
+ */
+static void soft_buf_clear(struct lcore_lane *ln, bool tx, u64 addr, u32 len)
+{
+	struct soft_lane *sl = ln->hw;
+	u64 base = tx ? SOFT_TX_BASE : SOFT_RX_BASE;
+	u64 bytes = (u64)(tx ? ln->tx_chunks : ln->rx_chunks) * ln->chunk_bytes;
+	void **b = tx ? sl->txb : sl->rxb;
+	u64 from = 0, to = bytes;
+
+	if (len) {
+		if (addr >= base + bytes)
+			return;
+		if (addr < base) {
+			if (base - addr >= len)
+				return;
+			to = len - (base - addr);
+		} else {
+			from = addr - base;
+			to = from + len;
+		}
+		if (to > bytes)
+			to = bytes;
+	}
+	mutex_lock(&soft_lock);
+	while (from < to) {
+		u64 in = from % ln->chunk_bytes, n = ln->chunk_bytes - in;
+
+		if (n > to - from)
+			n = to - from;
+		memset((u8 *)b[from / ln->chunk_bytes] + in, 0, n);
+		from += n;
+	}
+	mutex_unlock(&soft_lock);
+}
+
+#ifndef __KERNEL__
+/* trials: the bytes of one 4 KiB slot of a lane's transmit or receive buffer, as a process maps them */
+u8 *soft_lane_slot(struct lcore_lane *ln, bool tx, u32 slot)
+{
+	struct soft_lane *sl = ln->hw;
+	u32 per = ln->chunk_bytes / RDMANY_TB_FRAME;
+
+	return (u8 *)(tx ? sl->txb : sl->rxb)[slot / per] + (size_t)(slot % per) * RDMANY_TB_FRAME;
+}
+#endif
+
+/*
  * soft_lock held, trials (e2e_model): the end-to-end flow control between a transmit ring and the
  * peer's receive ring, where both have it. The receive ring grants an absolute count: the frames
  * it took since its rings started plus the descriptors it has posted and not filled. The transmit
@@ -360,10 +421,44 @@ static bool soft_e2e_holds(struct soft_lane *sl, struct soft_lane *pl, u32 rcons
 	return ((grant - sl->e2e_sent) & 8191) >= 4096;
 }
 
+/* trials: the ring pair of sp's lane sl is wedged (struct soft_pos wedge_hop) */
+static bool soft_wedged(const struct soft_pos *sp, const struct soft_lane *sl)
+{
+	return sp->wedge_hop && sl->ln->hop_out == sp->wedge_hop;
+}
+
+/*
+ * soft_lock held, trials (hold_model): the lane of sp that holds sp's other lanes, or NULL: its paths and rings up,
+ * end-to-end flow control on its receive ring, and no running lane with paths at the other end on its wire hop
+ */
+static struct soft_lane *soft_holder(struct soft_pos *sp)
+{
+	struct soft_pos *peer = sp->peer;
+	unsigned int i, j;
+
+	if (!sp->hold_model)
+		return NULL;
+	for (i = 0; i < RDMANY_TB_MAX_LANES; i++) {
+		struct soft_lane *sl = sp->lanes[i];
+		bool far = false;
+
+		if (!sl || !sl->running || !sl->paths || !(sl->ln->e2e & 2))
+			continue;
+		for (j = 0; peer && sp->cabled && j < RDMANY_TB_MAX_LANES; j++)
+			if (peer->lanes[j] && peer->lanes[j]->running && peer->lanes[j]->paths &&
+			    peer->lanes[j]->ln->hop_in == sl->ln->hop_out)
+				far = true;
+		if (!far)
+			return sl;
+	}
+	return NULL;
+}
+
 /* soft_lock held: everything that can move from sp's transmit rings moves. */
 static unsigned int soft_pump_one(struct soft_pos *sp)
 {
 	struct soft_pos *peer = sp->peer;
+	struct soft_lane *holder = soft_holder(sp);
 	unsigned int i, j, moved = 0;
 
 	for (i = 0; i < RDMANY_TB_MAX_LANES; i++) {
@@ -371,12 +466,16 @@ static unsigned int soft_pump_one(struct soft_pos *sp)
 		struct rdmany_tb_desc *td, *rd;
 		u32 size, prod;
 
-		if (!sl || !sl->running || !sl->paths || sp->stuck || sp->tx_hold)
+		if (!sl || !sl->running || !sl->paths || sp->stuck || sp->tx_hold || soft_wedged(sp, sl))
 			continue;
+		if (holder && sl != holder)
+			continue;		/* held behind a lane whose far end is gone (hold_model) */
 		for (j = 0; peer && j < RDMANY_TB_MAX_LANES; j++)
 			if (peer->lanes[j] && peer->lanes[j]->running && peer->lanes[j]->paths &&
 			    peer->lanes[j]->ln->hop_in == sl->ln->hop_out)
 				pl = peer->lanes[j];
+		if (pl && soft_wedged(peer, pl))
+			continue;		/* the receiving ring pair takes nothing: the frames stay queued */
 		size = sl->ln->ring_size;
 		for (;;) {
 			u32 w, len, rcons;
@@ -441,6 +540,16 @@ unsigned int soft_pump(struct soft_pos *sp)
 	mutex_unlock(&soft_lock);
 	return moved;
 }
+
+#ifdef RDMANY_TESTING
+void soft_set_hold(struct soft_pos *sp, bool hold)
+{
+	mutex_lock(&soft_lock);
+	sp->tx_hold = hold;
+	mutex_unlock(&soft_lock);
+	soft_env_kick(sp);
+}
+#endif
 
 bool soft_busy(struct soft_pos *sp)
 {
@@ -546,6 +655,7 @@ static int soft_ctl_reset(struct lcore_ctl *ctl)
 	mutex_lock(&soft_lock);
 	sp->stuck = false;
 	sp->tx_hold = false;
+	sp->wedge_hop = 0;
 	sp->ctl_wedge = false;
 	mutex_unlock(&soft_lock);
 	sp->resets++;
@@ -571,13 +681,36 @@ static int soft_ctl_bind(struct lcore_ctl *ctl)
 	return 0;
 }
 
+/* what the fake controller carries, as a trial says (devices, device_name) */
+static int soft_ctl_carries(struct lcore_ctl *ctl, char *first, size_t len)
+{
+	struct soft_pos *sp = container_of(ctl, struct soft_pos, ctl);
+
+	snprintf(first, len, "%s", sp->devices > 0 && sp->device_name ? sp->device_name : "");
+	return sp->devices;
+}
+
 static const struct lcore_ctl_ops soft_ctl_ops = {
 	.may_reset = soft_ctl_may_reset,
 	.ctl_tx_word = soft_ctl_tx_word,
 	.unbind = soft_ctl_unbind,
 	.reset = soft_ctl_reset,
 	.bind = soft_ctl_bind,
+	.carries = soft_ctl_carries,
 };
+
+/*
+ * R1's tie-break (lcore_hw_ops.peer_listens): the other end says whether it may send first, as the
+ * module's XDomain directory says it of a host interface (hw_tb.c), unless it is set to say
+ * nothing (publish clear: a Mac, an older module). Both ends' policies are fixed once they are
+ * set up; under this end's position lock, no lock of the other's is needed.
+ */
+static bool soft_peer_listens(struct lcore_pos *pos)
+{
+	struct soft_pos *sp = pos->hw, *peer = sp->peer;
+
+	return peer && peer->publish && !peer->pos.send_first;
+}
 
 u32 soft_reg_off(bool tx)
 {
@@ -598,6 +731,8 @@ const struct lcore_hw_ops soft_hw_ops = {
 	.idx_write = soft_idx_write,
 	.slot_addr = soft_slot_addr,
 	.iommu = soft_iommu,
+	.buf_clear = soft_buf_clear,
+	.peer_listens = soft_peer_listens,
 #ifdef __KERNEL__
 	.mmap = soft_mmap,
 	.regs_pfn = soft_regs_pfn,
@@ -619,6 +754,7 @@ void soft_pos_setup(struct soft_pos *sp, struct soft_pos *peer, unsigned int ind
 	lcore_pos_init(&sp->pos, &soft_hw_ops, sp);
 	sp->peer = peer;
 	sp->cabled = true;
+	sp->publish = true;
 	sp->drop_no_path = true;
 	sp->pos.index = index;
 	sp->pos.soft = true;
@@ -633,7 +769,11 @@ void soft_pos_setup(struct soft_pos *sp, struct soft_pos *peer, unsigned int ind
 	sp->pos.link_speed = 20;
 	sp->pos.link_width = 2;
 	sp->pos.route = 1 + index;
-	/* identities: never all zero (0x50 + the index, as a byte), and each end's peer is the other */
+	/*
+	 * identities: never all zero (0x50 + the index, as a byte), and each end's peer is the other.
+	 * They order the two ends for R1's tie-break: of the module's cables (index 1000 + i), the
+	 * even position's is the lower.
+	 */
 	memset(sp->pos.local_uuid, 0x50 + index, sizeof(sp->pos.local_uuid));
 	memset(sp->pos.remote_uuid, 0x50 + (index ^ 1), sizeof(sp->pos.remote_uuid));
 	snprintf(sp->pos.where, sizeof(sp->pos.where), "soft%u", index);

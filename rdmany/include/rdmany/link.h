@@ -11,10 +11,11 @@
  *
  * Drivers:
  *   link_sim.c    two processes on one machine, two shared files per cable
- *   tb_link_macos.c   macOS: the TBDirect kernel extension (one system call per
- *                   burst sent, received frames read in shared memory)
- *   tb_link_linux.c  Linux: the rdmany_tb kernel module (rings driven by the
- *                   process; the Linux link's design notes)
+ *   tb_link_macos.c   macOS: the rdmany_tb kernel extension (one system call
+ *                   per burst sent, received frames read in shared memory; or
+ *                   rings driven by the process once the peer is heard)
+ *   tb_link_linux.c  Linux: an RDMA device of the rdmany_tb kernel module, as
+ *                   the provider's glue names it (rings driven by the process)
  *   link_route.c  a link to any host of a set joined by cables, through the
  *                   hosts in between: one virtual link per (cable, host),
  *                   layered on one of the drivers above (rdmany/link_route.h)
@@ -22,6 +23,11 @@
  *                   ("lanes": the ring pairs of a cable, several cables), the
  *                   bursts spread over them and delivered in order; layered
  *                   on one of the first three drivers
+ *   link_loop.c   a link whose far end is its own end, in process memory: a
+ *                   device toward itself (a loopback queue pair)
+ *   tblink_uc.c     unreliable connected queue pairs of an RDMA device that is
+ *                   not ours (rdmany/ucdev.h): Apple's own RDMA over
+ *                   Thunderbolt 5 on macOS, a simulated device in the suites
  *
  * A link's name (spec) is the driver's own. The first three drivers take an
  * optional "@<tag>" after it, which selects one of several independent links
@@ -31,7 +37,9 @@
  * Rules a driver follows:
  *   - frames arrive in the order they were sent, or not at all: a driver never
  *     reorders and never duplicates. A frame sent before the other end
- *     listens may be lost;
+ *     listens may be lost. A frame that arrives damaged (its controller flags
+ *     an error on it) is reported as such, in its place (rx_next, -EBADMSG),
+ *     by a driver that has RDMANY_LINK_CAP_R2; any other driver ends the link there;
  *   - a burst is sent as consecutive frames, all of RDMANY_LINK_FRAME bytes but the
  *     last; bursts of one end never interleave;
  *   - the receiver keeps `rx_window` frames at least: a frame handed out by
@@ -80,11 +88,18 @@ struct rdmany_link_ops {
 	 * again; -EIO: the link is gone. */
 	int (*tx_put)(struct rdmany_link_end *l, uint8_t *burst, size_t len);
 	/* Send one frame of at most RDMANY_LINK_FRAME bytes by copy, whether a burst is
-	 * under construction or not. 0, -EAGAIN, -EIO. */
+	 * under construction or not. 0, -EAGAIN, -EIO; -ENOLINK as rx_next. */
 	int (*tx_ctl)(struct rdmany_link_end *l, const void *data, size_t len);
 
 	/* The next received frame, in order. 1: *data and *len are set; 0: none
-	 * now; -EIO: the link is gone or frames were lost. */
+	 * now; -EBADMSG: the next frame came damaged (RDMANY_LINK_CAP_R2): its place is
+	 * taken, nothing of it is handed out, and the next call goes on with the
+	 * frame after it; -EIO: the link is gone or frames were lost; -ENOLINK:
+	 * the link is given up without having ever carried a frame either way
+	 * (tb_link_linux.c: it opened without its lane, whose previous owner's
+	 * frames never left), so that a layer over several links may go on
+	 * without it (link_stripe.c, a lane after the first); its user gives
+	 * any other link up as at -EIO. */
 	int (*rx_next)(struct rdmany_link_end *l, const uint8_t **data, uint32_t *len);
 
 	/* 1 when the process at the other end is known to be gone (only the
@@ -136,6 +151,24 @@ struct rdmany_link_ops {
 	 * whose kernel decides something by it hands it down (Linux: whether a
 	 * kept transmit ring is enabled anew at its next adoption). A hint. */
 	void (*peer_keeps_rx)(struct rdmany_link_end *l, int keeps);
+	/* ---- stage R2 (backend_link.c); optional ---- */
+	/* The backend has given up what came after the unit whose first frame is `fseq` (the header's count) and
+	 * waits for the peer to send again from there. A driver that hands out units in the order of their fseq
+	 * from several lanes (link_stripe.c) expects that unit next again, and drops the rest of a unit it was
+	 * handing out; a plain ring has nothing to do (what is sent again comes after what is in flight). */
+	void (*rx_rewind)(struct rdmany_link_end *l, uint32_t fseq);
+	/* A unit sent again follows (stage R2), of `bytes`: the next tx_get must offer at least that much (it
+	 * cannot be cut), and a driver that offers less than it could (a layered driver's own sizes, the end of a
+	 * ring area) offers that much, or nothing until it can. Said before the tx_get, or before the tx_ctl of a
+	 * unit of one frame. A driver of several lanes sends it on the home lane (link_stripe.c, lstripe_rx_rewind).
+	 * Forgotten once the space or the frame is taken. */
+	void (*tx_want)(struct rdmany_link_end *l, size_t bytes);
+	/* The peer has departed: its goodbye came, or the backend took it for lost (its process gone, or silent for the
+	 * keep-alive's time-out). A driver that sends frames of its own toward the peer (link_stripe.c: copies of the
+	 * last hello on the lanes the peer has not heard yet) stops them until it hears the peer again: frames toward a
+	 * peer that takes none wait in the link, and an AMD router's position may leave none (backend_link.c, tb_quiet).
+	 * Optional. */
+	void (*peer_departed)(struct rdmany_link_end *l);
 };
 
 #define RDMANY_LINK_PAGE        16384u  /* registrations are whole pages of the largest page size in use */
@@ -173,6 +206,10 @@ struct rdmany_link_ops {
 				 * toward it until it hears a hello (backend_link.c, tb_rx). The bit is set only
 				 * where the position says so: a link without it may send first (link_sim.c,
 				 * tb_link_macos.c, link_route.c; link_stripe.c takes its first lane's) */
+#define RDMANY_LINK_CAP_R2      256u    /* the link carries stage R2 (backend_link.c): it reports a damaged frame in its
+				 * place (rx_next, -EBADMSG) or ends there, and a unit sent again reaches the
+				 * backend (a plain ring does; a layered driver says so when it does: rx_rewind).
+				 * The backend announces TB_F_RESEND only over such a link */
 #define RDMANY_LINK_CAP_RINGS_ADD 512u  /* this end's sending rate grows with its ring pairs: each has a ceiling of its own
 				 * and two side by side add up (an AMD host router: 1 MiB sent at 2.39 GB/s on two
 				 * against 1.15 on one, 2026-11-29). link_stripe.c then sends this end's data on
@@ -182,11 +219,21 @@ struct rdmany_link_ops {
 				 * cable's first is held toward a peer only when the peer's hello says that its own
 				 * rings add (the peer will send on it). The simulations set it, so that the suites
 				 * run the two-lane path */
+#define RDMANY_LINK_CAP_R2_COSTS 2048u  /* stage R2 costs this link measurably where nothing is lost (its copy kept for a
+				 * resend and its check, against a link fast enough to show them): the backend does
+				 * not announce it unless asked (RDMANY_LINK_R2=1), so on such a link it holds only
+				 * where both ends ask (backend_link.c, tb_r2_open). Set by link_stripe.c where it joins
+				 * cables (two Mac minis on two cables, the stripe's default unit of 2 frames, 2026-12-01:
+				 * stage R2 on at 0.65 of off at 4 MiB and 0.70 at 64 KiB) and by Apple's
+				 * Thunderbolt 5 link on the Mac line (38 % at 1 MiB on the M5, 2026-12-01); a test
+				 * switch of the simulated link sets it too (RDMANY_SIM_R2_COSTS=1). One cable, one
+				 * lane or two, does not (about 1 % between the Mac minis, none measured toward the M5) */
 
 struct rdmany_link_end {
 	const struct rdmany_link_ops *ops;
 	char spec[RDMANY_SPEC_MAX];
-	uint32_t port;          /* this end; port and peer_port differ and both ends agree on them */
+	uint32_t port;          /* this end; port and peer_port differ and both ends agree on them (equal on the
+				 * loop link alone, whose far end is this end) */
 	uint32_t peer_port;
 	uint32_t cable_id;        /* names the cable; both ends agree */
 	uint32_t rx_window;     /* frames this end keeps readable */
@@ -207,6 +254,9 @@ struct rdmany_link_end {
 	uint32_t lanes_dflt;    /* ring pairs of this cable link_stripe.c opens when its lane list is not set
 				 * (0: its own default, two). A driver lowers it where a second ring pair is not
 				 * yet safe on its host interface (tb_link_linux.c: AMD) */
+	uint32_t lanes_max;     /* ring pairs of this cable its driver lets this end hold at once (0: no cap):
+				 * link_stripe.c opens no more, whatever its lane list says (tb_link_linux.c:
+				 * the rdmany_tb module's attribute lanes_max, where root set one) */
 	/* Advice to a layer over several links of this driver (link_stripe.c), read from its first lane; 0: the
 	 * layer's own default, which is its behaviour before these words existed */
 	uint32_t rx_poll_every; /* a lane that has carried no unit lately is polled at every this many receive
@@ -215,6 +265,12 @@ struct rdmany_link_end {
 				 * next unit waits for another lane's (RDMANY_LANES_AHEAD): where the ring holds
 				 * the sender back when it fills (end-to-end flow control), so that a lane kept
 				 * waiting does not stop its sender */
+	/* Set by the caller after the open (the backend: its keep-alive's time-out, whether its keep-alive runs on
+	 * this link or not); 0: the caller said nothing. */
+	uint64_t peer_silence_ns;       /* how long this link's caller lets its peer be silent before it takes it for
+					 * lost. A driver that must itself decide when a far end is gone (tblink_uc.c:
+					 * a record that speaks against an armed pair) waits as long and no less, so
+					 * that the two are one bound: nothing is taken for lost because it is late */
 };
 
 /* Called on each thread the backend starts for a link, at its start (backend_link.c: the helper thread), with what it
@@ -226,15 +282,31 @@ extern void (*rdmany_link_thread_hook)(const char *role, unsigned period_us);
 extern const struct rdmany_link_ops rdmany_link_sim;
 extern const struct rdmany_link_ops rdmany_link_route_sim;      /* virtual links over simulated cables */
 extern const struct rdmany_link_ops rdmany_link_stripe_sim;     /* several simulated lanes as one link */
+extern const struct rdmany_link_ops rdmany_link_loop;           /* this end's own frames come back to it (link_loop.c) */
+extern const struct rdmany_link_ops rdmany_link_uc_sim;         /* unreliable connected queue pairs of a simulated device (tblink_uc.c) */
+extern const struct rdmany_link_ops rdmany_link_uc;             /* the same of a verbs device that is not ours: Apple's RDMA over
+						 * Thunderbolt 5 on macOS, any such device on Linux (tblink_uc.c) */
+/* tblink_uc.c: an end that runs a cable over its rings says so on the meeting of the link over the device's RDMA,
+ * and hears a far end that runs that link (two ends set differently say so instead of waiting for each other).
+ * NOT USED by the provider since 2026-12-01: a program opens only the transport it uses, and an end on the rings
+ * opens no socket, file or thread for this (provider_macos.c); the far end's own line names the cause. Kept for
+ * the link's scenarios until it is removed with them. */
+struct tbu_other;
+int rdmany_link_uc_other_open(const char *key, uint32_t port, uint32_t peer_port, const char *how, const char *tag, const char *name,
+		      struct tbu_other **out);
+int rdmany_link_uc_other_poll(struct tbu_other *o);
+int rdmany_link_uc_other_watch(struct tbu_other *o);
+void rdmany_link_uc_other_close(struct tbu_other *o);
+
 #ifdef __linux__
-extern const struct rdmany_link_ops rdmany_link_tb_linux;          /* the rdmany_tb kernel module: rings driven by the process */
+extern const struct rdmany_link_ops rdmany_link_tb_linux;          /* the rdmany_tb kernel module (or its emulation): rings driven by the process */
 extern const struct rdmany_link_ops rdmany_link_route_tb_linux;    /* virtual links over that module's cables */
 extern const struct rdmany_link_ops rdmany_link_stripe_tb_linux;   /* the ring pairs of a cable (and several cables) as one link */
 #endif
 #ifdef __APPLE__
 extern const struct rdmany_link_ops rdmany_link_tb_macos;
 extern const struct rdmany_link_ops rdmany_link_route_tb_macos;     /* virtual links over the kernel extension's cables */
-extern const struct rdmany_link_ops rdmany_link_stripe_tb_macos;    /* the two ring pairs of a cable (extension 0.3.0) as one link */
+extern const struct rdmany_link_ops rdmany_link_stripe_tb_macos;    /* the two ring pairs of a cable (channels 0 and 1) as one link */
 #endif
 
 #ifdef __cplusplus

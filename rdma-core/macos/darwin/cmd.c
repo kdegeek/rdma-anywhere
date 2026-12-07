@@ -33,7 +33,11 @@
  * verbs_darwin_comp_read() (a second patch puts it in place of read()),
  * which asks the provider about each record before the library follows its
  * pointer, and the provider's destroy drops the queue's unread records with
- * verbs_darwin_comp_close(): what a kernel does for its event file.
+ * verbs_darwin_comp_close(): what a kernel does for its event file. A
+ * context's asynchronous descriptor does the same for the events of its
+ * queue pairs and shared receive queues, with async_event_alive(),
+ * verbs_darwin_async_read() (a third patch, in ibv_get_async_event()) and
+ * verbs_darwin_async_close().
  *
  * Upstream closes the read sides itself (ibv_destroy_comp_channel(),
  * verbs_uninit_context()) and tells nobody. A write side is closed when a
@@ -104,9 +108,9 @@ struct darwin_fd_ent {
 	/* COMP, ASYNC: the write side, the layer's own; CMD: -1 */
 	int peer;
 	/*
-	 * CMD: the provider of the context's device and its caps. COMP: the
-	 * provider of the context the channel was made for (caps unused).
-	 * ASYNC: NULL.
+	 * CMD: the provider of the context's device and its caps. COMP and
+	 * ASYNC: the provider of the context the descriptor was made for
+	 * (caps unused).
 	 */
 	const struct verbs_darwin_ops *dops;
 	uint32_t caps;
@@ -122,13 +126,15 @@ struct darwin_fd_ent {
  *      (verbs_darwin_comp_event(), verbs_darwin_async_event()) or closes a
  *      queue (verbs_darwin_comp_close());
  *   2. fd_lock;
- *   3. what comp_event_alive() and the closed() of
- *      verbs_darwin_comp_close() take: the provider's count of events, a
- *      lock under which nothing of the layer is called.
+ *   3. what comp_event_alive(), async_event_alive() and the closed() of
+ *      verbs_darwin_comp_close() and verbs_darwin_async_close() take: the
+ *      provider's count of events, a lock under which nothing of the layer
+ *      is called.
  *
- * The reader (verbs_darwin_comp_read()) holds fd_lock across taking one
- * record and asking comp_event_alive() about it; verbs_darwin_comp_close()
- * holds it across closed() and the drop. Neither holds it across a wait,
+ * The readers (verbs_darwin_comp_read(), verbs_darwin_async_read()) hold
+ * fd_lock across taking one record and asking the provider about it;
+ * verbs_darwin_comp_close() and verbs_darwin_async_close() hold it across
+ * closed() and the drop. Neither holds it across a wait,
  * and nothing under it blocks: the sockets are used with MSG_DONTWAIT. No
  * other lock of the layer is taken under it (context_owner() lets it go
  * before it asks darwin/ibdev.c).
@@ -200,22 +206,28 @@ static bool peer_gone(int wfd, bool *ours)
 }
 
 /*
- * The completion channel whose read side is fd, if fd is still that read
+ * The event pair of that kind (a completion channel, a context's
+ * asynchronous descriptor) whose read side is fd, if fd is still that read
  * side: an entry whose pair is dead (its read side was closed, and fd may
  * now be anything) is dropped, and NULL returned.
  */
-static struct darwin_fd_ent *comp_find_locked(int fd)
+static struct darwin_fd_ent *pair_find_locked(int fd, enum darwin_fd_kind kind)
 {
 	struct darwin_fd_ent *e = fd_find_locked(fd);
 	bool ours;
 
-	if (!e || e->kind != DARWIN_FD_COMP)
+	if (!e || e->kind != kind)
 		return NULL;
 	if (peer_gone(e->peer, &ours)) {
 		fd_drop_locked(e, ours);
 		return NULL;
 	}
 	return e;
+}
+
+static struct darwin_fd_ent *comp_find_locked(int fd)
+{
+	return pair_find_locked(fd, DARWIN_FD_COMP);
 }
 
 static void fd_sweep_locked(void)
@@ -560,6 +572,151 @@ out:
 	return dropped;
 }
 
+/*
+ * Whether an asynchronous record names an object (a queue, a queue pair, a
+ * shared receive queue, a work queue: element is its address) rather than a
+ * port or the device (element is a number). ibv_get_async_event() reads the
+ * same kinds.
+ */
+static bool async_names_object(uint32_t type)
+{
+	switch (type) {
+	case IBV_EVENT_CQ_ERR:
+	case IBV_EVENT_QP_FATAL:
+	case IBV_EVENT_QP_REQ_ERR:
+	case IBV_EVENT_QP_ACCESS_ERR:
+	case IBV_EVENT_COMM_EST:
+	case IBV_EVENT_SQ_DRAINED:
+	case IBV_EVENT_PATH_MIG:
+	case IBV_EVENT_PATH_MIG_ERR:
+	case IBV_EVENT_QP_LAST_WQE_REACHED:
+	case IBV_EVENT_SRQ_ERR:
+	case IBV_EVENT_SRQ_LIMIT_REACHED:
+	case IBV_EVENT_WQ_FATAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * read() on a context's asynchronous descriptor (darwin_priv.h), as
+ * verbs_darwin_comp_read() reads a completion channel: under fd_lock each
+ * record that names an object is asked about (async_event_alive()) before
+ * it is handed out, and one that names a destroyed object is dropped; with
+ * none left, the wait is read()'s, in a recv() that only peeks. A record of
+ * a port or of the device is handed out unasked.
+ */
+ssize_t verbs_darwin_async_read(int fd, void *buf, size_t len)
+{
+	struct ib_uverbs_async_event_desc desc;
+	int (*alive)(uint64_t element, uint32_t event_type);
+	struct darwin_fd_ent *e;
+	ssize_t n;
+	int err;
+
+	for (;;) {
+		pthread_mutex_lock(&fd_lock);
+		e = pair_find_locked(fd, DARWIN_FD_ASYNC);
+		alive = e && e->dops ? e->dops->async_event_alive : NULL;
+		if (!alive) {
+			/* Not the descriptor of a provider that counts. */
+			pthread_mutex_unlock(&fd_lock);
+			return read(fd, buf, len);
+		}
+		for (;;) {
+			n = recv(fd, &desc, sizeof(desc), MSG_DONTWAIT);
+			if (n < 0 && errno == EINTR)
+				continue;
+			/* A record of a destroyed object is dropped. */
+			if (n != (ssize_t)sizeof(desc) ||
+			    !async_names_object(desc.event_type) ||
+			    alive(desc.element, desc.event_type))
+				break;
+		}
+		err = errno;
+		pthread_mutex_unlock(&fd_lock);
+		if (n >= 0)
+			return hand_out(buf, len, &desc, n);
+		if (!would_block(err)) {
+			errno = err;
+			return -1;
+		}
+		n = recv(fd, &desc, sizeof(desc), MSG_PEEK);
+		if (n < 0)
+			return -1;
+	}
+}
+
+/*
+ * <infiniband/darwin.h>. As verbs_darwin_comp_close(), on the context's
+ * asynchronous descriptor: every record that names the object is dropped,
+ * the others are put back in their order. Under memory exhaustion the
+ * records not taken stay at the head and are left to the reader, which
+ * skips those of an object no longer alive.
+ */
+unsigned int verbs_darwin_async_close(struct ibv_context *context,
+				      uint64_t element,
+				      unsigned int (*closed)(uint64_t element))
+{
+	struct ib_uverbs_async_event_desc stack[DARWIN_DRAIN_STACK];
+	struct ib_uverbs_async_event_desc *recs = stack, *more;
+	size_t num = 0, max = DARWIN_DRAIN_STACK, i;
+	unsigned int unread = 1, dropped = 0;
+	struct darwin_fd_ent *e;
+	int err = errno;
+	ssize_t n;
+
+	if (!context)
+		return 0;
+
+	pthread_mutex_lock(&fd_lock);
+	if (closed)
+		unread = closed(element);
+	if (!unread || context->async_fd < 0)
+		goto out;
+	e = pair_find_locked(context->async_fd, DARWIN_FD_ASYNC);
+	if (!e)
+		goto out;
+
+	/* Everything on the descriptor, in order: no one else takes or puts. */
+	for (;;) {
+		if (num == max) {
+			if (recs == stack)
+				more = malloc(2 * max * sizeof(*recs));
+			else
+				more = realloc(recs, 2 * max * sizeof(*recs));
+			if (!more)
+				break;
+			if (recs == stack)
+				memcpy(more, stack, sizeof(stack));
+			recs = more;
+			max *= 2;
+		}
+		n = recv(e->fd, &recs[num], sizeof(recs[num]), MSG_DONTWAIT);
+		if (n == (ssize_t)sizeof(recs[num]))
+			num++;
+		else if (n >= 0 || errno != EINTR)
+			break;
+	}
+
+	/* The others back, in their order. */
+	for (i = 0; i != num; i++) {
+		if (recs[i].element == element &&
+		    async_names_object(recs[i].event_type)) {
+			dropped++;
+			continue;
+		}
+		(void)send_record(e->peer, &recs[i], sizeof(recs[i]));
+	}
+out:
+	pthread_mutex_unlock(&fd_lock);
+	if (recs != stack)
+		free(recs);
+	errno = err;
+	return dropped;
+}
+
 int verbs_darwin_track_cmd_fd(int fd, const struct verbs_darwin_ops *dops,
 			      uint32_t caps)
 {
@@ -633,7 +790,8 @@ static void context_owner(struct ibv_context *context,
  * attribute in the caller's own array, which execute_ioctl() passes inline
  * after the header.
  */
-static int local_alloc_async_fd(struct ib_uverbs_ioctl_hdr *hdr)
+static int local_alloc_async_fd(const struct verbs_darwin_ops *dops,
+				struct ib_uverbs_ioctl_hdr *hdr)
 {
 	struct ib_uverbs_attr *attr = NULL;
 	unsigned int i;
@@ -657,7 +815,8 @@ static int local_alloc_async_fd(struct ib_uverbs_ioctl_hdr *hdr)
 		return -1;
 	}
 
-	ret = make_event_pair(DARWIN_FD_ASYNC, NULL, &fd);
+	/* recorded with the context's provider, which its reader asks */
+	ret = make_event_pair(DARWIN_FD_ASYNC, dops, &fd);
 	if (ret) {
 		errno = ret;
 		return -1;
@@ -666,11 +825,12 @@ static int local_alloc_async_fd(struct ib_uverbs_ioctl_hdr *hdr)
 	return 0;
 }
 
-static int local_ioctl(struct ib_uverbs_ioctl_hdr *hdr)
+static int local_ioctl(const struct verbs_darwin_ops *dops,
+		       struct ib_uverbs_ioctl_hdr *hdr)
 {
 	if (hdr && hdr->object_id == UVERBS_OBJECT_ASYNC_EVENT &&
 	    hdr->method_id == UVERBS_METHOD_ASYNC_EVENT_ALLOC)
-		return local_alloc_async_fd(hdr);
+		return local_alloc_async_fd(dops, hdr);
 
 	errno = ENOTTY;
 	return -1;
@@ -753,7 +913,7 @@ int verbs_darwin_cmd_ioctl(struct ibv_context *context,
 	context_owner(context, &dops, &caps);
 	if (dops && dops->cmd_ioctl)
 		return dops->cmd_ioctl(context->cmd_fd, hdr);
-	return local_ioctl(hdr);
+	return local_ioctl(dops, hdr);
 }
 
 ssize_t verbs_darwin_cmd_write(struct ibv_context *context, const void *req,

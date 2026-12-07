@@ -1,7 +1,9 @@
 # Instructions for agents working in this repository
 
-This file is public. Instructions that concern one maintainer's machines go
-in `CLAUDE.local.md`, which git ignores.
+This file is public. See also [`AGENTS.md`](AGENTS.md) for the full project
+overview, build/test commands, installation playbook, and usage guide.
+Instructions that concern one maintainer's machines go in `CLAUDE.local.md`,
+which git ignores.
 
 ## Language
 
@@ -10,8 +12,10 @@ language of the conversation.
 
 ## What the project is
 
-RDMA over Thunderbolt/USB4 cables through rdma-core's verbs API, on Linux and
-macOS. Three parts, and the names follow them:
+A universal RDMA toolkit across operating systems and processor
+architectures: rdma-core's verbs API on every host, with a driver beneath it
+for each transport. The tree holds today RDMA over Thunderbolt/USB4 cables
+on Linux (x86-64) and macOS (arm64). Three parts, and the names follow them:
 
 - the verbs library is rdma-core's in name and role (`rdma-core/<host>/`);
   nothing of ours is called `libibverbs` on Linux, and the macOS port's
@@ -28,7 +32,7 @@ shorten `rdmany`.
 ## Structure
 
 Module first, host second. Do not add top-level directories; do not create
-empty directories (`README.md` says where future hosts and layers go).
+empty directories (`docs/building.md` says how the tree is organised).
 
 ## Build and test
 

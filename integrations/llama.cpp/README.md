@@ -99,8 +99,10 @@ would stop the server under the default.
 
 Two cables to one host. llama.cpp makes one queue pair per connection, on the
 one device it picked, so it cannot spread a peer's traffic over two devices
-itself. With `RDMANY_JOIN_DEVICES=rdmany0,rdmany1` in the environment of
-both ends, the cables of those devices are one link: whichever device of the
+itself. With `RDMANY_JOIN_DEVICES=<device>,<device>` in the environment of
+both ends (each end its own two devices, as `ibv_devices` shows them: on a
+Mac `rdma_en2,rdma_en3`, on Linux `rdmany0,rdmany1`), the cables of those
+devices are one link: whichever device of the
 join llama.cpp picks (by its GID, or `GGML_RDMA_DEV`), its queue pair runs on
 both cables. Each device keeps its own GIDs, so the designated address stays
 on the device it was written to. Without the setting each cable is a link of

@@ -14,6 +14,7 @@ S:	Maintained
 F:	*
 F:	docs/
 F:	tools/
+F:	tests/tools/
 F:	packaging/
 F:	benchmarks/
 
@@ -33,9 +34,11 @@ M:	Nicolas Baldeck (@nbald)
 S:	Maintained
 F:	rdmany/engine/
 F:	rdmany/verbs/
+F:	rdmany/cm/
 F:	rdmany/include/
 F:	tests/rdmany/engine/
 F:	tests/rdmany/verbs/
+F:	tests/rdmany/cm/
 F:	tools/diag/
 
 RDMANY LINUX SIDE (seam and kernel RDMA device)
@@ -73,6 +76,8 @@ M:	Nicolas Baldeck (@nbald)
 S:	Maintained
 F:	phy/soft/
 F:	phy/sim/
+F:	phy/uc/
+F:	tests/phy/uc/
 
 INTEGRATIONS
 M:	Nicolas Baldeck (@nbald)

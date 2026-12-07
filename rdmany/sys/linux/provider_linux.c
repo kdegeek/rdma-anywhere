@@ -22,18 +22,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 
 #include <infiniband/driver.h>
 #include <infiniband/cmd_ioctl.h>
 #include <rdma/ib_user_ioctl_cmds.h>
 
+#include "rdmany/glue.h"
 #include "rdmany_priv.h"
 #include "rdmany_sys.h"
 #include "tb_link_linux_dev.h"
 
+/* rdma-core's ibv_cmd_get_context() takes a file descriptor array (struct ibv_fd_arr *) between the command and the
+ * response in newer trees, not in older ones (Debian 13's, for one). The build tells which by a test compile against
+ * the tree's driver.h (rdma-core/linux/build-provider.sh); built some other way, the newer form is assumed. */
+#ifndef RDMANY_CMD_GET_CONTEXT_FD_ARR
+#define RDMANY_CMD_GET_CONTEXT_FD_ARR 1
+#endif
+
 _Static_assert(RDMANY_MAX_SGE <= RDMANY_TB_MAX_SGE && RDMANY_MAX_WR <= RDMANY_TB_MAX_WR &&
 	       RDMANY_MAX_INLINE <= RDMANY_TB_MAX_INLINE,
 	       "the provider promises more than the kernel module takes");
+_Static_assert(RDMANY_TB_KEY_SHIFT == RDMANY_VERBS_KEY_SHIFT && RDMANY_TB_KEY_INDEX_MAX < (1u << (32 - RDMANY_VERBS_KEY_SHIFT)),
+	       "the kernel module's key format is not the engine's");
 _Static_assert(RDMANY_SYS_ABI_MIN == RDMANY_TB_UVERBS_ABI_VERSION && RDMANY_SYS_ABI_MAX == RDMANY_TB_UVERBS_ABI_VERSION,
 	       "the interface version in rdmany_sys.h is not the kernel module's");
 
@@ -76,6 +87,13 @@ const struct rdmany_tb_alloc_ucontext_resp *rdmany_position(struct ibv_context *
 	return sys ? &sys->pos : NULL;
 }
 
+int rdmany_sys_far_end_is_here(struct ibv_context *context)
+{
+	const struct rdmany_tb_alloc_ucontext_resp *pos = rdmany_position(context);
+
+	return pos && (pos->flags & RDMANY_TB_POS_SOFT);
+}
+
 /* ---- the device and the context ----------------------------------------------------------- */
 
 /* The module gives each of its devices a parent that carries this modalias. Never a match by name. */
@@ -97,20 +115,26 @@ int rdmany_sys_context_init(struct verbs_context *vctx, struct rdmany_sys_ctx **
 		struct ib_uverbs_get_context_resp ibv_resp;
 		struct rdmany_tb_alloc_ucontext_resp drv;
 	} resp = {};
-	struct ibv_get_context cmd;
+	struct ibv_get_context cmd = {};
 	struct rdmany_sys_ctx *sys = calloc(1, sizeof(*sys));
 	int ret;
 
 	if (!sys)
 		return ENOMEM;
+#if RDMANY_CMD_GET_CONTEXT_FD_ARR
 	ret = ibv_cmd_get_context(vctx, &cmd, sizeof(cmd), NULL, &resp.ibv_resp, sizeof(resp));
+#else
+	ret = ibv_cmd_get_context(vctx, &cmd, sizeof(cmd), &resp.ibv_resp, sizeof(resp));
+#endif
 	if (ret) {
 		free(sys);
 		return ret > 0 ? ret : errno ? errno : EIO;
 	}
 	if (resp.drv.abi != RDMANY_TB_UVERBS_ABI_VERSION) {
-		verbs_err(vctx, "rdmany: the kernel module speaks interface %u, this provider %u\n",
-			  resp.drv.abi, RDMANY_TB_UVERBS_ABI_VERSION);
+		/* this interface is what this provider needs of the module: queue pairs it numbers (the indexed format
+		 * addresses a peer's slots by them), completion events, HEARD with the peer's word */
+		verbs_err(vctx, "rdmany: the kernel module speaks interface %u, this provider %u: load the module of "
+			  "this release\n", resp.drv.abi, RDMANY_TB_UVERBS_ABI_VERSION);
 		free(sys);
 		return EPROTO;
 	}
@@ -119,6 +143,13 @@ int rdmany_sys_context_init(struct verbs_context *vctx, struct rdmany_sys_ctx **
 	*peer_port = 3 - *port;
 	*out = sys;
 	return 0;
+}
+
+/* The module hands out every key in the engine's random format. */
+int rdmany_sys_keys_random(struct ibv_context *context)
+{
+	(void)context;
+	return 1;
 }
 
 void rdmany_sys_context_fini(struct rdmany_sys_ctx *sys)
@@ -157,13 +188,70 @@ int rdmany_sys_dealloc_pd(struct ibv_pd *pd)
 	return ibv_cmd_dealloc_pd(pd);
 }
 
+/* A limit in bytes as a reader takes it. */
+static void memlock_words(rlim_t v, char *buf, size_t size)
+{
+	if (v == RLIM_INFINITY)
+		snprintf(buf, size, "unlimited");
+	else if (v >= (1u << 20) && !(v & ((1u << 20) - 1)))
+		snprintf(buf, size, "%llu MiB", (unsigned long long)(v >> 20));
+	else
+		snprintf(buf, size, "%llu KiB", (unsigned long long)(v >> 10));
+}
+
+/*
+ * The kernel refused to pin a region's pages (ENOMEM). Under a finite locked-memory limit that is what an ordinary
+ * user meets first (Ubuntu gives 8 MiB): say so once per process, with the limit and the lines that raise it. The
+ * errno stays ENOMEM.
+ */
+static void memlock_say(size_t length)
+{
+	static atomic_int said;
+	struct rlimit rl;
+	char soft[32], hard[32], pinned[48] = "", line[128];
+	FILE *f;
+
+	if (getrlimit(RLIMIT_MEMLOCK, &rl) || rl.rlim_cur == RLIM_INFINITY || atomic_exchange(&said, 1))
+		return;
+	memlock_words(rl.rlim_cur, soft, sizeof(soft));
+	memlock_words(rl.rlim_max, hard, sizeof(hard));
+	/* what this process holds pinned already, where the kernel says (VmPin) */
+	if ((f = fopen("/proc/self/status", "r"))) {
+		while (fgets(line, sizeof(line), f))
+			if (!strncmp(line, "VmPin:", 6)) {
+				snprintf(pinned, sizeof(pinned), "; pinned already: %llu KiB",
+					 strtoull(line + 6, NULL, 10));
+				break;
+			}
+		fclose(f);
+	}
+	/* the login's name from the environment (no name service: the static set runs where it has none) */
+	const char *user = getenv("USER");
+	if (!user || !*user || strchr(user, ' '))
+		user = getenv("LOGNAME");
+	if (!user || !*user || strchr(user, ' '))
+		user = "<user>";
+	fprintf(stderr, "rdmany: a region of %zu bytes could not be registered: the kernel refused to pin its pages "
+		"(Cannot allocate memory), most likely for this process's locked-memory limit (RLIMIT_MEMLOCK: soft %s, "
+		"hard %s%s). Registered memory counts against it, as with any RDMA device.\n"
+		"rdmany: to raise it for good, put this line in a file of /etc/security/limits.d/ (for example "
+		"/etc/security/limits.d/rdma.conf), then log in again:\n"
+		"rdmany:     %s - memlock unlimited\n"
+		"rdmany: for one shell instead: ulimit -l unlimited (as root, or where the hard limit allows it), then start "
+		"the program from that shell. A systemd service takes LimitMEMLOCK=infinity.\n",
+		length, soft, hard, pinned, user);
+}
+
 int rdmany_sys_reg_mr(struct ibv_pd *pd, void *addr, size_t length, uint64_t hca_va, int access,
 		      struct verbs_mr *vmr)
 {
 	struct ib_uverbs_reg_mr_resp resp;
 	struct ibv_reg_mr cmd;
+	int ret = ibv_cmd_reg_mr(pd, addr, length, hca_va, access, vmr, &cmd, sizeof(cmd), &resp, sizeof(resp));
 
-	return ibv_cmd_reg_mr(pd, addr, length, hca_va, access, vmr, &cmd, sizeof(cmd), &resp, sizeof(resp));
+	if (ret == ENOMEM)
+		memlock_say(length);
+	return ret;
 }
 
 int rdmany_sys_dereg_mr(struct verbs_mr *vmr)
@@ -174,12 +262,9 @@ int rdmany_sys_dereg_mr(struct verbs_mr *vmr)
 int rdmany_sys_create_cq(struct ibv_context *context, int cqe, struct ibv_comp_channel *channel, int comp_vector,
 			 struct ibv_cq *cq)
 {
-	struct rdmany_sys_ctx *sys = rdmany_context_sys(context);
 	struct ib_uverbs_create_cq_resp resp;
 	struct ibv_create_cq cmd;
 
-	if (channel && !(sys && (sys->pos.features & RDMANY_TB_FEAT_CQ_EVENT)))
-		return EOPNOTSUPP;	/* a module from before completion events */
 	/* the kernel binds its record of the queue to the channel: an event put there names this queue */
 	return ibv_cmd_create_cq(context, cqe, channel, comp_vector, cq, &cmd, sizeof(cmd), &resp, sizeof(resp));
 }
@@ -210,6 +295,12 @@ int rdmany_sys_cq_waits_for_acks(void)
 	return 1;
 }
 
+int rdmany_sys_chooses_qpn(struct ibv_context *context)
+{
+	(void)context;
+	return 1;		/* every context's module numbers them (rdmany_sys_context_init refuses one that does not) */
+}
+
 int rdmany_sys_create_qp(struct ibv_pd *pd, struct ibv_qp *qp, struct ibv_qp_init_attr *attr, uint32_t qpn)
 {
 	struct {
@@ -221,7 +312,7 @@ int rdmany_sys_create_qp(struct ibv_pd *pd, struct ibv_qp *qp, struct ibv_qp_ini
 		struct rdmany_tb_create_qp drv;
 	} cmd = {};
 
-	cmd.drv.qpn = qpn;	/* the kernel records the number it is given */
+	cmd.drv.qpn = qpn;	/* 0: the kernel chooses, and the core's answer carries it into qp->qp_num */
 	return ibv_cmd_create_qp(pd, qp, attr, &cmd.ibv_cmd, sizeof(cmd), &resp.ibv_resp, sizeof(resp));
 }
 
@@ -242,6 +333,104 @@ int rdmany_sys_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask, s
 int rdmany_sys_destroy_qp(struct ibv_qp *qp)
 {
 	return ibv_cmd_destroy_qp(qp);
+}
+
+/* The kernel's twin of an address handle: the core checks the port and finds the source GID in its cache (an empty
+ * entry refused), the module reads the entry again and counts the handles (ibdev.c, rdmanyk_create_ah). */
+int rdmany_sys_create_ah(struct ibv_pd *pd, struct ibv_ah *ah, struct ibv_ah_attr *attr)
+{
+	struct ib_uverbs_create_ah_resp resp;
+
+	return ibv_cmd_create_ah(pd, ah, attr, &resp, sizeof(resp));
+}
+
+int rdmany_sys_destroy_ah(struct ibv_ah *ah)
+{
+	return ibv_cmd_destroy_ah(ah);
+}
+
+_Static_assert((int)RDMANY_UD_NCOUNTS == (int)RDMANY_TB_UD_NCOUNTS && (int)RDMANY_UD_TX == (int)RDMANY_TB_UD_TX &&
+	       (int)RDMANY_UD_TX_DROP == (int)RDMANY_TB_UD_TX_DROP && (int)RDMANY_UD_RX == (int)RDMANY_TB_UD_RX &&
+	       (int)RDMANY_UD_RX_DROP_NO_RECV == (int)RDMANY_TB_UD_RX_DROP_NO_RECV &&
+	       (int)RDMANY_UD_RX_DROP_QKEY == (int)RDMANY_TB_UD_RX_DROP_QKEY &&
+	       (int)RDMANY_UD_RX_DROP_NO_QP == (int)RDMANY_TB_UD_RX_DROP_NO_QP &&
+	       (int)RDMANY_UD_RX_DROP_OTHER == (int)RDMANY_TB_UD_RX_DROP_OTHER,
+	       "the glue's datagram counts are the module's, in its order");
+
+/* The module adds what grew since this context's last report to the device's counts (ibdev.c, RDMANY_TB_CMD_UD_COUNTS):
+ * the provider's own context on the device reports them, as it owns the lanes. EOPNOTSUPP or EINVAL from a system
+ * side that keeps no device counts (a Darwin seam may answer so) stops the reports quietly (provider.c,
+ * g_ud_counts_off). */
+int rdmany_sys_ud_counts(struct rdmany_sys_cable *cable, const uint64_t count[RDMANY_UD_NCOUNTS])
+{
+	struct rdmany_tb_ud_counts cmd;
+	int ret;
+
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.hdr.cmd = RDMANY_TB_CMD_UD_COUNTS;
+	memcpy(cmd.count, count, sizeof(cmd.count));
+	ret = rdmany_cmd(cable->hold, &cmd, sizeof(cmd), NULL, 0);
+	return ret < 0 ? -ret : ret;
+}
+
+int rdmany_sys_create_srq(struct ibv_pd *pd, struct ibv_srq *srq, struct ibv_srq_init_attr *attr)
+{
+	struct ib_uverbs_create_srq_resp resp;
+	struct ibv_create_srq cmd;
+
+	if (!rdmany_sys_obj_events(pd->context))
+		return EOPNOTSUPP;
+	return ibv_cmd_create_srq(pd, srq, attr, &cmd, sizeof(cmd), &resp, sizeof(resp));
+}
+
+int rdmany_sys_modify_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr, int mask)
+{
+	struct ibv_modify_srq cmd;
+
+	return ibv_cmd_modify_srq(srq, attr, mask, &cmd, sizeof(cmd));
+}
+
+int rdmany_sys_query_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr)
+{
+	struct ibv_query_srq cmd;
+
+	return ibv_cmd_query_srq(srq, attr, &cmd, sizeof(cmd));
+}
+
+/* The core refuses it while queue pairs are attached, and waits until the queue's events read were acknowledged. */
+int rdmany_sys_destroy_srq(struct ibv_srq *srq)
+{
+	return ibv_cmd_destroy_srq(srq);
+}
+
+/* The module's interface has the method (RDMANY_TB_METHOD_OBJ_EVENT). */
+int rdmany_sys_obj_events(struct ibv_context *context)
+{
+	(void)context;
+	return 1;
+}
+
+/* The module's method: it delivers the event through the object's own handler, as a card's driver would. */
+int rdmany_sys_qp_event(struct ibv_qp *qp, int event)
+{
+	DECLARE_COMMAND_BUFFER(cmdb, UVERBS_OBJECT_DEVICE, RDMANY_TB_METHOD_OBJ_EVENT, 2);
+
+	if (!rdmany_sys_obj_events(qp->context))
+		return EOPNOTSUPP;
+	fill_attr_in_obj(cmdb, RDMANY_TB_ATTR_OBJ_EVENT_QP, qp->handle);
+	fill_attr_in_uint32(cmdb, RDMANY_TB_ATTR_OBJ_EVENT_TYPE, (uint32_t)event);
+	return execute_ioctl(qp->context, cmdb);
+}
+
+int rdmany_sys_srq_event(struct ibv_srq *srq, int event)
+{
+	DECLARE_COMMAND_BUFFER(cmdb, UVERBS_OBJECT_DEVICE, RDMANY_TB_METHOD_OBJ_EVENT, 2);
+
+	if (!rdmany_sys_obj_events(srq->context))
+		return EOPNOTSUPP;
+	fill_attr_in_obj(cmdb, RDMANY_TB_ATTR_OBJ_EVENT_SRQ, srq->handle);
+	fill_attr_in_uint32(cmdb, RDMANY_TB_ATTR_OBJ_EVENT_TYPE, (uint32_t)event);
+	return execute_ioctl(srq->context, cmdb);
 }
 
 /* ---- the cable ---------------------------------------------------------------------------------- */

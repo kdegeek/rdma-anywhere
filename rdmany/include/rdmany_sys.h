@@ -26,13 +26,12 @@
 struct rdmany_backend_ops;
 
 /* The provider's own limits on a queue pair (a system may promise less, never more). */
-#define RDMANY_MAX_SGE		4
+#define RDMANY_MAX_SGE		8	/* the engine's RDMANY_MAX_IOV */
 #define RDMANY_MAX_WR		4096
 #define RDMANY_MAX_INLINE	256	/* bytes a send may carry inline (copied at the post) */
-#define RDMANY_MAX_QP_PER_PEER	7u	/* queue pairs one process connects to one peer (the engine's RDMANY_NCHAN:
-					 * part of the wire layout). Verbs has no figure for it: `max_qp` counts
-					 * objects, and the eighth fails at ready-to-receive with a message */
 #define RDMANY_MAX_MSG		16773120u	/* the engine's largest message (its RDMANY_MSG_MAX): a port never reports more */
+#define RDMANY_QPN_INDEX_BITS	16u	/* a queue pair's number: generation << this | index (the engine's
+					 * RDMANY_QPN_BITS_MAX, the module's RDMANY_TB_QPN_INDEX_BITS) */
 
 /* ---- the device and the context -------------------------------------------------------- */
 
@@ -40,8 +39,8 @@ struct rdmany_backend_ops;
  * initialise the provider's device operations). */
 extern const struct verbs_match_ent rdmany_sys_match_table[];
 #ifdef __linux__
-#define RDMANY_SYS_ABI_MIN	1	/* RDMANY_TB_UVERBS_ABI_VERSION of the kernel module rdmany_tb */
-#define RDMANY_SYS_ABI_MAX	1
+#define RDMANY_SYS_ABI_MIN	2	/* RDMANY_TB_UVERBS_ABI_VERSION of the kernel module rdmany_tb */
+#define RDMANY_SYS_ABI_MAX	2
 #else
 #define RDMANY_SYS_ABI_MIN	0
 #define RDMANY_SYS_ABI_MAX	0
@@ -61,20 +60,41 @@ void rdmany_sys_context_fini(struct rdmany_sys_ctx *sys);
 
 int rdmany_sys_query_device_ex(struct ibv_context *context, const struct ibv_query_device_ex_input *input,
 			       struct ibv_device_attr_ex *attr, size_t attr_size);
+/* 1 when the regions of this context get keys of the engine's random format (glue.h, RDMANY_VERBS_KEY_SHIFT), so that
+ * they may be exposed to a peer: always on Linux (the module's every key); 0 where a seam's keys are of another
+ * format (the device then reports no one-sided operation, and the engine never exposes a key below 2^RDMANY_VERBS_KEY_SHIFT
+ * to a peer whatever is reported). */
+int rdmany_sys_keys_random(struct ibv_context *context);
 int rdmany_sys_query_port(struct ibv_context *context, uint8_t port, struct ibv_port_attr *attr);
+/* 1 when the cable's far end is this host too (Linux: a software cable, RDMANY_TB_POS_SOFT), so that the GID table's
+ * entry 0, the host's own and the same on every device of the host, names the far end as well as this device and
+ * cannot tell this device's own address (rdmany_gid_is_own); 0 elsewhere (the Darwin seam: no software cable). A real
+ * cable between two ports of one host is not told apart: a known limit. */
+#ifdef __linux__
+int rdmany_sys_far_end_is_here(struct ibv_context *context);
+#else
+static inline int rdmany_sys_far_end_is_here(struct ibv_context *context)
+{
+	(void)context;
+	return 0;
+}
+#endif
 
 /* ---- objects ---------------------------------------------------------------------------- */
 
 /* Each makes the system's record of an object the glue has allocated, and fills the public structure's
- * handle and numbers; each returns 0 or an errno. A region's keys are the system's choice (unique on the
- * device, below 16,384: the engine's twin takes the same key). A queue pair's number is the glue's. */
+ * handle and numbers; each returns 0 or an errno. A region's keys are the system's choice, in the engine's format
+ * (rdmany/glue.h, RDMANY_VERBS_KEY_SHIFT: an index unique on the device, below 16,384, and random bits drawn anew at each
+ * registration, never a counter; the engine's twin takes the same key). A key that is an index alone (a seam whose
+ * keys do not follow this format, rdmany_sys_keys_random) works for local use only. A queue pair's number is the
+ * glue's where the system does not choose it (rdmany_sys_chooses_qpn). */
 int rdmany_sys_alloc_pd(struct ibv_context *context, struct ibv_pd *pd);
 int rdmany_sys_dealloc_pd(struct ibv_pd *pd);
 int rdmany_sys_reg_mr(struct ibv_pd *pd, void *addr, size_t length, uint64_t hca_va, int access,
 		      struct verbs_mr *vmr);
 int rdmany_sys_dereg_mr(struct verbs_mr *vmr);
 /* `channel` (or NULL) is the completion channel the application wants the queue's events on: EOPNOTSUPP if
- * this system cannot raise events (Linux: a module without RDMANY_TB_FEAT_CQ_EVENT). */
+ * this system cannot raise events (Linux always can: the module's interface has the method). */
 int rdmany_sys_create_cq(struct ibv_context *context, int cqe, struct ibv_comp_channel *channel, int comp_vector,
 			 struct ibv_cq *cq);
 int rdmany_sys_destroy_cq(struct ibv_cq *cq);
@@ -88,11 +108,46 @@ int rdmany_sys_cq_event(struct ibv_cq *cq);
  * after rdmany_sys_destroy_cq has returned and before it frees the queue, until the library's count of
  * acknowledgements (comp_events_completed) reaches its own count of events read. A constant. */
 int rdmany_sys_cq_waits_for_acks(void);
+/* qpn: the glue's number for the queue pair, or 0 where the system chooses (rdmany_sys_chooses_qpn): it then fills
+ * qp->qp_num with its own. */
 int rdmany_sys_create_qp(struct ibv_pd *pd, struct ibv_qp *qp, struct ibv_qp_init_attr *attr, uint32_t qpn);
+/* 1 if the system numbers the context's queue pairs itself, generation << RDMANY_QPN_INDEX_BITS | index, unique on
+ * the device (Linux: always, the module's interface 2 does); 0 if
+ * the glue does, per device in this process (the Darwin seam, until it numbers them). */
+#ifdef __linux__
+int rdmany_sys_chooses_qpn(struct ibv_context *context);
+#else
+static inline int rdmany_sys_chooses_qpn(struct ibv_context *context)
+{
+	(void)context;
+	return 0;
+}
+#endif
 /* the transition is checked here, as the kernel's core defines it, before the engine sees it */
 int rdmany_sys_modify_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask);
 int rdmany_sys_query_qp(struct ibv_qp *qp, struct ibv_qp_attr *attr, int mask, struct ibv_qp_init_attr *init);
 int rdmany_sys_destroy_qp(struct ibv_qp *qp);
+/* An address handle's record, for an address the glue has resolved: the system checks the port (1) and, with a GRH,
+ * that the source GID's entry exists and is not empty (EINVAL), counts the handles against the device's max_ah
+ * (ENOMEM), and fills the handle (Linux: the kernel's twin and its handle). Nothing of the cable is touched. */
+int rdmany_sys_create_ah(struct ibv_pd *pd, struct ibv_ah *ah, struct ibv_ah_attr *attr);
+int rdmany_sys_destroy_ah(struct ibv_ah *ah);
+/* Shared receive queues: the system's record (handle; the limit, armed by modify, as query reports it). Basic queues
+ * only; a resize is refused. The record's destruction is refused (EBUSY) while queue pairs are attached. */
+int rdmany_sys_create_srq(struct ibv_pd *pd, struct ibv_srq *srq, struct ibv_srq_init_attr *attr);
+int rdmany_sys_modify_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr, int mask);
+int rdmany_sys_query_srq(struct ibv_srq *srq, struct ibv_srq_attr *attr);
+int rdmany_sys_destroy_srq(struct ibv_srq *srq);
+/* Asynchronous events of a queue pair or a shared receive queue, on the context's asynchronous descriptor, where
+ * ibv_get_async_event() returns them with the object's address (an enum ibv_event_type). Called by the glue under the
+ * object's context's lock, never under the engine's; the system checks what it may say: a queue pair's events only
+ * while its record says the error state (LAST_WQE_REACHED for one with a shared receive queue, and one affiliated
+ * error, each once per entry into it), SRQ_LIMIT_REACHED only while the limit is armed (which disarms it). 0 or an
+ * errno. rdmany_sys_obj_events: 1 if this system raises such events (Linux: always, the module's interface has the
+ * method); the glue offers shared receive queues only then. */
+int rdmany_sys_qp_event(struct ibv_qp *qp, int event);
+int rdmany_sys_srq_event(struct ibv_srq *srq, int event);
+int rdmany_sys_obj_events(struct ibv_context *context);
 
 /* ---- the cable --------------------------------------------------------------------------- */
 
@@ -133,6 +188,26 @@ const struct rdmany_backend_ops *rdmany_sys_backend(const struct rdmany_sys_cabl
 const struct rdmany_backend_ops *rdmany_sys_route_backend(void);
 /* 0, or an errno: the route is then not taken and the queue pair that asked for it fails. */
 int rdmany_sys_route_cables(struct rdmany_sys_cable *const *cables, int n);
+
+/* ---- datagram counts ------------------------------------------------------------------------ */
+
+/* A device's datagram counts, as the glue reports them (the engine's design notes, section 24): absolute, never decreasing,
+ * in this order. */
+enum {
+	RDMANY_UD_TX,                   /* handed to the link, or delivered inside the process */
+	RDMANY_UD_TX_DROP,              /* not sent: longer than the MTU, toward a peer gone or never there */
+	RDMANY_UD_RX,                   /* delivered into a posted receive */
+	RDMANY_UD_RX_DROP_NO_RECV,      /* no receive posted */
+	RDMANY_UD_RX_DROP_QKEY,         /* another QKey */
+	RDMANY_UD_RX_DROP_NO_QP,        /* a queue pair number the process does not have */
+	RDMANY_UD_RX_DROP_OTHER,        /* a queue pair not ready to receive, a receive too short */
+	RDMANY_UD_NCOUNTS
+};
+/* The counts of the device the cable is a position of, for the system to show (Linux: the module's hw_counters and
+ * qkey_viol_cntr). Called from a link's helper thread, at most every 100 ms and only when they changed, and at the
+ * cable's last use. 0, or an errno: EOPNOTSUPP (or EINVAL) where the system has no place for them, after which the
+ * glue does not ask again. */
+int rdmany_sys_ud_counts(struct rdmany_sys_cable *cable, const uint64_t count[RDMANY_UD_NCOUNTS]);
 
 /* ---- the end of a process whose link is lost ------------------------------------------------ */
 

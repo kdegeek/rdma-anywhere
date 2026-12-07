@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB -->
-<!-- rdmany_tb 0.4.2. The three "rdmany_tb" properties of interface 4 are at their published defaults: trust
-     ceiling 0 (kernel-mediated mode only), router access off, the registration bound's default (MiB per lane).
+<!-- rdmany_tb 0.2.0: CFBundleShortVersionString is the release, the version people read; CFBundleVersion is the
+     version the system compares when it loads or replaces the bundle (OSKext reads only that one), and it only
+     ever increases, so that installing over any earlier build is never a downgrade. The three "rdmany_tb" properties of interface 4 are at their published defaults: trust
+     ceiling 2 (ring mode for any local user who may claim: performance first; the hardened form is ceiling 0 with
+     rdmany_tb Group set, README "Choosing the defaults"), router access off, the registration bound's default (MiB per lane).
+     "rdmany_tb Refuse Untested System" is absent: a service attaches on every system, and on one the extension was
+     not tested on it logs a line asking for a report (README, Scope); true there, it does not attach on such a system.
      A builder whose machines need other values gives build.sh another property list (INFO_PLIST). -->
 <plist version="1.0">
 <dict>
@@ -19,9 +24,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.4.2</string>
+	<string>0.2.0</string>
 	<key>CFBundleVersion</key>
-	<string>0.4.2</string>
+	<string>0.4.5</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -47,7 +52,7 @@
 			<key>rdmany_tb Channel</key>
 			<integer>0</integer>
 			<key>rdmany_tb Trust Ceiling</key>
-			<integer>0</integer>
+			<integer>2</integer>
 			<key>rdmany_tb Router Access</key>
 			<false/>
 			<key>rdmany_tb Registration Limit MiB</key>
@@ -70,7 +75,7 @@
 			<key>rdmany_tb Channel</key>
 			<integer>1</integer>
 			<key>rdmany_tb Trust Ceiling</key>
-			<integer>0</integer>
+			<integer>2</integer>
 			<key>rdmany_tb Router Access</key>
 			<false/>
 			<key>rdmany_tb Registration Limit MiB</key>
@@ -81,6 +86,8 @@
 	<dict>
 		<key>com.apple.iokit.IOThunderboltFamily</key>
 		<string>9.3.3</string>
+		<key>com.apple.kpi.bsd</key>
+		<string>20.0</string>
 		<key>com.apple.kpi.iokit</key>
 		<string>20.0</string>
 		<key>com.apple.kpi.libkern</key>

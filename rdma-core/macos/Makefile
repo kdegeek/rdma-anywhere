@@ -245,7 +245,7 @@ PC_LIBS = -L$${libdir} -l$(patsubst lib%,%,$(LIBNAME)) -Wl,-rpath,$${libdir}
 PATCHES = $(sort $(wildcard patches/*.patch))
 
 # $(PC) is phony so that each make install writes it from its own PREFIX.
-.PHONY: all lib testlib examples tests check install $(PC) print-changed \
+.PHONY: all lib testlib examples tests check install not-testing $(PC) print-changed \
 	clean
 .DELETE_ON_ERROR:
 # Keep the objects that pattern rules make on the way (the tests' objects).
@@ -345,9 +345,20 @@ check: $(TESTS) $(CHECK_EXAMPLES)
 	@echo "== build/tests/ibv_devinfo -v"; build/tests/ibv_devinfo -v
 	@echo "check: passed"
 
+# A library linked with the engine's testing build (RDMANY_TESTING: test switches a plain build never reads) is never
+# installed: its strings hold a name only that build's code reads (RDMANY_TEST_KEEP_FREED, rdmany/engine/transport.c),
+# and the install stops with a line. NOT_TESTING_LIB names another file to judge (check-macos.sh step 12's must-fail).
+# The target not-testing judges that file alone and builds nothing.
+NOT_TESTING_LIB = $(LIB)
+not-testing-check = @if LC_ALL=C grep -aq RDMANY_TEST_KEEP_FREED "$(1)"; then \
+	echo "install: $(1) is a testing build (RDMANY_TESTING): never installed" >&2; exit 1; fi
+not-testing:
+	$(call not-testing-check,$(NOT_TESTING_LIB))
+
 # install(1) puts a new file in place of the old one, never writes over it:
 # macOS kills a signed program whose file changed under it.
 install: lib examples $(PC)
+	$(call not-testing-check,$(LIB))
 	$(INSTALL) -d -m 755 $(addprefix $(DESTDIR),$(INST_DIRS))
 	$(INSTALL) -m 755 $(LIB) $(DESTDIR)$(INST_LIBDIR)/
 	ln -sf $(notdir $(LIB)) $(DESTDIR)$(INST_LIBDIR)/$(notdir $(LIB_LINK))

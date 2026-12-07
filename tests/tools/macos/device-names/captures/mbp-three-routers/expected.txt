@@ -1,0 +1,6 @@
+# receptacle interface  device      cable   own domain (changes at restart)      far domain (changes at restart)
+1            en1        rdma_en1    loop:3  C1C1C1C1-0000-4000-8000-0000000000C1 C3C3C3C3-0000-4000-8000-0000000000C3
+2            en6        rdma_en6    host    C2C2C2C2-0000-4000-8000-0000000000C2 not-shown
+3            en2        rdma_en2    loop:1  C3C3C3C3-0000-4000-8000-0000000000C3 C1C1C1C1-0000-4000-8000-0000000000C1
+# receptacle, interface and device follow the port; a Mac's domains change at each restart of that Mac (--help)
+# not-shown: the far end does not say it is a Mac; its domain may be a stable hardware identifier (--help)

@@ -3,8 +3,9 @@
  * test_objects.c - the duties of the provider `rdmany`'s system side on
  * macOS, where no kernel RDMA core exists and that side stands for one
  * (rdmany/sys/macos/provider_macos.c): it lists the devices and answers
- * the port, keeps a record and a use count for every object, bounds what a
- * process may register, checks a queue pair's transitions itself, puts
+ * the port, keeps a record and a use count for every object (address
+ * handles included), bounds what a process may register and make, checks a
+ * queue pair's transitions itself (a datagram queue pair's too), puts
  * completion events on their channels, drops a destroyed queue's unread
  * ones, and leaves the glue to wait for the acknowledgement of those read.
  * Run through rdma-core's libibverbs over the simulated cable, one process
@@ -33,7 +34,9 @@
  * with a variable that changes what it checks: RDMANY_NODE or
  * RDMANY_ROUTE_DEVICES (routing: other LIDs and peers), RDMANY_DESIGNATED
  * (it fills GIDs 1 to 3), RDMANY_RC=off,
- * RDMANY_TB_HELPER_US=0 (no helper thread: no completion events).
+ * RDMANY_TB_HELPER_US=0 (no helper thread: no completion events),
+ * RDMANY_UD=0 (no datagram queue pairs), RDMANY_PRIVILEGED_QKEY (a
+ * controlled QKey taken).
  *
  *   1  devices and port: rdmany0 and rdmany1 and their GUIDs; port 1 (state,
  *      link layer, LID, the GID table through ibv_query_gid(),
@@ -64,6 +67,15 @@
  *      queue made next; the same with another queue's event behind it,
  *      which is returned; a destruction that waits until a reading thread
  *      acknowledges, 200 ms after its read
+ *   8  datagrams: address handles (checked as rdmany_tb checks them: the
+ *      port, the source GID's entry, the destination; a use of their domain;
+ *      max_ah made on one device and the next refused, the other device not
+ *      counted); a datagram queue pair's moves (the QKey required at INIT,
+ *      changeable at RTR and RTS, no address nor access flags, the send PSN
+ *      at RTS), its QKey given back by ibv_query_qp(), a controlled QKey
+ *      refused with EPERM; then one datagram each way between the two
+ *      contexts of section 4, with its GRH, answered through
+ *      ibv_create_ah_from_wc()
  *
  * Every check ends the test at its first fault with the file, the line and
  * the values seen, except those marked soft: a fault there prints a FAIL
@@ -103,7 +115,8 @@
 
 #define DEVS		2
 #define GIDS		4		/* the port's GID table */
-#define KEY_LIMIT	16384		/* a region's keys are below this (rdmany_sys.h) */
+#define KEY_SHIFT	18		/* a region's key: index << KEY_SHIFT | a random tag (rdmany_sys.h, RDMANY_VERBS_KEY_SHIFT) */
+#define KEY_LIMIT	16384		/* its index is below this */
 #define REG_TRIES	65536		/* registrations tried before the keys must have run out */
 #define MSG		4096
 #define SIDE_BUF	(2 * MSG + 1)	/* a send half, a receive half, a guard byte */
@@ -180,6 +193,8 @@ static const char *err_name(int e)
 		return "ENODEV";
 	case EBADF:
 		return "EBADF";
+	case EPERM:
+		return "EPERM";
 	}
 	buf = other[turn++ % N_OF(other)];
 	snprintf(buf, sizeof(other[0]), "errno %d", e);
@@ -243,7 +258,7 @@ static const char *state_name(int s)
 
 static const char *type_name(enum ibv_qp_type t)
 {
-	return t == IBV_QPT_RC ? "RC" : t == IBV_QPT_UC ? "UC" : "?";
+	return t == IBV_QPT_RC ? "RC" : t == IBV_QPT_UC ? "UC" : t == IBV_QPT_UD ? "UD" : "?";
 }
 
 static const struct {
@@ -690,10 +705,13 @@ static void section_objects(void)
 	OK("beyond them, EINVAL each: %d send or receive work requests, %d send or receive scatter entries, %u "
 	   "inline bytes", d->attr.max_qp_wr + 1, d->attr.max_sge + 1, inl + 1);
 	cap = small_cap;
-	CHECK_REFUSED(make_qp(pd_qp, cq, cq, IBV_QPT_UD, &cap), EOPNOTSUPP);
+	qp = make_qp(pd_qp, cq, cq, IBV_QPT_UD, &cap);
+	CHECK(qp);
+	CHECK_EQ(qp->qp_type, IBV_QPT_UD);
+	CHECK_RC(ibv_destroy_qp(qp));
 	cap = small_cap;
 	CHECK_REFUSED(make_qp(pd_qp, cq, cq, IBV_QPT_RAW_PACKET, &cap), EOPNOTSUPP);
-	OK("queue pairs of type UD and RAW_PACKET: EOPNOTSUPP");
+	OK("a queue pair of type UD is made (section 8 has the rest); RAW_PACKET: EOPNOTSUPP");
 	other = ibv_create_cq(g_dev[1].ctx, 4, NULL, NULL, 0);
 	CHECK(other);
 	cap = small_cap;
@@ -711,11 +729,13 @@ static void section_objects(void)
 static void key_ok(const struct ibv_mr *m, const struct ibv_pd *pd, const void *addr, size_t len,
 		   unsigned char *seen)
 {
-	judge(m->lkey != 0 && m->lkey < KEY_LIMIT, 0, __FILE__, __LINE__, "key %u: not in 1..%d", m->lkey,
+	uint32_t idx = m->lkey >> KEY_SHIFT;
+
+	judge(idx != 0 && idx < KEY_LIMIT, 0, __FILE__, __LINE__, "key 0x%x: its index %u is not in 1..%d", m->lkey, idx,
 	      KEY_LIMIT - 1);
 	judge(m->rkey == m->lkey, 0, __FILE__, __LINE__, "lkey %u and rkey %u differ", m->lkey, m->rkey);
-	judge(!seen[m->lkey], 0, __FILE__, __LINE__, "key %u is held by two live regions", m->lkey);
-	seen[m->lkey] = 1;
+	judge(!seen[idx], 0, __FILE__, __LINE__, "key index %u is held by two live regions", idx);
+	seen[idx] = 1;
 	CHECK(m->pd == pd && m->context == pd->context && m->addr == addr && m->length == len);
 }
 
@@ -756,18 +776,19 @@ static void section_regions(void)
 		CHECK(few[i]);
 		key_ok(few[i], pd[i % DEVS], small, 64, seen);
 	}
-	OK("eight regions, on the two devices in turn: keys %u %u %u %u %u %u %u %u; non-zero, below %d, lkey == "
-	   "rkey, no two alike", few[0]->lkey, few[1]->lkey, few[2]->lkey, few[3]->lkey, few[4]->lkey, few[5]->lkey,
-	   few[6]->lkey, few[7]->lkey, KEY_LIMIT);
+	OK("eight regions, on the two devices in turn: keys 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x 0x%x; each an index from 1 "
+	   "to %d and a tag, lkey == rkey, no two indexes alike", few[0]->lkey, few[1]->lkey, few[2]->lkey, few[3]->lkey,
+	   few[4]->lkey, few[5]->lkey, few[6]->lkey, few[7]->lkey, KEY_LIMIT - 1);
 
 	old = few[3]->lkey;
 	CHECK_RC(ibv_dereg_mr(few[3]));
-	seen[old] = 0;
+	seen[old >> KEY_SHIFT] = 0;
 	few[3] = ibv_reg_mr(pd[1], small, 64, IBV_ACCESS_LOCAL_WRITE);
 	CHECK(few[3]);
 	key_ok(few[3], pd[1], small, 64, seen);
-	OK("key %u deregistered; the next region has key %u (%s)", old, few[3]->lkey,
-	   few[3]->lkey == old ? "the same, taken again" : "another");
+	judge(few[3]->lkey != old, 0, __FILE__, __LINE__, "key 0x%x given again whole after its deregistration", old);
+	OK("key 0x%x deregistered; the next region has key 0x%x (%s index; never the same key: its tag is drawn anew)",
+	   old, few[3]->lkey, (few[3]->lkey >> KEY_SHIFT) == (old >> KEY_SHIFT) ? "the same" : "another");
 
 	/* until the keys run out, on both devices in turn: one table for the whole process */
 	for (;;) {
@@ -1869,12 +1890,626 @@ static void section_events(void)
 	free(buf);
 }
 
+/* ---- 8. datagrams: address handles, a datagram queue pair's moves, one datagram each way ---------------------- */
+
+#define UD_QKEY		0x11111111u
+#define UD_QKEY2	0x22222222u
+#define UD_QKEY_CTL	0x80010000u	/* bit 31: a controlled QKey (QP1's well-known one) */
+#define UD_GRH		40		/* a datagram receive's first bytes: the GRH, or room for one */
+#define UD_LEN		1000
+
+static struct ibv_ah *make_ah(struct ibv_pd *pd, uint8_t port, int global, uint8_t sgid, const union ibv_gid *dgid,
+			      uint16_t dlid)
+{
+	struct ibv_ah_attr a;
+
+	memset(&a, 0, sizeof(a));
+	a.port_num = port;
+	a.dlid = dlid;
+	if (global) {
+		a.is_global = 1;
+		a.grh.sgid_index = sgid;
+		a.grh.hop_limit = T_HOP_LIMIT;
+		if (dgid)
+			a.grh.dgid = *dgid;
+	}
+	return ibv_create_ah(pd, &a);
+}
+
+/* Records, checks and counts of address handles, on rdmany0's first context (never given a peer: nothing of the
+ * cable is touched) and, for the count, on rdmany1's. */
+static void ud_handles(void)
+{
+	static const union ibv_gid zero;
+	struct dev *d = &g_dev[0], *p = &g_dev[1];
+	struct ibv_ah *ah[3], **many, *other;
+	struct ibv_pd *pd = ibv_alloc_pd(d->ctx), *pd1 = ibv_alloc_pd(p->ctx);
+	int k, made;
+
+	CHECK(pd && pd1);
+	judge(d->attr.max_ah == 16384 && p->attr.max_ah == 16384, 0, __FILE__, __LINE__,
+	      "max_ah %d and %d, wanted 16384 (rdmany_tb's RDMANY_TB_MAX_AH)", d->attr.max_ah, p->attr.max_ah);
+	ah[0] = make_ah(pd, 1, 0, 0, NULL, p->lid);
+	ah[1] = make_ah(pd, 1, 1, 0, &p->gid[0], p->lid);
+	ah[2] = make_ah(pd, 1, 1, 1, &p->gid[1], p->lid);
+	for (k = 0; k < 3; k++) {
+		CHECK(ah[k]);
+		CHECK(ah[k]->pd == pd && ah[k]->context == d->ctx);
+	}
+	judge(ah[0]->handle != ah[1]->handle && ah[1]->handle != ah[2]->handle && ah[0]->handle != ah[2]->handle, 0,
+	      __FILE__, __LINE__, "address handles share a handle: %u %u %u", ah[0]->handle, ah[1]->handle, ah[2]->handle);
+	OK("address handles: a LID (%u), GID 0 and GID 1 toward rdmany1's; handles %u %u %u", p->lid, ah[0]->handle,
+	   ah[1]->handle, ah[2]->handle);
+	CHECK_REFUSED(make_ah(pd, 2, 0, 0, NULL, p->lid), EINVAL);
+	CHECK_REFUSED(make_ah(pd, 0, 0, 0, NULL, p->lid), EINVAL);
+	CHECK_REFUSED(make_ah(pd, 1, 1, 3, &p->gid[0], p->lid), EINVAL);
+	CHECK_REFUSED(make_ah(pd, 1, 1, GIDS + 5, &p->gid[0], p->lid), EINVAL);
+	CHECK_REFUSED(make_ah(pd, 1, 1, 0, &zero, p->lid), EINVAL);
+	OK("refused with EINVAL: port 2, port 0, source GID 3 (an empty entry), source GID %d (beyond the table), the "
+	   "zero GID as destination", GIDS + 5);
+	CHECK_ERR(ibv_dealloc_pd(pd), EBUSY);
+	for (k = 0; k < 3; k++)
+		CHECK_RC(ibv_destroy_ah(ah[k]));
+	OK("a domain with address handles on it: ibv_dealloc_pd EBUSY; the handles destroyed");
+
+	/* max_ah on rdmany0, the next refused; rdmany1 counts its own */
+	many = calloc((size_t)d->attr.max_ah + 1, sizeof(*many));
+	CHECK(many);
+	for (made = 0; made <= d->attr.max_ah; made++)
+		if (!(many[made] = make_ah(pd, 1, 0, 0, NULL, p->lid)))
+			break;
+	judge(made == d->attr.max_ah && errno == ENOMEM, 0, __FILE__, __LINE__,
+	      "%d address handles made before the first refusal (%s), wanted %d and ENOMEM", made, err_name(errno),
+	      d->attr.max_ah);
+	other = make_ah(pd1, 1, 0, 0, NULL, d->lid);
+	CHECK(other);
+	CHECK_RC(ibv_destroy_ah(other));
+	CHECK_RC(ibv_destroy_ah(many[0]));
+	many[0] = make_ah(pd, 1, 0, 0, NULL, p->lid);
+	CHECK(many[0]);
+	for (k = 0; k < made; k++)
+		CHECK_RC(ibv_destroy_ah(many[k]));
+	free(many);
+	CHECK_RC(ibv_dealloc_pd(pd));
+	CHECK_RC(ibv_dealloc_pd(pd1));
+	OK("rdmany0 holds max_ah = %d address handles, the next refused with ENOMEM; rdmany1 makes one meanwhile; one "
+	   "destroyed, one more made; all destroyed, the domains go", made);
+}
+
+/* A move of a datagram queue pair: rc wanted, and on a refusal the state and the QKey kept. */
+static void ud_move(struct ibv_qp *qp, enum ibv_qp_state to, int mask, uint32_t qkey, int want, const char *what)
+{
+	struct ibv_qp_attr a, got;
+	struct ibv_qp_init_attr init;
+	enum ibv_qp_state from = qp->state;
+	uint32_t before;
+	char mtext[200];
+	int rc;
+
+	CHECK_RC(ibv_query_qp(qp, &got, M_QUERY, &init));
+	before = got.qkey;
+	memset(&a, 0, sizeof(a));
+	a.qp_state = to;
+	a.cur_qp_state = from;
+	a.pkey_index = 0;
+	a.port_num = 1;
+	a.qkey = qkey;
+	a.sq_psn = psn_of(qp);
+	a.qp_access_flags = T_ACCESS;
+	a.dest_qp_num = 0x123;
+	a.ah_attr.port_num = 1;
+	a.ah_attr.dlid = g_dev[1].lid;
+	rc = ibv_modify_qp(qp, &a, IBV_QP_STATE | mask);
+	judge(rc == want, 0, __FILE__, __LINE__, "UD QP %#x, %s to %s with %s (%s): %s, wanted %s", qp->qp_num,
+	      state_name(from), state_name(to), mask_text(IBV_QP_STATE | mask, mtext, sizeof(mtext)), what, err_name(rc),
+	      err_name(want));
+	CHECK_RC(ibv_query_qp(qp, &got, M_QUERY, &init));
+	CHECK_EQ(qp->state, rc ? from : to);
+	CHECK_EQ(got.qp_state, rc ? from : to);
+	CHECK_EQ(got.qkey, rc || !(mask & IBV_QP_QKEY) ? before : qkey);
+	CHECK_EQ(init.qp_type, IBV_QPT_UD);
+}
+
+/* A datagram queue pair's moves, on rdmany0's first context (never given a peer: no receive is posted, so nothing
+ * binds it to the cable). */
+static void ud_moves(void)
+{
+	struct ibv_context *ctx = g_dev[0].ctx;
+	struct ibv_pd *pd = ibv_alloc_pd(ctx);
+	struct ibv_cq *cq = ibv_create_cq(ctx, 16, NULL, NULL, 0);
+	struct ibv_qp_cap cap = small_cap;
+	struct ibv_qp *qp;
+
+	CHECK(pd && cq);
+	qp = make_qp(pd, cq, cq, IBV_QPT_UD, &cap);
+	CHECK(qp);
+	ud_move(qp, IBV_QPS_INIT, IBV_QP_PKEY_INDEX | IBV_QP_PORT, UD_QKEY, EINVAL, "no QKey");
+	ud_move(qp, IBV_QPS_INIT, IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY | IBV_QP_ACCESS_FLAGS, UD_QKEY, EINVAL,
+		"access flags");
+	ud_move(qp, IBV_QPS_INIT, IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY, UD_QKEY_CTL, EPERM, "a controlled QKey");
+	ud_move(qp, IBV_QPS_INIT, IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY, UD_QKEY, 0, "the three it requires");
+	ud_move(qp, IBV_QPS_INIT, IBV_QP_QKEY, UD_QKEY2, 0, "a new QKey");
+	ud_move(qp, IBV_QPS_RTR, IBV_QP_AV, UD_QKEY, EINVAL, "an address");
+	ud_move(qp, IBV_QPS_RTR, IBV_QP_DEST_QPN, UD_QKEY, EINVAL, "a destination");
+	ud_move(qp, IBV_QPS_RTR, IBV_QP_SQ_PSN, UD_QKEY, EINVAL, "a send PSN");
+	ud_move(qp, IBV_QPS_RTR, 0, UD_QKEY, 0, "nothing");
+	ud_move(qp, IBV_QPS_RTS, 0, UD_QKEY, EINVAL, "no send PSN");
+	ud_move(qp, IBV_QPS_RTS, IBV_QP_SQ_PSN | IBV_QP_QKEY, UD_QKEY, 0, "a send PSN and a QKey");
+	ud_move(qp, IBV_QPS_RTS, IBV_QP_CUR_STATE | IBV_QP_QKEY, UD_QKEY2, 0, "CUR_STATE and a QKey");
+	ud_move(qp, IBV_QPS_RTS, IBV_QP_SQ_PSN, UD_QKEY, EINVAL, "a send PSN again");
+	ud_move(qp, IBV_QPS_RTS, IBV_QP_QKEY, UD_QKEY_CTL, EPERM, "a controlled QKey");
+	ud_move(qp, IBV_QPS_ERR, 0, UD_QKEY, 0, "nothing");
+	ud_move(qp, IBV_QPS_RESET, 0, UD_QKEY, 0, "nothing");
+	OK("UD QP %#x: RESET to INIT requires PKEY_INDEX, PORT and QKEY and takes no access flags; the QKey changed at "
+	   "INIT and RTS; RTR takes no address, destination nor PSN; RTS requires SQ_PSN; a controlled QKey (%#x) "
+	   "EPERM at INIT and RTS, state and QKey kept; ERR, RESET", qp->qp_num, UD_QKEY_CTL);
+	CHECK_RC(ibv_destroy_qp(qp));
+	CHECK_RC(ibv_destroy_cq(cq));
+	CHECK_RC(ibv_dealloc_pd(pd));
+}
+
+static struct ibv_qp *ud_up(struct side *s)
+{
+	struct ibv_qp_cap cap = small_cap;
+	struct ibv_qp *qp = make_qp(s->pd, s->cq, s->cq, IBV_QPT_UD, &cap);
+	struct ibv_qp_attr a;
+
+	CHECK(qp);
+	memset(&a, 0, sizeof(a));
+	a.qp_state = IBV_QPS_INIT;
+	a.port_num = 1;
+	a.qkey = UD_QKEY;
+	CHECK_RC(ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY));
+	a.qp_state = IBV_QPS_RTR;
+	CHECK_RC(ibv_modify_qp(qp, &a, IBV_QP_STATE));
+	a.qp_state = IBV_QPS_RTS;
+	a.sq_psn = psn_of(qp);
+	CHECK_RC(ibv_modify_qp(qp, &a, IBV_QP_STATE | IBV_QP_SQ_PSN));
+	return qp;
+}
+
+/* One datagram of UD_LEN bytes from s's queue pair to r's, through ah; r's receive is its buffer's second half. */
+static void ud_one(struct side *s, struct ibv_qp *sq, struct side *r, struct ibv_qp *rq, struct ibv_ah *ah,
+		   unsigned int seq, struct ibv_wc *rwc)
+{
+	unsigned char *src = s->buf, *dst = r->buf + MSG;
+	struct ibv_sge ssge = { .addr = (uintptr_t)src, .length = UD_LEN, .lkey = s->mr->lkey };
+	struct ibv_sge rsge = { .addr = (uintptr_t)dst, .length = UD_GRH + UD_LEN, .lkey = r->mr->lkey };
+	struct ibv_send_wr swr = {
+		.wr_id = 3000 + seq,
+		.sg_list = &ssge,
+		.num_sge = 1,
+		.opcode = IBV_WR_SEND,
+		.send_flags = IBV_SEND_SIGNALED,
+	};
+	struct ibv_recv_wr rwr = { .wr_id = 4000 + seq, .sg_list = &rsge, .num_sge = 1 };
+	struct ibv_send_wr *sbad = NULL;
+	struct ibv_recv_wr *rbad = NULL;
+	struct ibv_wc swc;
+	size_t bad;
+
+	swr.wr.ud.ah = ah;
+	swr.wr.ud.remote_qpn = rq->qp_num;
+	swr.wr.ud.remote_qkey = UD_QKEY;
+	pattern_fill(src, UD_LEN, seq);
+	memset(dst, POISON, UD_GRH + UD_LEN + 1);
+	CHECK_RC(ibv_post_recv(rq, &rwr, &rbad));
+	CHECK_RC(ibv_post_send(sq, &swr, &sbad));
+	wait_both(s->cq, &swc, r->cq, rwc);
+	judge(swc.status == IBV_WC_SUCCESS, 0, __FILE__, __LINE__, "datagram send: %s", ibv_wc_status_str(swc.status));
+	CHECK_EQ(swc.wr_id, 3000 + seq);
+	CHECK_EQ(swc.qp_num, sq->qp_num);
+	judge(rwc->status == IBV_WC_SUCCESS, 0, __FILE__, __LINE__, "datagram receive: %s",
+	      ibv_wc_status_str(rwc->status));
+	CHECK_EQ(rwc->opcode, IBV_WC_RECV);
+	CHECK_EQ(rwc->wr_id, 4000 + seq);
+	CHECK_EQ(rwc->qp_num, rq->qp_num);
+	CHECK_EQ(rwc->src_qp, sq->qp_num);
+	CHECK_EQ(rwc->slid, s->dev->lid);	/* the far end as the link knows it: its port plus one, its LID here */
+	CHECK_EQ(rwc->byte_len, UD_GRH + UD_LEN);
+	CHECK(rwc->wc_flags & IBV_WC_GRH);
+	bad = pattern_bad(dst + UD_GRH, UD_LEN, seq);
+	judge(!bad, 0, __FILE__, __LINE__, "datagram byte %zu is not the pattern's", bad ? bad - 1 : 0);
+	CHECK_EQ(dst[UD_GRH + UD_LEN], POISON);
+}
+
+/* One datagram each way between the contexts of section 4 (they have their peer): rdmany0 sends by GID, rdmany1
+ * answers through a handle made from the completion and the GRH it received. */
+static void ud_exchange(struct side *s)
+{
+	struct ibv_qp *a = ud_up(&s[0]), *b = ud_up(&s[1]);
+	struct ibv_ah *to_b = make_ah(s[0].pd, 1, 1, 0, &s[1].dev->gid[0], s[1].dev->lid), *back;
+	struct ibv_wc wc;
+
+	CHECK(to_b);
+	ud_one(&s[0], a, &s[1], b, to_b, 1, &wc);
+	back = ibv_create_ah_from_wc(s[1].pd, &wc, (struct ibv_grh *)(void *)(s[1].buf + MSG), 1);
+	judge(back != NULL, 0, __FILE__, __LINE__, "ibv_create_ah_from_wc: %s", err_name(errno));
+	ud_one(&s[1], b, &s[0], a, back, 2, &wc);
+	for (int i = 0; i < DEVS; i++)
+		CHECK_EQ(ibv_poll_cq(s[i].cq, 1, &wc), 0);
+	OK("UD: %d bytes from %s to %s by GID, %d back through ibv_create_ah_from_wc; GRH flagged, source QP right, "
+	   "every byte checked (QPs %#x, %#x)", UD_LEN, s[0].dev->name, s[1].dev->name, UD_LEN, a->qp_num, b->qp_num);
+	CHECK_RC(ibv_destroy_ah(back));
+	CHECK_RC(ibv_destroy_ah(to_b));
+	CHECK_RC(ibv_destroy_qp(a));
+	CHECK_RC(ibv_destroy_qp(b));
+}
+
+static void section_datagrams(struct side *s)
+{
+	printf("# 8. datagrams\n");
+	ud_handles();
+	ud_moves();
+	ud_exchange(s);
+}
+
+/* ---- 9. shared receive queues, and the asynchronous events of queue pairs and queues ------------------------- */
+
+/* The next asynchronous event of ctx within timeout_ms: 1 with *ev (to be acknowledged), or 0. */
+static int next_async(struct ibv_context *ctx, int timeout_ms, struct ibv_async_event *ev)
+{
+	if (fd_readable(ctx->async_fd, timeout_ms) != 1)
+		return 0;
+	CHECK_RC(ibv_get_async_event(ctx, ev));
+	return 1;
+}
+
+/* The next asynchronous event of ctx is `type` naming qp (or srq), within WAIT_MS; acknowledged. */
+static void expect_async(struct ibv_context *ctx, enum ibv_event_type type, struct ibv_qp *qp, struct ibv_srq *srq)
+{
+	struct ibv_async_event ev;
+
+	memset(&ev, 0, sizeof(ev));
+	judge(next_async(ctx, WAIT_MS, &ev), 0, __FILE__, __LINE__, "no asynchronous event %s within %d ms",
+	      ibv_event_type_str(type), WAIT_MS);
+	judge(ev.event_type == type && (qp ? ev.element.qp == qp : ev.element.srq == srq), 0, __FILE__, __LINE__,
+	      "asynchronous event %s naming %p, wanted %s naming %p", ibv_event_type_str(ev.event_type),
+	      qp ? (void *)ev.element.qp : (void *)ev.element.srq, ibv_event_type_str(type), qp ? (void *)qp : (void *)srq);
+	ibv_ack_async_event(&ev);
+}
+
+/* No asynchronous event of ctx within 50 ms. */
+static void expect_no_async(struct ibv_context *ctx)
+{
+	judge(fd_readable(ctx->async_fd, 50) == 0, 0, __FILE__, __LINE__, "an asynchronous event that should not be");
+}
+
+static struct ibv_srq *make_srq(struct ibv_pd *pd, uint32_t max_wr, uint32_t max_sge)
+{
+	struct ibv_srq_init_attr ia;
+
+	memset(&ia, 0, sizeof(ia));
+	ia.attr.max_wr = max_wr;
+	ia.attr.max_sge = max_sge;
+	return ibv_create_srq(pd, &ia);
+}
+
+static struct ibv_qp *make_srq_qp(struct ibv_pd *pd, struct ibv_cq *cq, struct ibv_srq *srq, enum ibv_qp_type type,
+				  void *qp_context)
+{
+	struct ibv_qp_init_attr init = {
+		.qp_context = qp_context,
+		.send_cq = cq,
+		.recv_cq = cq,
+		.srq = srq,
+		.cap = { .max_send_wr = 8, .max_recv_wr = 8, .max_send_sge = 1, .max_recv_sge = 1, .max_inline_data = 64 },
+		.qp_type = type,
+	};
+	struct ibv_qp *qp = ibv_create_qp(pd, &init);
+
+	if (qp)
+		judge(init.cap.max_recv_wr == 0 && init.cap.max_recv_sge == 0, 0, __FILE__, __LINE__,
+		      "a queue pair of a shared receive queue was given %u receives of %u entries", init.cap.max_recv_wr,
+		      init.cap.max_recv_sge);
+	return qp;
+}
+
+static int post_srq(struct ibv_srq *srq, struct ibv_mr *mr, unsigned char *at, uint32_t len, uint32_t lkey, int nsge,
+		    uint64_t wr_id, struct ibv_recv_wr **bad)
+{
+	struct ibv_sge sge[2] = { { .addr = (uintptr_t)at, .length = len, .lkey = lkey },
+				  { .addr = (uintptr_t)at, .length = len, .lkey = lkey } };
+	struct ibv_recv_wr wr = { .wr_id = wr_id, .sg_list = sge, .num_sge = nsge };
+
+	(void)mr;
+	*bad = NULL;
+	return ibv_post_srq_recv(srq, &wr, bad);
+}
+
+/* 9's reading thread: it reads one asynchronous event, says so, and acknowledges it 200 ms later. */
+struct async_acker {
+	struct ibv_context *ctx;
+	struct ibv_qp *want;
+	pthread_mutex_t lock;
+	pthread_cond_t cond;
+	int read;		/* 1: the event read; -1: not the event wanted. lock */
+	int64_t acked_at;	/* now_ms() just before the acknowledgement (atomic) */
+};
+
+static void *async_acker_main(void *arg)
+{
+	struct timespec pause_ts = { 0, 200 * 1000 * 1000 };
+	struct async_acker *k = arg;
+	struct ibv_async_event ev;
+	int ok;
+
+	ok = !ibv_get_async_event(k->ctx, &ev) && ev.event_type == IBV_EVENT_QP_LAST_WQE_REACHED &&
+	     ev.element.qp == k->want;
+	pthread_mutex_lock(&k->lock);
+	k->read = ok ? 1 : -1;
+	pthread_cond_signal(&k->cond);
+	pthread_mutex_unlock(&k->lock);
+	if (!ok)
+		return NULL;
+	nanosleep(&pause_ts, NULL);
+	__atomic_store_n(&k->acked_at, now_ms(), __ATOMIC_RELEASE);
+	ibv_ack_async_event(&ev);
+	return NULL;
+}
+
+/* Records, refusals and events on rdmany0's first context, never given a peer (no engine: the glue keeps an SRQ's
+ * receives until a twin exists, and raises LAST_WQE_REACHED itself at an application's move to ERR). */
+static void srq_records(void)
+{
+	struct dev *d = &g_dev[0];
+	struct ibv_context *ctx = d->ctx;
+	struct ibv_pd *pd = ibv_alloc_pd(ctx), *pd1 = ibv_alloc_pd(g_dev[1].ctx);
+	struct ibv_cq *cq = ibv_create_cq(ctx, 16, NULL, NULL, 0);
+	unsigned char *buf = calloc(1, 4096);
+	struct ibv_mr *mr = ibv_reg_mr(pd, buf, 4096, IBV_ACCESS_LOCAL_WRITE);
+	struct ibv_srq *srq, *srq2, *other, **many;
+	struct ibv_recv_wr *bad;
+	struct ibv_srq_attr sa;
+	struct ibv_qp_init_attr qi;
+	struct ibv_qp_attr qa;
+	struct ibv_qp *qp, *plain;
+	struct async_acker k;
+	pthread_t thread;
+	int64_t t0, t1;
+	int i, made;
+
+	CHECK(pd && pd1 && cq && buf && mr);
+	judge(d->attr.max_srq == 1024 && d->attr.max_srq_wr == 4096 && d->attr.max_srq_sge == 8, 0, __FILE__, __LINE__,
+	      "max_srq %d, max_srq_wr %d, max_srq_sge %d: wanted 1024, 4096 and 8 (rdmany_tb's)", d->attr.max_srq,
+	      d->attr.max_srq_wr, d->attr.max_srq_sge);
+	srq = make_srq(pd, 16, 0);
+	CHECK(srq);
+	CHECK(srq->context == ctx && srq->pd == pd);
+	memset(&sa, 0xa5, sizeof(sa));
+	CHECK_RC(ibv_query_srq(srq, &sa));
+	CHECK(sa.max_wr == 16 && sa.max_sge == 1 && sa.srq_limit == 0);
+	sa.srq_limit = 4;
+	CHECK_RC(ibv_modify_srq(srq, &sa, IBV_SRQ_LIMIT));
+	sa.srq_limit = 17;
+	CHECK_ERR(ibv_modify_srq(srq, &sa, IBV_SRQ_LIMIT), EINVAL);
+	sa.max_wr = 32;
+	CHECK_ERR(ibv_modify_srq(srq, &sa, IBV_SRQ_MAX_WR), EINVAL);
+	CHECK_ERR(ibv_modify_srq(srq, &sa, 4), EOPNOTSUPP);
+	memset(&sa, 0xa5, sizeof(sa));
+	CHECK_RC(ibv_query_srq(srq, &sa));
+	CHECK(sa.max_wr == 16 && sa.max_sge == 1 && sa.srq_limit == 4);
+	OK("a shared receive queue of 16 receives (one entry granted for none asked); limit 4 armed and read back; a "
+	   "limit of 17 and a resize refused with EINVAL, an unknown attribute with EOPNOTSUPP, nothing changed");
+	CHECK_REFUSED(make_srq(pd, 0, 1), EINVAL);
+	CHECK_REFUSED(make_srq(pd, 4097, 1), EINVAL);
+	CHECK_REFUSED(make_srq(pd, 16, 9), EINVAL);
+	CHECK_ERR(ibv_dealloc_pd(pd), EBUSY);
+	OK("refused with EINVAL: 0 and 4097 receives, 9 entries; a domain with a queue on it: EBUSY");
+
+	/* receives kept by the glue before the queue has an engine twin, each checked at the post as a card would */
+	for (i = 0; i < 16; i++)
+		CHECK_RC(post_srq(srq, mr, buf + 16 * i, 16, mr->lkey, 1, (uint64_t)i, &bad));
+	CHECK_ERR(post_srq(srq, mr, buf, 16, mr->lkey, 1, 99, &bad), ENOMEM);
+	CHECK(bad != NULL);
+	srq2 = make_srq(pd, 4, 1);
+	CHECK(srq2);
+	CHECK_ERR(post_srq(srq2, mr, buf, 16, mr->lkey ^ 1, 1, 1, &bad), EINVAL);
+	CHECK(bad != NULL);
+	CHECK_ERR(post_srq(srq2, mr, buf + 4090, 16, mr->lkey, 1, 1, &bad), EINVAL);
+	CHECK_ERR(post_srq(srq2, mr, buf, 16, mr->lkey, 2, 1, &bad), EINVAL);
+	OK("16 receives posted before an engine exists, the 17th refused with ENOMEM; a wrong key, a range past the "
+	   "region and two entries on a one-entry queue refused with EINVAL, bad_wr set");
+
+	/* queue pairs on it */
+	qp = make_srq_qp(pd, cq, srq, IBV_QPT_RC, NULL);
+	CHECK(qp);
+	CHECK(qp->srq == srq);
+	memset(&qi, 0, sizeof(qi));
+	CHECK_RC(ibv_query_qp(qp, &qa, IBV_QP_STATE, &qi));
+	CHECK(qi.srq == srq);
+	move_qp(qp, IBV_QPS_INIT);
+	CHECK_ERR(ibv_destroy_srq(srq), EBUSY);
+	{
+		struct ibv_sge sge = { .addr = (uintptr_t)buf, .length = 16, .lkey = mr->lkey };
+		struct ibv_recv_wr wr = { .wr_id = 7, .sg_list = &sge, .num_sge = 1 }, *rbad = NULL;
+
+		CHECK_ERR(ibv_post_recv(qp, &wr, &rbad), EINVAL);
+		CHECK(rbad == &wr);
+	}
+	CHECK_REFUSED(make_srq_qp(pd, cq, srq, IBV_QPT_UD, NULL), EOPNOTSUPP);
+	other = make_srq(pd1, 4, 1);
+	CHECK(other);
+	CHECK_REFUSED(make_srq_qp(pd, cq, other, IBV_QPT_RC, NULL), EINVAL);
+	OK("an RC queue pair on the queue (its receive sizes 0, ibv_query_qp names the queue); the queue's destruction "
+	   "EBUSY meanwhile; ibv_post_recv on that queue pair EINVAL; a UD queue pair on a queue EOPNOTSUPP; another "
+	   "context's queue EINVAL");
+
+	/* LAST_WQE_REACHED at the application's move to ERR, once per entry, on this context's descriptor only */
+	move_qp(qp, IBV_QPS_ERR);
+	expect_async(ctx, IBV_EVENT_QP_LAST_WQE_REACHED, qp, NULL);
+	expect_no_async(ctx);
+	expect_no_async(g_dev[1].ctx);
+	move_qp(qp, IBV_QPS_RESET);
+	move_qp(qp, IBV_QPS_INIT);
+	move_qp(qp, IBV_QPS_ERR);
+	expect_async(ctx, IBV_EVENT_QP_LAST_WQE_REACHED, qp, NULL);
+	expect_no_async(ctx);
+	plain = make_qp(pd, cq, cq, IBV_QPT_RC, &(struct ibv_qp_cap){ 4, 4, 1, 1, 0 });
+	CHECK(plain);
+	move_qp(plain, IBV_QPS_INIT);
+	move_qp(plain, IBV_QPS_ERR);
+	expect_no_async(ctx);
+	CHECK_RC(ibv_destroy_qp(plain));
+	OK("an attached queue pair moved to ERR: one LAST_WQE_REACHED naming it, read with ibv_get_async_event and "
+	   "acknowledged, on its context only; again after RESET, INIT, ERR; none for a queue pair without a queue");
+
+	/* an event left unread when its queue pair is destroyed: taken off the descriptor, nothing waited for */
+	move_qp(qp, IBV_QPS_RESET);
+	move_qp(qp, IBV_QPS_INIT);
+	move_qp(qp, IBV_QPS_ERR);
+	CHECK(fd_readable(ctx->async_fd, WAIT_MS) == 1);
+	t0 = now_ms();
+	CHECK_RC(ibv_destroy_qp(qp));
+	t1 = now_ms();
+	judge(t1 - t0 < 1000, 0, __FILE__, __LINE__, "the destruction with an event unread took %lld ms",
+	      (long long)(t1 - t0));
+	expect_no_async(ctx);
+	qp = make_srq_qp(pd, cq, srq, IBV_QPT_UC, NULL);
+	CHECK(qp);
+	expect_no_async(ctx);
+	OK("a queue pair destroyed with its LAST_WQE_REACHED unread: destroyed at once (%lld ms), the record gone from "
+	   "the descriptor; a queue pair made next finds nothing", (long long)(t1 - t0));
+
+	/* a destruction waits until the event read is acknowledged */
+	move_qp(qp, IBV_QPS_INIT);
+	memset(&k, 0, sizeof(k));
+	k.ctx = ctx;
+	k.want = qp;
+	pthread_mutex_init(&k.lock, NULL);
+	pthread_cond_init(&k.cond, NULL);
+	CHECK(!pthread_create(&thread, NULL, async_acker_main, &k));
+	move_qp(qp, IBV_QPS_ERR);
+	pthread_mutex_lock(&k.lock);
+	while (!k.read)
+		pthread_cond_wait(&k.cond, &k.lock);
+	pthread_mutex_unlock(&k.lock);
+	CHECK_EQ(k.read, 1);
+	t0 = now_ms();
+	CHECK_RC(ibv_destroy_qp(qp));
+	t1 = now_ms();
+	CHECK(!pthread_join(thread, NULL));
+	judge(__atomic_load_n(&k.acked_at, __ATOMIC_ACQUIRE) && t1 >= __atomic_load_n(&k.acked_at, __ATOMIC_ACQUIRE) &&
+	      t1 - t0 >= 150, 0, __FILE__, __LINE__, "the destruction returned after %lld ms, the acknowledgement at "
+	      "%lld ms", (long long)(t1 - t0), (long long)(__atomic_load_n(&k.acked_at, __ATOMIC_ACQUIRE) - t0));
+	OK("a queue pair whose LAST_WQE_REACHED a thread read: its destruction waited for the acknowledgement, 200 ms "
+	   "later (%lld ms)", (long long)(t1 - t0));
+
+	/* max_srq on the device in this process */
+	many = calloc(1025, sizeof(*many));
+	CHECK(many);
+	for (made = 0; made < 1025; made++)
+		if (!(many[made] = make_srq(pd, 1, 1)))
+			break;
+	judge(made == 1024 - 2 && errno == ENOMEM, 0, __FILE__, __LINE__,
+	      "%d more queues made beside 2 before the first refusal (%s), wanted %d and ENOMEM", made, err_name(errno),
+	      1024 - 2);
+	for (i = 0; i < made; i++)
+		CHECK_RC(ibv_destroy_srq(many[i]));
+	free(many);
+	OK("max_srq = 1024 queues on rdmany0 in this process, the next refused with ENOMEM");
+
+	CHECK_RC(ibv_destroy_srq(other));
+	CHECK_RC(ibv_destroy_srq(srq2));
+	CHECK_RC(ibv_destroy_srq(srq));
+	CHECK_RC(ibv_dereg_mr(mr));
+	CHECK_RC(ibv_destroy_cq(cq));
+	CHECK_RC(ibv_dealloc_pd(pd));
+	CHECK_RC(ibv_dealloc_pd(pd1));
+	free(buf);
+	OK("the queues destroyed with receives still posted (no completion), then the domain");
+}
+
+/* A queue pair of s on srq (NULL: none), as tqp_create makes one. */
+static void tqp_create_srq(struct tqp *q, struct side *s, struct ibv_srq *srq)
+{
+	memset(q, 0, sizeof(*q));
+	q->side = s;
+	q->type = IBV_QPT_RC;
+	q->want = T_ACCESS;
+	q->qp = make_srq_qp(s->pd, s->cq, srq, IBV_QPT_RC, q);
+	CHECK(q->qp);
+}
+
+/* Traffic into a shared receive queue between the contexts of section 4 (they have their peer): rdmany1's queue
+ * feeds two RC queue pairs; three messages from rdmany0 take its receives in order, each completion naming its queue
+ * pair; the limit fires once, raised by the helper thread; an attached queue pair moved to ERR says LAST_WQE_REACHED
+ * at once. */
+static void srq_traffic(struct side *s)
+{
+	struct ibv_srq *srq = make_srq(s[1].pd, 8, 1);
+	struct ibv_srq_attr sa;
+	struct ibv_recv_wr *bad;
+	struct tqp a[2], b[2];
+	int i;
+
+	CHECK(srq);
+	for (i = 0; i < 2; i++) {
+		tqp_create(&a[i], &s[0], IBV_QPT_RC, 0);
+		tqp_create_srq(&b[i], &s[1], srq);
+		a[i].peer = &b[i];
+		b[i].peer = &a[i];
+		legal(&a[i], IBV_QPS_INIT, 0);
+		legal(&b[i], IBV_QPS_INIT, 0);
+		legal(&a[i], IBV_QPS_RTR, 0);
+		legal(&b[i], IBV_QPS_RTR, 0);
+		legal(&a[i], IBV_QPS_RTS, 0);
+		legal(&b[i], IBV_QPS_RTS, 0);
+	}
+	for (i = 0; i < 8; i++)
+		CHECK_RC(post_srq(srq, s[1].mr, s[1].buf + MSG + 64 * i, 64, s[1].mr->lkey, 1, 100 + (uint64_t)i, &bad));
+	sa.srq_limit = 6;
+	CHECK_RC(ibv_modify_srq(srq, &sa, IBV_SRQ_LIMIT));
+	for (i = 0; i < 3; i++) {
+		struct tqp *from = &a[i % 2], *to = &b[i % 2];
+		struct ibv_sge ssge = { .addr = (uintptr_t)s[0].buf, .length = 32, .lkey = s[0].mr->lkey };
+		struct ibv_send_wr swr = { .wr_id = 500 + (uint64_t)i, .sg_list = &ssge, .num_sge = 1,
+					   .opcode = IBV_WR_SEND, .send_flags = IBV_SEND_SIGNALED }, *sbad = NULL;
+		struct ibv_wc swc, rwc;
+
+		pattern_fill(s[0].buf, 32, (unsigned int)(40 + i));
+		CHECK_RC(ibv_post_send(from->qp, &swr, &sbad));
+		wait_both(s[0].cq, &swc, s[1].cq, &rwc);
+		judge(swc.status == IBV_WC_SUCCESS && rwc.status == IBV_WC_SUCCESS, 0, __FILE__, __LINE__,
+		      "message %d: send %s, receive %s", i, ibv_wc_status_str(swc.status), ibv_wc_status_str(rwc.status));
+		CHECK_EQ(rwc.opcode, IBV_WC_RECV);
+		CHECK_EQ(rwc.wr_id, 100 + i);
+		CHECK_EQ(rwc.qp_num, to->qp->qp_num);
+		CHECK_EQ(rwc.byte_len, 32);
+		judge(!pattern_bad(s[1].buf + MSG + 64 * i, 32, (unsigned int)(40 + i)), 0, __FILE__, __LINE__,
+		      "message %d: payload", i);
+	}
+	expect_async(s[1].ctx, IBV_EVENT_SRQ_LIMIT_REACHED, NULL, srq);
+	expect_no_async(s[1].ctx);
+	CHECK_RC(ibv_query_srq(srq, &sa));
+	CHECK(sa.srq_limit == 0 && sa.max_wr == 8);
+	OK("SRQ: 3 messages over two RC queue pairs into one queue of 8 receives, taken in order, each completion naming "
+	   "its queue pair; the limit 6 fired once (SRQ_LIMIT_REACHED, by the helper thread) and reads 0 after");
+	move_qp(b[0].qp, IBV_QPS_ERR);
+	expect_async(s[1].ctx, IBV_EVENT_QP_LAST_WQE_REACHED, b[0].qp, NULL);
+	expect_no_async(s[1].ctx);
+	OK("SRQ: an attached queue pair moved to ERR with its peer still there: LAST_WQE_REACHED at once, nothing for "
+	   "the other");
+	for (i = 0; i < 2; i++) {
+		tqp_destroy(&a[i]);
+		tqp_destroy(&b[i]);
+	}
+	CHECK_RC(ibv_destroy_srq(srq));
+}
+
+static void section_srq(struct side *s)
+{
+	printf("# 9. shared receive queues and asynchronous events\n");
+	srq_records();
+	srq_traffic(s);
+}
+
 /* ---- main ------------------------------------------------------------------------------------------- */
 
 static int preconditions(void)
 {
 	static const char *const unwanted[] = {
-		"RDMANY_NODE", "RDMANY_ROUTE_DEVICES", "RDMANY_DESIGNATED",
+		"RDMANY_NODE", "RDMANY_ROUTE_DEVICES", "RDMANY_DESIGNATED", "RDMANY_PRIVILEGED_QKEY",
 	};
 	const char *v = getenv("RDMANY_RC");
 
@@ -1891,6 +2526,11 @@ static int preconditions(void)
 		}
 	if (v && !strcmp(v, "off")) {
 		fprintf(stderr, "test_objects: RDMANY_RC=off refuses the RC queue pairs this test makes\n");
+		return 0;
+	}
+	v = getenv("RDMANY_UD");
+	if (v && *v && !atoi(v)) {
+		fprintf(stderr, "test_objects: RDMANY_UD=0 refuses the datagram queue pairs this test makes\n");
 		return 0;
 	}
 	v = getenv("RDMANY_TB_HELPER_US");
@@ -1936,6 +2576,8 @@ int main(void)
 	side_fini(&lone);
 
 	section_events();
+	section_datagrams(sides);
+	section_srq(sides);
 
 	for (i = 0; i < DEVS; i++) {
 		side_fini(&sides[i]);

@@ -5,18 +5,27 @@
 
 #include "linkcore.h"
 
-#define RDMANY_TB_VERSION "0.1.0"
+#define RDMANY_TB_VERSION "0.2.0"
 
 extern unsigned int rdmanyk_reg_max_mb;
 extern unsigned int rdmanyk_trust_default;
 
 /* main.c */
-u64  rdmanyk_hash(const void *data, size_t len);
-u64  rdmanyk_host_id(const u8 *fallback_uuid);	/* this host, the same on all its devices */
+u64  rdmanyk_host_id(void);	/* this host, the same on all its devices for the load: a random value (main.c, rdmanyk_ids) */
+/* a position's GID 0 and GID 1 (synthetic), and a device's node GUID (name: its Thunderbolt name, NULL on the software
+ * cable), from the load's host value (main.c, rdmanyk_ids): nothing of the domain UUIDs */
+void rdmanyk_pos_gids(const struct lcore_pos *pos, u8 gid0[16], u8 gid1[16]);
+u64  rdmanyk_pos_node_guid(const struct lcore_pos *pos, const char *name);
 void rdmanyk_kpos_init(struct lcore_pos *pos);	/* after lcore_pos_init: the slow work */
-void rdmanyk_kpos_stop(struct lcore_pos *pos);	/* before lcore_pos_destroy */
+void lcore_kpos_stop(struct lcore_pos *pos);	/* before lcore_pos_destroy */
 /* a DMA address at or above 4 GiB is handed to the controller: one line, the first time */
 void rdmanyk_dma_high_say(struct lcore_pos *pos);
+/*
+ * A Thunderbolt position's RDMA device registered under its name, by the rank of its host interface hi (a PCI
+ * function) and the adapter of its route (main.c, "RDMA device names"): reg(ctx, name) registers it under name, 0 or
+ * -ENFILE when the name is taken (as ib_register_device() answers) or another error; a fallback name says one line
+ */
+int  rdmanyk_tb_devname_place(struct device *hi, u64 route, int (*reg)(void *ctx, const char *name), void *ctx);
 /* after lcore_ctl_init: the controller's reset work */
 void lcore_kctl_init(struct lcore_ctl *ctl);
 /* the module is going: a pending reset step of the controller is dropped (never sleeps) ... */

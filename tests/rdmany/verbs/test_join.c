@@ -6,16 +6,69 @@
  *
  *   test_join      exit 0 when every check passes
  */
+#include <errno.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "rdmany_join.h"
 
 static int g_checks, g_failed;
 
-#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; fprintf(stderr, "FAIL %s:%d: %s: ", __FILE__, \
-	__LINE__, #cond); fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); } } while (0)
+/* The line formatted in b (cap bytes; n, the length it would have had, may pass cap), ended by its newline and written
+ * with one write(2) to fd, so that what other threads or processes write meanwhile lands before it or after it, never
+ * inside (a runner looks for a text on a whole line); a line longer than the buffer is cut, and ends in " [line cut]".
+ * errno kept. */
+#define FLINE_MAX 16384
+
+static void fline_put(int fd, char *b, size_t cap, size_t n)
+{
+	static const char cut[] = " [line cut]\n";
+	const char *p = b;
+	int e = errno;
+
+	if (n < cap) {
+		b[n++] = '\n';
+	} else {
+		memcpy(b + cap - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
+		n = cap;
+	}
+	while (n > 0) {
+		ssize_t w = write(fd, p, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			break;
+		p += w;
+		n -= (size_t)w;
+	}
+	errno = e;
+}
+
+/* a FAIL line, "FAIL file:line: condition: " and the message, written whole */
+static void __attribute__((format(printf, 4, 5))) fline_check(const char *file, int line, const char *cond,
+								 const char *fmt, ...)
+{
+	char b[FLINE_MAX];
+	va_list ap;
+	size_t n;
+	int k = snprintf(b, sizeof(b), "FAIL %s:%d: %s: ", file, line, cond);
+
+	n = k > 0 ? (size_t)k : 0;
+	if (n < sizeof(b)) {
+		va_start(ap, fmt);
+		k = vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+		va_end(ap);
+		n += k > 0 ? (size_t)k : 0;
+	}
+	fline_put(fileno(stderr), b, sizeof(b), n);
+}
+
+#define CHECK(cond, ...) do { g_checks++; if (!(cond)) { g_failed++; fline_check(__FILE__, __LINE__, #cond, \
+	__VA_ARGS__); } } while (0)
 
 static char g_names[RDMANY_JOIN_MAX][RDMANY_JOIN_NAME_MAX];
 static char g_line[RDMANY_JOIN_LINE_MAX];
@@ -89,15 +142,15 @@ static void mac_two_cables(struct rdmany_join_pos p[2])
 	p[0].present = 1;
 	p[0].peer_vendor = 0xa27;
 	p[0].peer_device = 0xa;
-	snprintf(p[0].peer, sizeof(p[0].peer), "df73f999-5400-4977-99a3-1495088d00d1");
-	snprintf(p[0].key, sizeof(p[0].key), "619A3804-90BA-742D-FFFF-FFFFFFFFFFFF|DF73F999-5400-4977-99A3-1495088D00D1");
+	snprintf(p[0].peer, sizeof(p[0].peer), "c1c1c1c1-0000-4000-8000-0000000000c1");
+	snprintf(p[0].key, sizeof(p[0].key), "A0A0A0A0-0000-0000-FFFF-FFFFFFFFFFFF|C1C1C1C1-0000-4000-8000-0000000000C1");
 	p[0].cable_id = 0x35;
 	p[0].end = 1;
 	p[0].peer_end = 2;
 	p[1] = p[0];
 	snprintf(p[1].dev, sizeof(p[1].dev), "rdmany1");
-	snprintf(p[1].peer, sizeof(p[1].peer), "baec3a45-de83-4aa2-a672-7ac0a66c5044");
-	snprintf(p[1].key, sizeof(p[1].key), "619A3804-91BA-742D-FFFF-FFFFFFFFFFFF|BAEC3A45-DE83-4AA2-A672-7AC0A66C5044");
+	snprintf(p[1].peer, sizeof(p[1].peer), "c2c2c2c2-0000-4000-8000-0000000000c2");
+	snprintf(p[1].key, sizeof(p[1].key), "A0A0A0A0-0100-0000-FFFF-FFFFFFFFFFFF|C2C2C2C2-0000-4000-8000-0000000000C2");
 	p[1].cable_id = 0x67;
 }
 
@@ -119,11 +172,11 @@ static void checks(void)
 	mac_two_cables(p);
 	p[1].peer_vendor = 0x8086;
 	p[1].peer_device = 0x15ea;
-	snprintf(p[1].peer, sizeof(p[1].peer), "16b38780-b0a3-8bfc-ffff-ffffffffffff");
+	snprintf(p[1].peer, sizeof(p[1].peer), "b0b0b0b0-0000-0000-ffff-ffffffffffff");
 	CHECK(rdmany_join_check(p, 2, line, sizeof(line)) == -1 &&
 	      !strcmp(line, "RDMANY_JOIN_DEVICES refused: rdmany0 faces vendor 0xa27 device 0xa (peer "
-		      "df73f999-5400-4977-99a3-1495088d00d1), rdmany1 faces vendor 0x8086 device 0x15ea (peer "
-		      "16b38780-b0a3-8bfc-ffff-ffffffffffff): different hosts; separate links"), "another vendor: %s", line);
+		      "c1c1c1c1-0000-4000-8000-0000000000c1), rdmany1 faces vendor 0x8086 device 0x15ea (peer "
+		      "b0b0b0b0-0000-0000-ffff-ffffffffffff): different hosts; separate links"), "another vendor: %s", line);
 	/* the same vendor, another model: two Macs */
 	mac_two_cables(p);
 	p[1].peer_device = 0xb;
@@ -175,8 +228,8 @@ static void order_and_lines(void)
 	      !strcmp(j.label, "rdmany0+rdmany1"), "members %s %s, label %s", j.member[0], j.member[1], j.label);
 	{
 		static const char head[] = "joined rdmany0+rdmany1: RDMANY_JOIN_DEVICES names them, and they face hosts of one "
-			"vendor and model (vendor 0xa27, device 0xa); peers: rdmany0 df73f999-5400-4977-99a3-1495088d00d1, "
-			"rdmany1 baec3a45-de83-4aa2-a672-7ac0a66c5044; one link over their cables";
+			"vendor and model (vendor 0xa27, device 0xa); peers: rdmany0 c1c1c1c1-0000-4000-8000-0000000000c1, "
+			"rdmany1 c2c2c2c2-0000-4000-8000-0000000000c2; one link over their cables";
 
 		CHECK(!strncmp(line, head, strlen(head)) &&
 		      strstr(line, "sends nothing on a cable whose far end is not the peer's"), "line: %s", line);
@@ -193,7 +246,7 @@ static void order_and_lines(void)
 	p[0].peer[0] = '\0';
 	rdmany_join_order(p, 2, order);
 	rdmany_join_accept(&j, p, 2, order, line, sizeof(line));
-	CHECK(strstr(line, "they face a host each, of unknown vendor and model; peers: rdmany0 unknown, rdmany1 baec3a45"),
+	CHECK(strstr(line, "they face a host each, of unknown vendor and model; peers: rdmany0 unknown, rdmany1 c2c2c2c2"),
 	      "unknown: %s", line);
 	/* stable among equal keys (refused by the check; the order stays defined), and three cables */
 	memset(p, 0, sizeof(p));
@@ -224,11 +277,115 @@ static void order_and_lines(void)
 	}
 }
 
+static void multi_trunk_and_ctx_join(void)
+{
+	struct rdmany_join j, prev;
+	const char *one[] = { "rdmany1" };
+	const char *two_rev[] = { "rdmany1", "rdmany0" };
+	const char *four[] = { "rdmany3", "rdmany1", "rdmany2", "rdmany0" };
+	const char *dup[] = { "rdmany0", "rdmany1", "rdmany0" };
+	const char *empty_ent[] = { "rdmany0", "" };
+	const char *null_ent[] = { "rdmany0", NULL };
+	char longbuf[RDMANY_JOIN_NAME_MAX + 4];
+	const char *too_long[2];
+
+	/* n == 1: single named device (crossed cables) */
+	CHECK(rdmany_join_set(&j, one, 1) == 0 && j.n == 1 && !strcmp(j.member[0], "rdmany1") &&
+	      !strcmp(j.label, "rdmany1"), "n=1: n %d label %s", j.n, j.label);
+
+	/* n == 2: exact order preserved (canonical key-sorted lane-0 ordering from caller) */
+	CHECK(rdmany_join_set(&j, two_rev, 2) == 0 && j.n == 2 && !strcmp(j.member[0], "rdmany1") &&
+	      !strcmp(j.member[1], "rdmany0") && !strcmp(j.label, "rdmany1+rdmany0"),
+	      "n=2 order preserved: %s+%s (%s)", j.member[0], j.member[1], j.label);
+
+	/* n == RDMANY_JOIN_MAX */
+	CHECK(rdmany_join_set(&j, four, 4) == 0 && j.n == 4 &&
+	      !strcmp(j.label, "rdmany3+rdmany1+rdmany2+rdmany0"), "n=4: %s", j.label);
+
+	/* invalid arguments return EINVAL and leave existing j untouched */
+	prev = j;
+	memset(longbuf, 'x', sizeof(longbuf) - 1);
+	longbuf[sizeof(longbuf) - 1] = '\0';
+	too_long[0] = "rdmany0";
+	too_long[1] = longbuf;
+	CHECK(rdmany_join_set(NULL, one, 1) == EINVAL, "NULL j");
+	CHECK(rdmany_join_set(&j, NULL, 1) == EINVAL, "NULL devs");
+	CHECK(rdmany_join_set(&j, one, 0) == EINVAL, "n=0");
+	CHECK(rdmany_join_set(&j, one, -1) == EINVAL, "n=-1");
+	CHECK(rdmany_join_set(&j, four, RDMANY_JOIN_MAX + 1) == EINVAL, "n>max");
+	CHECK(rdmany_join_set(&j, dup, 3) == EINVAL, "duplicate device");
+	CHECK(rdmany_join_set(&j, empty_ent, 2) == EINVAL, "empty device name");
+	CHECK(rdmany_join_set(&j, null_ent, 2) == EINVAL, "NULL device name");
+	CHECK(rdmany_join_set(&j, too_long, 2) == EINVAL, "overlong device name");
+	CHECK(j.n == prev.n && !strcmp(j.label, prev.label), "failed set did not clobber j");
+
+	/* RDMANY_JOIN=off / RDMANY_JOIN=off */
+	CHECK(rdmany_join_is_off("off", NULL) == 1, "RDMANY_JOIN=off");
+	CHECK(rdmany_join_is_off(NULL, "off") == 1, "RDMANY_JOIN=off");
+	CHECK(rdmany_join_is_off("auto", "off") == 1, "RDMANY_JOIN=off overrides");
+	CHECK(rdmany_join_is_off(NULL, NULL) == 0, "both unset");
+	CHECK(rdmany_join_is_off("auto", NULL) == 0, "auto");
+	CHECK(rdmany_join_is_off("", "") == 0, "empty");
+
+	/* multi-trunk g_trunks matching in a 3-node / multi-peer process */
+	{
+		struct {
+			const char *name;
+			int ncables;
+		} trunks[3] = {
+			{ "rdmany0+rdmany1", 2 },	/* 2-cable join toward Host B */
+			{ "rdmany2", 1 },		/* 1-cable link toward Host C */
+			{ "rdmany3+rdmany4", 2 },	/* 2-cable join toward Host D */
+		};
+		int match_b = -1, match_c = -1, match_d = -1, match_rev = -1, match_wrong_n = -1;
+
+		for (int i = 0; i < 3; i++) {
+			if (rdmany_join_match_trunk(trunks[i].name, trunks[i].ncables, "rdmany0+rdmany1", 2))
+				match_b = i;
+			if (rdmany_join_match_trunk(trunks[i].name, trunks[i].ncables, "rdmany2", 1))
+				match_c = i;
+			if (rdmany_join_match_trunk(trunks[i].name, trunks[i].ncables, "rdmany3+rdmany4", 2))
+				match_d = i;
+			if (rdmany_join_match_trunk(trunks[i].name, trunks[i].ncables, "rdmany1+rdmany0", 2))
+				match_rev = i;
+			if (rdmany_join_match_trunk(trunks[i].name, trunks[i].ncables, "rdmany2", 2))
+				match_wrong_n = i;
+		}
+		CHECK(match_b == 0 && match_c == 1 && match_d == 2, "distinct trunks matched: %d %d %d",
+		      match_b, match_c, match_d);
+		CHECK(match_rev == -1, "different lane order does not collide: %d", match_rev);
+		CHECK(match_wrong_n == -1, "wrong ncables does not match: %d", match_wrong_n);
+	}
+
+	/* A3: order-independent sorted member key prevents env vs per-ctx trunk collisions */
+	{
+		const char *ab[] = { "rdmany0", "rdmany1" };
+		const char *ba[] = { "rdmany1", "rdmany0" };
+		const char *ac[] = { "rdmany0", "rdmany2" };
+		struct rdmany_join jab, jba, jac, j4;
+		char kab[RDMANY_JOIN_LABEL_MAX], kba[RDMANY_JOIN_LABEL_MAX];
+		char kac[RDMANY_JOIN_LABEL_MAX], k4[RDMANY_JOIN_LABEL_MAX];
+
+		CHECK(rdmany_join_set(&jab, ab, 2) == 0 && rdmany_join_set(&jba, ba, 2) == 0 &&
+		      rdmany_join_set(&jac, ac, 2) == 0 && rdmany_join_set(&j4, four, 4) == 0,
+		      "sorted key sets");
+		rdmany_join_sorted_key(jab.member, jab.n, kab, sizeof(kab));
+		rdmany_join_sorted_key(jba.member, jba.n, kba, sizeof(kba));
+		rdmany_join_sorted_key(jac.member, jac.n, kac, sizeof(kac));
+		rdmany_join_sorted_key(j4.member, j4.n, k4, sizeof(k4));
+		CHECK(!strcmp(kab, "rdmany0+rdmany1") && !strcmp(kab, kba),
+		      "reversed order shares sorted key: %s vs %s", kab, kba);
+		CHECK(strcmp(kab, kac) != 0, "distinct sets differ: %s vs %s", kab, kac);
+		CHECK(!strcmp(k4, "rdmany0+rdmany1+rdmany2+rdmany3"), "4-cable sorted key: %s", k4);
+	}
+}
+
 int main(void)
 {
 	selection();
 	checks();
 	order_and_lines();
+	multi_trunk_and_ctx_join();
 	printf("test_join: %d checks, %d failed\n", g_checks, g_failed);
 	return g_failed != 0;
 }

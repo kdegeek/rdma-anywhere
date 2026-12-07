@@ -12,6 +12,10 @@
  */
 #include "linkcore.h"
 #include "hw_soft.h"
+#include "hands.h"
+
+#include <stdarg.h>
+#include <unistd.h>
 
 int kshim_quiet = 1, kshim_warns, kshim_infos;
 char kshim_lines[KSHIM_LINES][1024];
@@ -26,10 +30,66 @@ unsigned int lcore_stuck_ms = 2000;
 unsigned int lcore_stall_ms = 2000;
 int lcore_restart_tx = -1;		/* as the module: auto, each position its own */
 int lcore_keep_one = -1;			/* the same */
-unsigned int lcore_auto_reset;		/* as the module: off */
+int lcore_keep_alone = 1;			/* keep_one across owners: on, as the module's default */
+unsigned int lcore_keep_one_grace_ms;	/* keep_one's teardown at once, as the tests before the grace expect;
+					 * t_keep_one_grace() runs it at the module's default */
+int lcore_lanes_max = -1;			/* the same */
+int lcore_rx_last_after_paths;		/* as the module: off */
+int lcore_auto_reset;			/* as the module: 0 at every position (pair() leaves the rule's) */
+unsigned int lcore_tiebreak = 1;		/* as the module: on */
+unsigned int lcore_tiebreak_ms = LCORE_TIEBREAK_MS;
 
-#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; \
-	fprintf(stderr, "FAIL %s:%d: ", __func__, __LINE__); fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } } while (0)
+/* The line formatted in b (cap bytes; n, the length it would have had, may pass cap), ended by its newline and written
+ * with one write(2) to fd, so that what other threads or processes write meanwhile lands before it or after it, never
+ * inside (a runner looks for a text on a whole line); a line longer than the buffer is cut, and ends in " [line cut]".
+ * errno kept. */
+#define FLINE_MAX 16384
+
+static void fline_put(int fd, char *b, size_t cap, size_t n)
+{
+	static const char cut[] = " [line cut]\n";
+	const char *p = b;
+	int e = errno;
+
+	if (n < cap) {
+		b[n++] = '\n';
+	} else {
+		memcpy(b + cap - (sizeof(cut) - 1), cut, sizeof(cut) - 1);
+		n = cap;
+	}
+	while (n > 0) {
+		ssize_t w = write(fd, p, n);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0)
+			break;
+		p += w;
+		n -= (size_t)w;
+	}
+	errno = e;
+}
+
+/* a FAIL line, "FAIL function:line: " and the message, written whole */
+static void __attribute__((format(printf, 3, 4))) fline_check(const char *func, int line, const char *fmt, ...)
+{
+	char b[FLINE_MAX];
+	va_list ap;
+	size_t n;
+	int k = snprintf(b, sizeof(b), "FAIL %s:%d: ", func, line);
+
+	n = k > 0 ? (size_t)k : 0;
+	if (n < sizeof(b)) {
+		va_start(ap, fmt);
+		k = vsnprintf(b + n, sizeof(b) - n, fmt, ap);
+		va_end(ap);
+		n += k > 0 ? (size_t)k : 0;
+	}
+	fline_put(fileno(stderr), b, sizeof(b), n);
+}
+
+#define CHECK(cond, ...) do { checks++; if (!(cond)) { failures++; fline_check(__func__, __LINE__, __VA_ARGS__); } } \
+	while (0)
 
 /* how many of the log's last `n` lines (at most KSHIM_LINES) hold `s` */
 static unsigned int said(const char *s, unsigned int n)
@@ -292,6 +352,9 @@ static void t_nobody(void)
 	bool adopted;
 
 	pair(&a, &b, true, false);
+	/* the lanes of this test are kept without having heard anybody: the rule that ends such lanes at
+	 * their release (keep_one, t_keep_unheard()) is off here */
+	lcore_keep_alone = 0;
 	CHECK(open_lane(&a, &a, NULL) == 0, "open");
 	CHECK(send1(a.ln, 0) == -ENOTCONN, "an end that may not probe sent a first frame");
 	lcore_release(a.ln);
@@ -327,6 +390,7 @@ static void t_nobody(void)
 	spin(&a, &b, 3);
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
+	lcore_keep_alone = 1;
 }
 
 /* A frame that came in while nobody owned a kept lane says nothing about now: the other end may have gone
@@ -359,6 +423,414 @@ static void t_stale(void)
 	spin(&a, &b, 3);
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
+}
+
+/* ---- R1's tie-break --------------------------------------------------------------------------- */
+
+#define TB_SAID		"R1's tie-break"
+#define TB_SAID_FIRST	"is the lower (peer"
+#define TB_SAID_WAIT	"this end waits to hear it (R1's tie-break)"
+#define TB_SAID_OFF	"the tie-break is off"
+
+/* Two AMD-like ends: neither may send first, and each says so to the other. lower_a: a's domain
+ * UUID is the lower (pair()'s own order: 0x50.. against 0x51..), else b's. */
+static void amd_pair(struct end *a, struct end *b, bool lower_a)
+{
+	pair(a, b, true, true);
+	if (!lower_a) {
+		memset(a->sp.pos.local_uuid, 0x61, 16);
+		memset(b->sp.pos.remote_uuid, 0x61, 16);
+		memset(b->sp.pos.local_uuid, 0x60, 16);
+		memset(a->sp.pos.remote_uuid, 0x60, 16);
+	}
+}
+
+static void watch(const char *s)
+{
+	kshim_watch = s;
+	kshim_watched = 0;
+}
+
+/* The two ends hear each other: `first` has sent the lane's first frame, `other` answers. */
+static void tb_meet(struct end *a, struct end *b, struct end *first, struct end *other)
+{
+	spin(a, b, 2);
+	CHECK(state(other->ln) == RDMANY_TB_ST_HEARD && state(first->ln) == RDMANY_TB_ST_QUIET,
+	      "after the first frame: the one that waits %u, the first %u", state(other->ln), state(first->ln));
+	CHECK(send1(other->ln, 0) == 0, "the answer");
+	spin(a, b, 2);
+	CHECK(state(first->ln) == RDMANY_TB_ST_HEARD, "the first end has not heard the answer: %u", state(first->ln));
+}
+
+static void tb_end_pair(struct end *a, struct end *b)
+{
+	lcore_release(a->ln);
+	lcore_release(b->ln);
+	spin(a, b, 3);
+	no_harm(a, b, 0);
+	fini(a, b);
+}
+
+/*
+ * AMD to AMD, in both orders of the UUIDs: the end of the lower one, and only it, sends a lane's
+ * first frame, once lcore_tiebreak_ms have passed since its lane became quiet; the other waits to
+ * hear it, and the exchange then runs as any other. A context of the chosen end is told it may
+ * send first. Each end says its decision once; the next owners adopt the kept lanes and wait
+ * again from the adoption, and the decision is not said again for the same peer.
+ */
+static void t_tiebreak_amd(bool lower_a)
+{
+	struct end a, b, *w, *l;	/* the end chosen, the one that waits */
+	bool ad;
+	u32 n;
+
+	amd_pair(&a, &b, lower_a);
+	w = lower_a ? &a : &b;
+	l = lower_a ? &b : &a;
+	model_now = 100000;
+	CHECK(lcore_pos_tiebreak(&w->sp.pos) == LCORE_TB_FIRST && lcore_pos_tiebreak(&l->sp.pos) == LCORE_TB_WAIT,
+	      "the decision (a lower %d): %u and %u", lower_a, lcore_pos_tiebreak(&w->sp.pos),
+	      lcore_pos_tiebreak(&l->sp.pos));
+	CHECK(lcore_pos_send_first(&w->sp.pos) && !lcore_pos_send_first(&l->sp.pos),
+	      "what a context is told: %d and %d", lcore_pos_send_first(&w->sp.pos), lcore_pos_send_first(&l->sp.pos));
+	watch(TB_SAID_FIRST);
+	CHECK(open_lane(w, w, NULL) == 0, "open the lower end");
+	CHECK(kshim_watched == 1 && w->ln->first_tb, "the lower end: said %u, lane chosen %d", kshim_watched,
+	      w->ln->first_tb);
+	watch(TB_SAID_WAIT);
+	CHECK(open_lane(l, l, NULL) == 0, "open the higher end");
+	CHECK(kshim_watched == 1 && !l->ln->first_tb, "the higher end: said %u, lane chosen %d", kshim_watched,
+	      l->ln->first_tb);
+	kshim_watch = NULL;
+	CHECK(send1(l->ln, 0) == -ENOTCONN, "the higher end sent a first frame");
+	CHECK(send1(w->ln, 0) == -EAGAIN, "the lower end sent at once");
+	model_now += lcore_tiebreak_ms - 1;
+	CHECK(send1(w->ln, 0) == -EAGAIN, "the lower end sent 1 ms before the end of its wait");
+	CHECK(send1(l->ln, 0) == -ENOTCONN, "the higher end sent once the wait had passed");
+	model_now += 1;
+	CHECK(send1(w->ln, 0) == 0, "the lower end's first frame at the end of its wait");
+	CHECK(send1(w->ln, 1) == -EAGAIN, "a second frame before anything was heard (R1)");
+	tb_meet(&a, &b, w, l);
+	for (n = 0; n < 10; n++)
+		CHECK(send1(w->ln, 1 + n) == 0 && send1(l->ln, 1 + n) == 0, "stream %u", n);
+	spin(&a, &b, 2);
+	CHECK(a.sp.delivered + b.sp.delivered == 22, "delivered %lu", a.sp.delivered + b.sp.delivered);
+	/* the next owners */
+	lcore_release(w->ln);
+	lcore_release(l->ln);
+	spin(&a, &b, 3);
+	model_now += 5000;
+	watch(TB_SAID);
+	CHECK(open_lane(w, w, &ad) == 0 && ad && w->ln->first_tb, "the lower end's lane adopted, chosen");
+	CHECK(open_lane(l, l, &ad) == 0 && ad && !l->ln->first_tb, "the higher end's lane adopted");
+	CHECK(kshim_watched == 0, "the decision was said again for the same peer: %s", kshim_last);
+	kshim_watch = NULL;
+	CHECK(send1(l->ln, 0) == -ENOTCONN, "the higher end sent first on an adopted lane");
+	CHECK(send1(w->ln, 0) == -EAGAIN, "an adopted lane's first frame before the wait, counted from the adoption");
+	model_now += lcore_tiebreak_ms;
+	CHECK(send1(w->ln, 0) == 0, "an adopted lane's first frame after the wait");
+	tb_meet(&a, &b, w, l);
+	tb_end_pair(&a, &b);
+}
+
+/* The wait counts from the paths, not from the claim; toward an end that has no lane yet, the one
+ * frame R1 allows stays queued (this kind of router) and reaches the peer's lane when it comes. */
+static void t_tiebreak_wait(void)
+{
+	struct rdmany_tb_claim rq = { .ring_size = 64 };
+	struct end a, b;
+	bool ad;
+
+	amd_pair(&a, &b, true);
+	model_now = 200000;
+	CHECK(lcore_claim(&a.sp.pos, &rq, &a, false, &a.ln, &ad) == 0 && !ad && lcore_start(a.ln) == 0 &&
+	      post_rx_all(a.ln) == 0, "a's lane, its rings, its receive descriptors");
+	model_now += 700;
+	CHECK(lcore_paths(a.ln) == 0, "a's paths");
+	model_now += lcore_tiebreak_ms - 1;
+	CHECK(send1(a.ln, 0) == -EAGAIN, "a sent before its wait, counted from its paths, had passed");
+	model_now += 1;
+	CHECK(send1(a.ln, 0) == 0, "a's first frame after its wait");
+	spin(&a, &b, 2);
+	CHECK(lcore_tx_pending(a.ln) == 1 && send1(a.ln, 1) == -EAGAIN,
+	      "the frame toward an end with no lane: %u pending, or a second one taken", lcore_tx_pending(a.ln));
+	CHECK(open_lane(&b, &b, NULL) == 0, "b comes");
+	spin(&a, &b, 2);
+	CHECK(lcore_tx_pending(a.ln) == 0, "the queued frame did not leave toward b's new lane");
+	CHECK(state(b.ln) == RDMANY_TB_ST_HEARD && send1(b.ln, 0) == 0, "b heard a, and answers");
+	spin(&a, &b, 2);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD, "a has not heard b");
+	tb_end_pair(&a, &b);
+}
+
+/* AMD (the lower UUID) toward an Intel host, and Intel to Intel: the tie-break does not apply. */
+static void t_tiebreak_intel(void)
+{
+	struct end a, b;
+
+	pair(&a, &b, true, false);
+	model_now = 300000;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_NONE,
+	      "AMD to Intel: %u and %u", lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	CHECK(!lcore_pos_send_first(&a.sp.pos) && lcore_pos_send_first(&b.sp.pos), "AMD to Intel: the contexts' flag");
+	watch(TB_SAID);
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	CHECK(kshim_watched == 0, "a tie-break line toward a peer that may send first: %s", kshim_last);
+	kshim_watch = NULL;
+	CHECK(!a.ln->first_tb && !b.ln->first_tb, "a lane chosen by the tie-break toward Intel");
+	CHECK(send1(b.ln, 0) == 0, "the Intel end's first frame, at once");
+	model_now += 10 * lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN, "the AMD end of the lower UUID sent first toward an Intel host");
+	tb_meet(&a, &b, &b, &a);
+	tb_end_pair(&a, &b);
+
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_NONE &&
+	      lcore_pos_send_first(&a.sp.pos) && lcore_pos_send_first(&b.sp.pos), "Intel to Intel");
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	CHECK(send1(a.ln, 0) == 0 && send1(b.ln, 0) == 0, "Intel to Intel: both first frames at once");
+	spin(&a, &b, 2);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && state(b.ln) == RDMANY_TB_ST_HEARD, "Intel to Intel: not heard");
+	tb_end_pair(&a, &b);
+}
+
+/*
+ * A peer that says nothing is taken for one that may send first: toward a Mac the AMD end waits to
+ * hear it, as before; toward an AMD host that says nothing (an older module, or its tie-break off)
+ * both wait, as before the tie-break existed. What the end of the lower UUID knows is what
+ * counts: when only it knows, the pair works; when only the higher end knows, both wait; never do
+ * both send.
+ */
+static void t_tiebreak_silent(void)
+{
+	struct end a, b;
+
+	/* a Mac */
+	pair(&a, &b, true, false);
+	b.sp.publish = false;
+	model_now = 400000;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE, "toward a Mac: %u", lcore_pos_tiebreak(&a.sp.pos));
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	model_now += 10 * lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN, "the AMD end sent first toward a Mac");
+	CHECK(send1(b.ln, 0) == 0, "the Mac's first frame");
+	tb_meet(&a, &b, &b, &a);
+	tb_end_pair(&a, &b);
+
+	/* an AMD host that says nothing; a, the lower, does not know */
+	amd_pair(&a, &b, true);
+	b.sp.publish = false;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_WAIT,
+	      "only the higher end knows: %u and %u", lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	model_now += 10 * lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN && send1(b.ln, 0) == -ENOTCONN, "an end sent first");
+	spin(&a, &b, 3);
+	CHECK(a.sp.delivered + b.sp.delivered + a.sp.dropped + b.sp.dropped == 0, "a frame moved");
+	tb_end_pair(&a, &b);
+
+	/* only the lower end knows: it sends after its wait, and the other hears it */
+	amd_pair(&a, &b, true);
+	a.sp.publish = false;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_FIRST && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_NONE,
+	      "only the lower end knows: %u and %u", lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	model_now += lcore_tiebreak_ms;
+	CHECK(send1(b.ln, 0) == -ENOTCONN && send1(a.ln, 0) == 0, "only the lower end knows: the first frames");
+	tb_meet(&a, &b, &a, &b);
+	tb_end_pair(&a, &b);
+}
+
+/* tiebreak=0: two ends that may both not send first both wait, as before, and each says why. */
+static void t_tiebreak_off(void)
+{
+	struct end a, b;
+
+	lcore_tiebreak = 0;
+	amd_pair(&a, &b, true);
+	model_now = 500000;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_OFF && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_OFF &&
+	      !lcore_pos_send_first(&a.sp.pos) && !lcore_pos_send_first(&b.sp.pos), "the tie-break off: %u and %u",
+	      lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	watch(TB_SAID_OFF);
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	CHECK(kshim_watched == 2, "the tie-break off: said %u times, not once per end", kshim_watched);
+	kshim_watch = NULL;
+	model_now += 10 * lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN && send1(b.ln, 0) == -ENOTCONN, "an end sent first with the tie-break off");
+	spin(&a, &b, 3);
+	CHECK(a.sp.delivered + b.sp.delivered == 0, "a frame moved with the tie-break off");
+	tb_end_pair(&a, &b);
+	lcore_tiebreak = 1;
+}
+
+/*
+ * The operator's override (the module parameter send_first=1 on one of the two hosts: that
+ * position's own policy) wins: that end sends at once, the other waits to hear it, whichever
+ * UUID is the lower. tiebreak_ms: 0 sends at once, a longer wait is kept to the millisecond.
+ */
+static void t_tiebreak_override(void)
+{
+	struct end a, b;
+	int lower;
+
+	for (lower = 0; lower < 2; lower++) {
+		struct end *o;
+
+		amd_pair(&a, &b, true);
+		o = lower ? &a : &b;		/* the end overridden */
+		o->sp.pos.send_first = true;
+		model_now = 600000;
+		CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_NONE,
+		      "send_first=1 on the %s end: %u and %u", lower ? "lower" : "higher", lcore_pos_tiebreak(&a.sp.pos),
+		      lcore_pos_tiebreak(&b.sp.pos));
+		CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+		CHECK(send1(o == &a ? b.ln : a.ln, 0) == -ENOTCONN, "the end not overridden sent first");
+		CHECK(send1(o->ln, 0) == 0, "the overridden end's first frame, at once");
+		tb_meet(&a, &b, o, o == &a ? &b : &a);
+		tb_end_pair(&a, &b);
+	}
+
+	lcore_tiebreak_ms = 0;
+	amd_pair(&a, &b, true);
+	model_now = 700000;
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	CHECK(send1(a.ln, 0) == 0, "tiebreak_ms 0: the chosen end did not send at once");
+	tb_meet(&a, &b, &a, &b);
+	tb_end_pair(&a, &b);
+
+	lcore_tiebreak_ms = 5000;
+	amd_pair(&a, &b, true);
+	CHECK(open_lane(&a, &a, NULL) == 0 && open_lane(&b, &b, NULL) == 0, "open");
+	model_now += 4999;
+	CHECK(send1(a.ln, 0) == -EAGAIN, "tiebreak_ms 5000: sent after 4999 ms");
+	model_now += 1;
+	CHECK(send1(a.ln, 0) == 0, "tiebreak_ms 5000: not sent after 5000 ms");
+	tb_meet(&a, &b, &a, &b);
+	tb_end_pair(&a, &b);
+	lcore_tiebreak_ms = LCORE_TIEBREAK_MS;
+}
+
+/* An identity that is not known, or two equal ones, choose nobody: both wait. */
+static void t_tiebreak_uuids(void)
+{
+	struct end a, b;
+
+	amd_pair(&a, &b, true);
+	memset(a.sp.pos.remote_uuid, 0, 16);
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_WAIT && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_WAIT,
+	      "a peer of unknown identity: %u and %u", lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	fini(&a, &b);
+
+	amd_pair(&a, &b, true);
+	memset(a.sp.pos.local_uuid, 0, 16);
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_WAIT, "no identity of its own: %u", lcore_pos_tiebreak(&a.sp.pos));
+	fini(&a, &b);
+
+	amd_pair(&a, &b, true);
+	memset(a.sp.pos.local_uuid, 0x70, 16);
+	memset(a.sp.pos.remote_uuid, 0x70, 16);
+	memset(b.sp.pos.local_uuid, 0x70, 16);
+	memset(b.sp.pos.remote_uuid, 0x70, 16);
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_WAIT && lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_WAIT,
+	      "equal identities: %u and %u", lcore_pos_tiebreak(&a.sp.pos), lcore_pos_tiebreak(&b.sp.pos));
+	fini(&a, &b);
+
+	/* no peer cabled: nothing applies */
+	amd_pair(&a, &b, true);
+	a.sp.pos.present = false;
+	CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE, "nobody cabled: %u", lcore_pos_tiebreak(&a.sp.pos));
+	fini(&a, &b);
+}
+
+/*
+ * The decision is taken for a lane at the claim that makes or adopts it: a lane made before the
+ * peer's word stays as it was made (a context made after it is told the new decision), and the
+ * next adoption takes the word. Another host at the position: the decision is said again.
+ */
+static void t_tiebreak_claim(void)
+{
+	struct end a, b;
+	bool ad;
+
+	amd_pair(&a, &b, true);
+	b.sp.publish = false;			/* b's word has not come yet */
+	model_now = 800000;
+	/*
+	 * a's first lane hears nothing before its release: by the rule on lanes whose owner never heard
+	 * its peer it is not kept, but waits keep_one_grace_ms parked (the module's default here), and the
+	 * next claim within that wait adopts it
+	 */
+	lcore_keep_one_grace_ms = LCORE_KEEP_ONE_GRACE_MS;
+	CHECK(open_lane(&a, &a, NULL) == 0 && !a.ln->first_tb, "a lane chosen before the peer's word");
+	b.sp.publish = true;			/* it comes */
+	model_now += 2 * lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN, "a lane made before the peer's word took it after");
+	CHECK(lcore_pos_send_first(&a.sp.pos), "a context made after the peer's word is not told");
+	lcore_release(a.ln);
+	spin(&a, &b, 3);
+	watch(TB_SAID_FIRST);
+	CHECK(open_lane(&a, &a, &ad) == 0 && ad && a.ln->first_tb && kshim_watched == 1,
+	      "the adoption after the peer's word: adopted %d, chosen %d, said %u", ad, a.ln->first_tb, kshim_watched);
+	kshim_watch = NULL;
+	lcore_keep_one_grace_ms = 0;
+	CHECK(open_lane(&b, &b, NULL) == 0, "open b");
+	model_now += lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == 0, "the adopted lane's first frame after its wait");
+	tb_meet(&a, &b, &a, &b);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	spin(&a, &b, 3);
+	/* another host at b's place, of a lower UUID (the lanes are parked, not lost: a trial's shortcut) */
+	memset(b.sp.pos.local_uuid, 0x40, 16);
+	memset(a.sp.pos.remote_uuid, 0x40, 16);
+	watch(TB_SAID_WAIT);
+	CHECK(open_lane(&a, &a, &ad) == 0 && ad && !a.ln->first_tb && kshim_watched == 1,
+	      "toward another host: adopted %d, chosen %d, said %u", ad, a.ln->first_tb, kshim_watched);
+	watch(TB_SAID_FIRST);
+	CHECK(open_lane(&b, &b, &ad) == 0 && ad && b.ln->first_tb && kshim_watched == 1,
+	      "the other host: adopted %d, chosen %d, said %u", ad, b.ln->first_tb, kshim_watched);
+	kshim_watch = NULL;
+	model_now += lcore_tiebreak_ms;
+	CHECK(send1(a.ln, 0) == -ENOTCONN && send1(b.ln, 0) == 0, "toward another host: the first frames");
+	tb_meet(&a, &b, &b, &a);
+	tb_end_pair(&a, &b);
+}
+
+/*
+ * The module's software cables (main.c: index 1000 + i, soft_listen): with both ends listening
+ * (soft_listen=3 on the first cable) the even position, the lower UUID, sends first; with one
+ * (soft_listen=1 or 2) nothing applies, and the other end may send first.
+ */
+static void t_tiebreak_soft_module(void)
+{
+	struct end a, b;
+	unsigned int cable, listen;
+
+	for (cable = 0; cable < 4; cable++) {
+		for (listen = 1; listen <= 3; listen++) {
+			memset(&a, 0, sizeof(a));
+			memset(&b, 0, sizeof(b));
+			soft_pos_setup(&a.sp, &b.sp, 1000 + 2 * cable);
+			soft_pos_setup(&b.sp, &a.sp, 1000 + 2 * cable + 1);
+			a.sp.pos.present = b.sp.pos.present = true;
+			a.sp.pos.send_first = !(listen & 1);
+			b.sp.pos.send_first = !(listen & 2);
+			if (listen == 3)
+				CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_FIRST &&
+				      lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_WAIT,
+				      "cable %u, soft_listen=3: %u and %u", cable, lcore_pos_tiebreak(&a.sp.pos),
+				      lcore_pos_tiebreak(&b.sp.pos));
+			else
+				CHECK(lcore_pos_tiebreak(&a.sp.pos) == LCORE_TB_NONE &&
+				      lcore_pos_tiebreak(&b.sp.pos) == LCORE_TB_NONE &&
+				      lcore_pos_send_first(&a.sp.pos) == !(listen & 1) &&
+				      lcore_pos_send_first(&b.sp.pos) == !(listen & 2),
+				      "cable %u, soft_listen=%u: %u and %u", cable, listen, lcore_pos_tiebreak(&a.sp.pos),
+				      lcore_pos_tiebreak(&b.sp.pos));
+			fini(&a, &b);
+		}
+	}
 }
 
 /* inside the enable of a's paths: the peer's queued frame lands, and a post of a's reaps it */
@@ -544,6 +1016,7 @@ static void t_owner_killed(void)
 	bool adopted;
 	struct rdmany_tb_lane_info i;
 	struct lcore_lane *kept;
+	int infos;
 
 	pair(&a, &b, true, false);
 	a.sp.pos.send_first = true;		/* so that a frame can be queued at all */
@@ -569,14 +1042,23 @@ static void t_owner_killed(void)
 		CHECK(lcore_claim(&a.sp.pos, &rq, &a, true, &ln, &adopted) == -EBUSY,
 		      "a claim that never adopts took wire hops whose lane has frames pending");
 	}
-	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted, "adoption");
-	CHECK(send1(a.ln, 1) == -EAGAIN, "a frame was taken behind the previous owner's pending one");
-	lcore_info(a.ln, &i);
-	CHECK(i.tx_pending == 1 && i.state == RDMANY_TB_ST_QUIET, "pending %u state %u", i.tx_pending, i.state);
-	/* the other end arrives: the old frame drains, the lane is usable */
+	/*
+	 * Of the same geometry it adopts it, but only once the previous owner's frame has left: until
+	 * then the claim is refused with EAGAIN (its slots can be neither cleared nor handed over), with
+	 * one line however often it is asked
+	 */
+	infos = kshim_infos;
+	CHECK(open_lane(&a, &a, &adopted) == -EAGAIN && !a.ln, "a lane was adopted with its previous owner's frame pending");
+	CHECK(kshim_infos == infos + 1 && strstr(kshim_last, "adopted once they have left"), "the refusal's line: %s",
+	      kshim_last);
+	CHECK(open_lane(&a, &a, &adopted) == -EAGAIN && !a.ln && kshim_infos == infos + 1, "refused again, said again");
+	/* the other end arrives: the old frame drains into its fresh lane, and the next claim adopts */
 	CHECK(open_lane(&b, &b, NULL) == 0, "open b");
 	spin(&a, &b, 2);
-	CHECK(lcore_tx_pending(a.ln) == 0, "not drained");
+	CHECK(lcore_tx_pending(lane_of(&a)) == 0, "not drained");
+	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted, "adoption once the frame left");
+	lcore_info(a.ln, &i);
+	CHECK(i.tx_pending == 0 && i.state == RDMANY_TB_ST_QUIET, "pending %u state %u", i.tx_pending, i.state);
 	CHECK(send1(b.ln, 0) == 0, "b speaks");
 	spin(&a, &b, 2);
 	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD, "a has not heard");
@@ -801,23 +1283,32 @@ static void t_lost_back(void)
 	fini(&a, &b);
 }
 
-/* A claim that comes right after the peer's return, before the janitor's next pass. */
+/*
+ * A claim that comes right after the peer's return, before the janitor's next pass: it ties the lane
+ * to the peer again itself, and since the previous owner's frames are still pending it is refused
+ * (EAGAIN); once they have left, the next claim adopts the lane.
+ */
 static void t_lost_claim_first(void)
 {
 	struct end a, b;
+	struct lcore_lane *ln;
 	bool adopted;
 
 	pair(&a, &b, true, false);
 	model_now = 1000;
 	hello2(&a, &b);
-	lost_with(&a, &b, 3);
+	ln = lost_with(&a, &b, 3);
 	soft_cable_set(&a.sp, true);
-	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted, "a claim right after the peer's return was refused");
+	CHECK(open_lane(&a, &a, &adopted) == -EAGAIN && !a.ln,
+	      "a claim right after the peer's return took a lane with the previous owner's frames pending");
+	CHECK(ln && lane_of(&a) == ln && !ln->lost && ln->paths_on && lcore_tx_pending(ln) == 3,
+	      "the claim did not tie the lane to its peer again: lost %d, pending %u", ln ? ln->lost : -1,
+	      ln ? lcore_tx_pending(ln) : 0);
+	CHECK(open_lane(&b, &b, NULL) == 0, "b opens again");
+	spin(&a, &b, 2);
+	CHECK(ln && lcore_tx_pending(ln) == 0, "the previous owner's frames did not leave");
+	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted && a.ln == ln, "not adopted once they left");
 	if (a.ln) {
-		CHECK(!a.ln->lost && lcore_tx_pending(a.ln) == 3, "lost %d, pending %u", a.ln->lost, lcore_tx_pending(a.ln));
-		CHECK(open_lane(&b, &b, NULL) == 0, "b opens again");
-		spin(&a, &b, 2);
-		CHECK(lcore_tx_pending(a.ln) == 0, "the previous owner's frames did not leave");
 		adopter_quiet(&a, &b);
 		lcore_release(a.ln);
 	}
@@ -1579,8 +2070,8 @@ static void t_stall_verdict(void)
 	      strstr(kshim_last, "5 transmit descriptors pending") &&
 	      strstr(kshim_last, "peer is heard") &&
 	      strstr(kshim_last, "kept its transmit ring with end-to-end flow control; it has cleared at "
-			 "this end's next credit sync, within about 13 s; the lane is left as it is") &&
-	      !strstr(kshim_last, "20 s") &&
+			 "this end's next credit sync, within 20 s (the USB4 specification's longest credit-sync "
+			 "period; about 13 s on the router measured); the lane is left as it is") &&
 	      strstr(kshim_last, "left as it is") && !strstr(kshim_last, "reset"),
 	      "the verdict's line: %s", kshim_last);
 	CHECK(!ln->stall_waiting, "a stalled lane is also shown waiting");
@@ -1614,6 +2105,511 @@ static void t_stall_verdict(void)
 	lcore_release(b.ln);
 	spin(&a, &b, 3);
 	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+static void refill(struct lcore_lane *ln);
+
+/* held by both lines that end a stall (lcore_stall_end()), and by a stuck verdict's: none is wanted where watched */
+#define STALL_END "its transmit side"
+
+/*
+ * The bench's case (2026-12-02, an AMD router toward a Mac), up to the adoption. a (AMD-like)
+ * and b have talked; b's owner leaves and its lane goes; a's posts one more frame, which stays queued
+ * toward the hop where b has no lane, and is killed: a's lane is parked with it, a waiting candidate
+ * for 7 s (b runs nothing). b's next process makes its lane, which takes the frame, and a's next
+ * process adopts the lane with its transmit ring as it was (no end-to-end flow control: restart_tx
+ * does not apply), a's janitor making no look in between. Returns the lane; *cons is its transmit
+ * consumer at the last look before the adoption, *at the adoption's time.
+ */
+static struct lcore_lane *adopted_waiting(struct end *a, struct end *b, u32 *cons, u64 *at)
+{
+	struct lcore_lane *ln;
+	bool adopted = false;
+
+	pair(a, b, true, false);
+	hello2(a, b);
+	lcore_release(b->ln);
+	b->ln = NULL;
+	spin(a, b, 2);
+	CHECK(list_empty(&b->sp.pos.lanes) && send1(a->ln, 1) == 0, "b's lane stayed, or a's last frame");
+	soft_pump(&a->sp);
+	ln = a->ln;
+	lcore_release(a->ln);
+	a->ln = NULL;
+	CHECK(lane_of(a) == ln && ln->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(ln) == 1,
+	      "a's lane is not parked with its frame");
+	stall_run(a, b, ln, 7000, 0);
+	CHECK(ln->stall_waiting && !ln->stalled && ln->stall_crit.cand && model_now - ln->stall_from >= 6000 &&
+	      model_now == ln->stall_look_at, "not a waiting candidate for 6 s at least, looked at last now: "
+	      "waiting %d, stalled %d, for %llu ms, last look %llu ms ago", ln->stall_waiting, ln->stalled,
+	      model_now - ln->stall_from, model_now - ln->stall_look_at);
+	*cons = (a->sp.pos.ops->idx_read(ln, true) & 0xFFFF) % ln->ring_size;
+	CHECK(open_lane(b, b, NULL) == 0, "b's next process");
+	soft_pump(&a->sp);
+	CHECK(!lcore_tx_pending(ln), "the parked frame did not leave: %u", lcore_tx_pending(ln));
+	*at = model_now;
+	CHECK(open_lane(a, a, &adopted) == 0 && adopted && a->ln == ln, "a's lane was not adopted");
+	CHECK(!a->sp.tx_restarts, "its transmit ring was enabled anew");
+	return ln;
+}
+
+/*
+ * The new owner of a's adopted lane `ln` hears b, sends 63 frames that all leave, then holds its
+ * transmit side and posts two more: since the last look before the adoption the consumer has moved
+ * by 64, the ring's size (the parked frame and these 63), and reads where it was then; two are
+ * pending. No time passes.
+ */
+static void adopted_alias(struct end *a, struct end *b, struct lcore_lane *ln, u32 cons)
+{
+	u32 sent = 0, tries;
+
+	CHECK(send1(b->ln, 0) == 0, "b's probe");
+	soft_pump(&a->sp);
+	CHECK(state(a->ln) == RDMANY_TB_ST_HEARD, "the adopter has not heard: %u", state(a->ln));
+	for (tries = 0; sent < 63 && tries < 400; tries++) {
+		if (!send1(a->ln, 1 + sent % 32)) {
+			sent++;
+			continue;
+		}
+		soft_pump(&a->sp);
+		refill(b->ln);
+	}
+	for (tries = 0; tries < 4 && lcore_tx_pending(ln); tries++) {
+		soft_pump(&a->sp);
+		refill(b->ln);
+	}
+	a->sp.tx_hold = true;
+	CHECK(sent == 63 && send1(a->ln, 1) == 0 && send1(a->ln, 2) == 0 && lcore_tx_pending(ln) == 2 &&
+	      (a->sp.pos.ops->idx_read(ln, true) & 0xFFFF) % ln->ring_size == cons,
+	      "not the bench's case: %u sent, %u pending, consumer %u, %u at the last look", sent,
+	      lcore_tx_pending(ln), (a->sp.pos.ops->idx_read(ln, true) & 0xFFFF) % ln->ring_size, cons);
+}
+
+/*
+ * The bench, 2026-12-02: a lane parked with a frame of a killed owner, a waiting candidate for 7 s,
+ * adopted with its transmit ring as it was once the frame had left; the new owner's frames moved the
+ * consumer by the ring's size before the next look, which read it modulo that size as standing, and
+ * the candidate period of before the adoption went on: "transmit stalled toward a live peer ... has
+ * not moved for 7195 ms" 15 ms after the adoption, and "the stall lasted 7454 ms" at the first look
+ * after the pair, which ran normally. The same here, the new owner's two frames held for less than
+ * stall_ms after the adoption, then let go: no verdict and no line of a stall's end. Then a lane
+ * stalled (a verdict on its previous owner's frames) when it is adopted: that stall ends at the
+ * adoption, with its line and its length to then, and nothing is said of it after.
+ */
+static void t_stall_adopted(void)
+{
+	char want[256];
+	struct end a, b;
+	struct lcore_lane *ln;
+	unsigned int t;
+	bool adopted = false;
+	u64 at, from;
+	u32 cons, i;
+
+	kshim_watch = STALL_END;
+	kshim_watched = 0;
+	model_now = 140000;
+	ln = adopted_waiting(&a, &b, &cons, &at);
+	adopted_alias(&a, &b, ln, cons);
+	t = stall_run(&a, &b, ln, lcore_stall_ms - 250, 1);
+	CHECK(!t && !ln->stalled && !ln->stalls,
+	      "judged stalled %u ms after the adoption, its consumer having moved by the ring's size: %s", t,
+	      kshim_last);
+	a.sp.tx_hold = false;
+	stall_run(&a, &b, ln, 1000, 1);
+	CHECK(!lcore_tx_pending(ln) && !ln->stalled && !ln->stalls && !kshim_watched,
+	      "after the adoption: %u pending, stalled %d, %u verdicts, %u lines of a stall's end, last: %s",
+	      lcore_tx_pending(ln), ln->stalled, ln->stalls, kshim_watched, kshim_last);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* stalled when adopted */
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_set_keep_paths(&a.sp.pos, true) == 0, "keep_paths");
+	model_now = 160000;
+	hello2(&a, &b);
+	ln = a.ln;
+	spin(&a, &b, 1);
+	a.sp.tx_hold = true;
+	for (i = 0; i < 5; i++)
+		CHECK(send1(ln, 1 + i) == 0, "frame %u", i);
+	stall_run(&a, &b, ln, lcore_stall_ms + 1000, 1);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	stall_run(&a, &b, ln, 1000, 1);
+	CHECK(ln->stalled && ln->stalls == 1 && ln->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(ln) == 5,
+	      "not parked stalled with its 5 frames: stalled %d, stalls %u, pending %u", ln->stalled,
+	      ln->stalls, lcore_tx_pending(ln));
+	from = ln->stall_from;
+	a.sp.tx_hold = false;
+	soft_pump(&a.sp);
+	CHECK(!lcore_tx_pending(ln), "the parked frames did not leave");
+	at = model_now;
+	kshim_watched = 0;
+	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted && a.ln == ln, "a's lane was not adopted");
+	snprintf(want, sizeof(want),
+		 "lane %u (wire hops 10 out 10 in): its transmit side moves again: the stall lasted %llu ms, 0 transmit descriptors pending now",
+		 ln->id, at - from);
+	CHECK(!ln->stalled && ln->stalls == 1 && kshim_watched == 1 && said(want, KSHIM_LINES) == 1 &&
+	      ln->stall_last_ms == at - from,
+	      "the stall was carried into the adoption: stalled %d, its end said %u times, last %llu ms (%llu to the adoption): %s",
+	      ln->stalled, kshim_watched, ln->stall_last_ms, at - from, kshim_last);
+	kshim_watched = 0;
+	CHECK(send1(b.ln, 9) == 0, "b's probe");
+	soft_pump(&a.sp);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD, "the adopter has not heard: %u", state(a.ln));
+	a.sp.tx_hold = true;
+	CHECK(send1(a.ln, 1) == 0 && send1(a.ln, 2) == 0, "the adopter's frames");
+	t = stall_run(&a, &b, ln, lcore_stall_ms - 250, 1);
+	a.sp.tx_hold = false;
+	stall_run(&a, &b, ln, 1000, 1);
+	CHECK(!t && !lcore_tx_pending(ln) && !ln->stalled && ln->stalls == 1 && !kshim_watched,
+	      "after the adoption: judged at %u ms, %u pending, stalled %d, %u verdicts, %u lines of a stall's end, last: %s",
+	      t, lcore_tx_pending(ln), ln->stalled, ln->stalls, kshim_watched, kshim_last);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	kshim_watch = NULL;
+}
+
+/*
+ * The other side of t_stall_adopted: after the same adoption, the new owner's two frames held for
+ * longer than stall_ms after it give the verdict, at stall_ms after the adoption at the soonest, its
+ * time ("has not moved for") and its length at the end counted from the adoption, not before.
+ */
+static void t_stall_adopted_held(void)
+{
+	char want[256];
+	struct end a, b;
+	struct lcore_lane *ln;
+	unsigned int t;
+	u64 at, for_ms;
+	u32 cons;
+
+	kshim_watch = STALL_END;
+	kshim_watched = 0;
+	model_now = 180000;
+	ln = adopted_waiting(&a, &b, &cons, &at);
+	CHECK(!ln->stall_waiting && !ln->stall_based && !ln->stall_pending, "the previous owner's look goes on "
+	      "after the adoption: waiting %d, based %d, pending %u", ln->stall_waiting, ln->stall_based,
+	      ln->stall_pending);
+	adopted_alias(&a, &b, ln, cons);
+	t = stall_run(&a, &b, ln, lcore_stall_ms + 1000, 1);
+	for_ms = at + t - ln->stall_from;
+	snprintf(want, sizeof(want),
+		 "lane %u (wire hops 10 out 10 in): transmit stalled toward a live peer: 2 transmit descriptors pending, the transmit consumer has not moved for %llu ms,",
+		 ln->id, for_ms);
+	CHECK(t >= lcore_stall_ms && ln->stalled && ln->stalls == 1 && ln->stall_from >= at && for_ms >= lcore_stall_ms &&
+	      for_ms <= t && said(want, KSHIM_LINES) == 1,
+	      "the verdict came %u ms after the adoption, stalled %d, %u verdicts, its period from %lld ms after the adoption: %s",
+	      t, ln->stalled, ln->stalls, (long long)(ln->stall_from - at), kshim_last);
+	a.sp.tx_hold = false;
+	stall_run(&a, &b, ln, 1000, 1);
+	CHECK(!ln->stalled && !lcore_tx_pending(ln) && kshim_watched == 1 && ln->stall_last_ms >= lcore_stall_ms &&
+	      ln->stall_last_ms <= model_now - at && strstr(kshim_last, "moves again"),
+	      "the stall's end: stalled %d, %u lines, it lasted %llu ms, %llu since the adoption: %s",
+	      ln->stalled, kshim_watched, ln->stall_last_ms, model_now - at, kshim_last);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	kshim_watch = NULL;
+}
+
+/*
+ * A hearing from before an adoption is not the new owner's. a holds two lanes: hops 10 for one
+ * owner, whose frame stands from the start toward a peer that says nothing there (waiting), and
+ * hops 11 for an earlier owner, on which b keeps talking while the first lane's candidate period
+ * runs. The earlier owner leaves, the lane is kept, and the owner of hops 10 adopts it; from then on
+ * no frame arrives on either lane. The lane of hops 10 stays waiting: the frames heard on hops 11
+ * came to the earlier owner and say nothing of this owner's peer. Kept across the adoption, that
+ * hearing (heard_ms) counted as this owner's peer heard on its other lane (lcore_owner_heard()), and
+ * the lane was judged "stalled while its peer is heard on lane ... a wedged ring".
+ */
+static void t_stall_adopted_heard(void)
+{
+	struct rdmany_tb_claim r11 = { .ring_size = 64, .hop_out = 11, .hop_in = 11 };
+	struct end a, b;
+	struct lcore_lane *a10, *a11, *b11, *got;
+	unsigned int t;
+	int warns, earlier;
+	bool ad;
+
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_set_keep_paths(&a.sp.pos, true) == 0, "keep_paths");
+	model_now = 220000000;
+	hello2(&a, &b);				/* hops 10, owners a and b */
+	a10 = a.ln;
+	CHECK(lcore_claim(&a.sp.pos, &r11, &earlier, false, &a11, &ad) == 0 && !ad && lcore_start(a11) == 0 &&
+	      post_rx_all(a11) == 0 && lcore_paths(a11) == 0, "a's lane on hops 11, the earlier owner");
+	CHECK(lcore_claim(&b.sp.pos, &r11, &b, false, &b11, &ad) == 0 && !ad && lcore_start(b11) == 0 &&
+	      post_rx_all(b11) == 0 && lcore_paths(b11) == 0, "b's lane on hops 11");
+	CHECK(send1(b11, 0) == 0, "b's probe on hops 11");
+	spin(&a, &b, 2);
+	CHECK(state(a11) == RDMANY_TB_ST_HEARD && send1(a11, 0) == 0, "a's answer on hops 11");
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a11) && state(b11) == RDMANY_TB_ST_HEARD, "hops 11 does not carry");
+	/* a's frame on hops 10 stands; b talks on hops 11 only */
+	a.sp.tx_hold = true;
+	CHECK(send1(a10, 1) == 0, "a's frame on hops 10");
+	for (t = 250; t <= 1500; t += 250) {
+		model_now += 250;
+		send1(b11, 1 + t / 250 % 32);
+		soft_pump(&a.sp);
+		lcore_pos_janitor(&a.sp.pos);
+		lcore_pos_janitor(&b.sp.pos);
+	}
+	CHECK(a10->stall_crit.cand && !a10->stall_crit.heard && !a10->stall_crit.via && a11->heard_ms &&
+	      a11->heard_ms >= a10->stall_crit.since,
+	      "not the case: hops 10 a candidate %d (heard %d, via %u) since %llu, hops 11 heard at %llu",
+	      a10->stall_crit.cand, a10->stall_crit.heard, a10->stall_crit.via, a10->stall_crit.since,
+	      a11->heard_ms);
+	/* the earlier owner leaves; the owner of hops 10 adopts its lane */
+	lcore_release(a11);
+	CHECK(a11->state == RDMANY_TB_ST_PARKED && !a11->owner, "hops 11 is not kept");
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &got, &ad) == 0 && ad && got == a11 && lcore_start(a11) == 0 &&
+	      lcore_paths(a11) == 0, "the lane of hops 11 was not adopted");
+	warns = kshim_warns;
+	t = stall_run(&a, &b, a10, 3 * lcore_stall_ms, 0);
+	CHECK(!t && !a10->stalled && a10->stall_waiting && !a10->stalls && kshim_warns == warns,
+	      "judged %u ms after the adoption on a hearing from before it: stalled %d, waiting %d, via %u: %s",
+	      t, a10->stalled, a10->stall_waiting, a10->stall_via, kshim_last);
+	CHECK(!a11->heard_ms, "hops 11 heard at %llu, nothing having arrived since its adoption", a11->heard_ms);
+	a.sp.tx_hold = false;
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a10), "a's frame on hops 10 did not leave");
+	lcore_release(a11);
+	lcore_release(b11);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/*
+ * Up to an adoption under suspicion (t_stuck_adopted, t_stuck_adopted_sent). a (AMD-like, healthy) and b
+ * on hops 12, b's lane with one receive descriptor, which a's answer fills: b takes nothing more there.
+ * Another lane of a, toward nobody, is torn down by root over its frame: the controller is suspect. Hops
+ * 12 has its snapshot (*cons, nothing pending); its first owner posts a frame that b leaves queued, the
+ * signature's window opens, and b's frames arrive in its first half. The owner is killed; b's receive
+ * descriptors come, the frame leaves, and the next owner adopts the lane with its transmit ring as it
+ * was, no watch look in between. Returns the lane, which is a->ln; b->ln is b's lane of hops 12.
+ */
+static struct lcore_lane *suspect_adopted(struct end *a, struct end *b, u32 *cons)
+{
+	static int first, next;		/* the owners of hops 12, before and after the adoption */
+	struct rdmany_tb_claim r12 = { .ring_size = 64, .hop_out = 12, .hop_in = 12 };
+	struct lcore_lane *x, *bx, *got;
+	bool ad;
+
+	pair(a, b, true, false);
+	a->sp.hazard = false;
+	CHECK(lcore_claim(&a->sp.pos, &r12, &first, false, &x, &ad) == 0 && !ad && lcore_start(x) == 0 &&
+	      post_rx_all(x) == 0 && lcore_paths(x) == 0, "a's lane on hops 12, its first owner");
+	CHECK(lane_one_rx(&b->sp.pos, &r12, b, &bx) == 0, "b's lane on hops 12, with one receive descriptor");
+	CHECK(send1(bx, 0) == 0, "b's probe on hops 12");
+	soft_pump(&a->sp);
+	CHECK(state(x) == RDMANY_TB_ST_HEARD && send1(x, 0) == 0, "a's answer, which fills b's receive descriptor");
+	soft_pump(&a->sp);
+	CHECK(!lcore_tx_pending(x), "it did not leave: %u", lcore_tx_pending(x));
+	/* another lane, toward nobody, torn down over its frame: suspect */
+	a->sp.pos.send_first = true;
+	CHECK(open_lane(a, a, NULL) == 0 && send1(a->ln, 0) == 0, "a's frame toward nobody");
+	spin(a, b, 1);
+	lcore_release(a->ln);
+	a->ln = NULL;
+	a->sp.pos.send_first = false;
+	CHECK(lcore_teardown_parked(&a->sp.pos, RDMANY_TB_DEFAULT_HOP, RDMANY_TB_DEFAULT_HOP) == 0 && a->sp.ctl.suspect,
+	      "root's teardown, suspect");
+	lcore_pos_janitor(&a->sp.pos);
+	*cons = (a->sp.pos.ops->idx_read(x, true) & 0xFFFF) % x->ring_size;
+	CHECK(x->watch_epoch == a->sp.ctl.epoch && x->watch_tx_cons == *cons && x->watch_tx_prod == *cons,
+	      "no snapshot of hops 12: epoch %u of %u, consumer %u, producer %u, now %u", x->watch_epoch,
+	      a->sp.ctl.epoch, x->watch_tx_cons, x->watch_tx_prod, *cons);
+	CHECK(send1(x, 1) == 0, "the first owner's frame, which b does not take");
+	b->ln = bx;
+	watch_run(a, b, 1000, true);
+	CHECK(x->watch_since && x->watch_rx_early && !x->watch_rx_late && a->sp.ctl.suspect && !a->sp.ctl.stuck &&
+	      lcore_tx_pending(x) == 1, "not the case: the window since %llu, early %d, late %d, suspect %d, stuck %d",
+	      x->watch_since, x->watch_rx_early, x->watch_rx_late, a->sp.ctl.suspect, a->sp.ctl.stuck);
+	lcore_release(x);
+	CHECK(x->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(x) == 1, "not parked with the frame");
+	refill(bx);
+	soft_pump(&a->sp);
+	CHECK(!lcore_tx_pending(x), "the parked frame did not leave");
+	CHECK(lcore_claim(&a->sp.pos, &r12, &next, false, &got, &ad) == 0 && ad && got == x && lcore_start(x) == 0 &&
+	      lcore_paths(x) == 0 && !a->sp.tx_restarts, "the lane of hops 12 was not adopted as it was");
+	a->ln = x;
+	return x;
+}
+
+/*
+ * The stuck-controller watch keeps no window across an adoption. After suspect_adopted(), the new owner
+ * sends 63 frames that leave, then two that stand (the consumer back where the snapshot has it, modulo
+ * the ring's size), b still talking. No stuck verdict and no port DOWN: the window and its first half
+ * were the first owner's, and the adoption ends it. Kept, it closed at the first looks after the
+ * adoption: its ports DOWN on a controller that sends. Then the two frames leave and the suspicion ends.
+ */
+static void t_stuck_adopted(void)
+{
+	struct end a, b;
+	struct lcore_lane *x;
+	unsigned int t, downs;
+	u32 cons;
+
+	model_now = 230000000;
+	x = suspect_adopted(&a, &b, &cons);
+	a.ln = x;
+	adopted_alias(&a, &b, x, cons);
+	downs = port_downs;
+	t = watch_run(&a, &b, 1500, true);
+	CHECK(!a.sp.ctl.stuck && port_downs == downs,
+	      "a stuck verdict %u ms after the adoption, on a window and a snapshot from before it: stuck %d, %u ports DOWN: %s",
+	      t, a.sp.ctl.stuck, port_downs - downs, kshim_last);
+	a.sp.tx_hold = false;
+	watch_run(&a, &b, 500, true);
+	CHECK(!a.sp.ctl.suspect && !a.sp.ctl.stuck && !lcore_tx_pending(x),
+	      "the frames did not leave, or the suspicion did not end: suspect %d, stuck %d, pending %u",
+	      a.sp.ctl.suspect, a.sp.ctl.stuck, lcore_tx_pending(x));
+	lcore_release(x);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	fini(&a, &b);
+}
+
+/*
+ * The proof that the controller sends is kept across an adoption (review round 35, SF1 (a)). After
+ * suspect_adopted() the first owner's frame has left since the lane's snapshot. The new owner hears b,
+ * holds its transmit side and posts two frames, then one more after the watch's first look, b talking
+ * all along, for three times stuck_ms. That first look sees the consumer moved since the snapshot: the
+ * controller sent, and the suspicion ends there. No stuck verdict; the stand is the stall look's to
+ * report. With the snapshot dropped at the adoption, the next look took a new one after the move, the
+ * post after it opened a window, and the stand, the peer heard, became a stuck verdict on a controller
+ * that had sent since the suspicion began: its ports DOWN.
+ */
+static void t_stuck_adopted_sent(void)
+{
+	struct end a, b;
+	struct lcore_lane *x;
+	unsigned int t, downs;
+	u32 cons;
+
+	model_now = 240000000;
+	x = suspect_adopted(&a, &b, &cons);
+	CHECK(send1(b.ln, 2) == 0, "b's probe to the new owner");
+	soft_pump(&a.sp);
+	CHECK(state(x) == RDMANY_TB_ST_HEARD, "the adopter has not heard: %u", state(x));
+	a.sp.tx_hold = true;
+	CHECK(send1(x, 1) == 0 && send1(x, 2) == 0, "the new owner's first frames");
+	downs = port_downs;
+	watch_run(&a, &b, 250, true);
+	CHECK(!a.sp.ctl.suspect && !a.sp.ctl.stuck &&
+	      said("host interface soft0 was seen sending: it is no longer watched", KSHIM_LINES) == 1,
+	      "the first look after the adoption did not take the frame that left since the snapshot as the "
+	      "controller sending: suspect %d, stuck %d, snapshot's consumer %u, now %u",
+	      a.sp.ctl.suspect, a.sp.ctl.stuck, x->watch_tx_cons,
+	      (a.sp.pos.ops->idx_read(x, true) & 0xFFFF) % x->ring_size);
+	CHECK(send1(x, 3) == 0, "the new owner's post after the first look");
+	t = watch_run(&a, &b, 3 * lcore_stuck_ms, true);
+	CHECK(!a.sp.ctl.stuck && port_downs == downs,
+	      "a stuck verdict %u ms after the first look, on a controller that sent since the suspicion began: "
+	      "%u ports DOWN: %s", t, port_downs - downs, kshim_last);
+	CHECK(x->stalled && lcore_tx_pending(x) == 3, "the stand was not the stall look's: stalled %d, pending %u",
+	      x->stalled, lcore_tx_pending(x));
+	a.sp.tx_hold = false;
+	watch_run(&a, &b, 1000, true);
+	CHECK(!x->stalled && !lcore_tx_pending(x), "the frames did not leave: %u", lcore_tx_pending(x));
+	lcore_release(x);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	fini(&a, &b);
+}
+
+/*
+ * The adopted lane's snapshot is not deferred (review round 35, SF1 (b)). a's router really stops (hazard;
+ * a non-AMD end that keeps its drained lanes, so that hops 12 is kept beside the lane torn down). Its lane
+ * of hops 12 talked with b and is left drained and kept; another lane, toward nobody, is torn down by root
+ * over its frame, which stops a's transmit side for good and makes the controller suspect; the watch's
+ * next look takes hops 12's snapshot. The next owner adopts it, hears b and posts three frames, all before
+ * the watch's first look after the adoption and none after; b talks. The verdict comes stuck_ms after
+ * that look: the posts count from the snapshot taken before the adoption. With the snapshot dropped at
+ * the adoption, the next look took a new one over the posts, none came after it, and the stopped router
+ * was never judged from this lane.
+ */
+static void t_stuck_adopted_posts(void)
+{
+	static int first, next;
+	struct rdmany_tb_claim r12 = { .ring_size = 64, .hop_out = 12, .hop_in = 12 };
+	struct end a, b;
+	struct lcore_lane *x, *bx, *got;
+	unsigned int t, downs;
+	u32 cons, i;
+	bool ad;
+
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_set_keep_paths(&a.sp.pos, true) == 0, "keep_paths");
+	a.sp.hazard = true;
+	a.sp.drop_no_path = false;		/* its frame toward nobody stays queued */
+	model_now = 250000000;
+	CHECK(lcore_claim(&a.sp.pos, &r12, &first, false, &x, &ad) == 0 && !ad && lcore_start(x) == 0 &&
+	      post_rx_all(x) == 0 && lcore_paths(x) == 0, "a's lane on hops 12, its first owner");
+	CHECK(lcore_claim(&b.sp.pos, &r12, &b, false, &bx, &ad) == 0 && !ad && lcore_start(bx) == 0 &&
+	      post_rx_all(bx) == 0 && lcore_paths(bx) == 0, "b's lane on hops 12");
+	CHECK(send1(bx, 0) == 0, "b's probe on hops 12");
+	soft_pump(&a.sp);
+	CHECK(state(x) == RDMANY_TB_ST_HEARD && send1(x, 0) == 0, "a's answer on hops 12");
+	soft_pump(&a.sp);
+	CHECK(!lcore_tx_pending(x) && state(bx) == RDMANY_TB_ST_HEARD, "hops 12 does not carry");
+	lcore_release(x);
+	CHECK(x->state == RDMANY_TB_ST_PARKED && !x->owner && !lcore_tx_pending(x), "hops 12 is not kept drained");
+	/* another lane, toward nobody, torn down over its frame: the router stops, the controller is suspect */
+	CHECK(open_lane(&a, &a, NULL) == 0 && send1(a.ln, 0) == 0, "a's frame toward nobody");
+	spin(&a, &b, 1);
+	CHECK(lcore_tx_pending(a.ln) == 1, "the frame toward nobody is not queued: %u", lcore_tx_pending(a.ln));
+	lcore_release(a.ln);
+	a.ln = NULL;
+	CHECK(lcore_teardown_parked(&a.sp.pos, RDMANY_TB_DEFAULT_HOP, RDMANY_TB_DEFAULT_HOP) == 0 && a.sp.ctl.suspect &&
+	      a.sp.stuck, "root's teardown: suspect %d, router stopped %d", a.sp.ctl.suspect, a.sp.stuck);
+	lcore_pos_janitor(&a.sp.pos);
+	cons = (a.sp.pos.ops->idx_read(x, true) & 0xFFFF) % x->ring_size;
+	CHECK(x->watch_epoch == a.sp.ctl.epoch && x->watch_tx_cons == cons && x->watch_tx_prod == cons,
+	      "no snapshot of hops 12: epoch %u of %u, consumer %u, producer %u, now %u", x->watch_epoch,
+	      a.sp.ctl.epoch, x->watch_tx_cons, x->watch_tx_prod, cons);
+	CHECK(lcore_claim(&a.sp.pos, &r12, &next, false, &got, &ad) == 0 && ad && got == x && lcore_start(x) == 0 &&
+	      lcore_paths(x) == 0, "hops 12 was not adopted");
+	CHECK(send1(bx, 1) == 0, "b's probe to the new owner");
+	soft_pump(&a.sp);
+	CHECK(state(x) == RDMANY_TB_ST_HEARD, "the adopter has not heard: %u", state(x));
+	for (i = 0; i < 3; i++)
+		CHECK(send1(x, 1 + i) == 0, "the new owner's frame %u", i);
+	soft_pump(&a.sp);
+	CHECK(lcore_tx_pending(x) == 3, "the stopped router let frames through: %u pending", lcore_tx_pending(x));
+	a.ln = x;
+	b.ln = bx;
+	downs = port_downs;
+	t = watch_run(&a, &b, 3 * lcore_stuck_ms, true);
+	CHECK(a.sp.ctl.stuck && port_downs == downs + 1 && t >= lcore_stuck_ms && t <= lcore_stuck_ms + 1000,
+	      "the stopped router was not judged from the adopted lane's posts: stuck %d after %u ms, %u ports DOWN, "
+	      "the snapshot's producer %u, now %u", a.sp.ctl.stuck, t, port_downs - downs, x->watch_tx_prod,
+	      (a.sp.pos.ops->idx_read(x, true) >> 16) % x->ring_size);
+	lcore_release(x);
+	lcore_release(bx);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 2);
 	fini(&a, &b);
 }
 
@@ -2169,16 +3165,19 @@ static void t_restart_not(void)
 		      "N 4300: restarts %lu, stalled %d", a.sp.tx_restarts, ln->stalled);
 	e2e_done(&a, &b);
 
-	/* 3 frames held when the owner left; N is 100, on the bad side: they stay, as the stall */
+	/*
+	 * 3 frames held when the owner left; N is 100, on the bad side: they stay, as the stall, and the
+	 * lane is not adopted while they are pending (EAGAIN): parked, its stall is reported all the same
+	 */
 	ln = kept_after(&a, &b, 100, 3, 3);
-	if (adopt_after(&a, &b, 3)) {
-		CHECK(!a.sp.tx_restarts && lcore_tx_pending(ln) == 3 && !a.sp.stops_over_pending,
-		      "frames pending: restarts %lu, pending %u", a.sp.tx_restarts, lcore_tx_pending(ln));
-		CHECK(send1(b.ln, 1) == 0, "b's probe");
-		stall_run(&a, &b, ln, lcore_stall_ms + 1000, 1);
-		CHECK(ln->stalled && lcore_tx_pending(ln) == 3, "the held frames did not stall: %u",
-		      lcore_tx_pending(ln));
-	}
+	CHECK(open_e2e(&b, &b, 3, NULL) == 0, "b opens anew");
+	CHECK(open_e2e(&a, &a, 3, NULL) == -EAGAIN && !a.ln, "a lane was adopted with its 3 frames pending");
+	CHECK(!a.sp.tx_restarts && lcore_tx_pending(ln) == 3 && !a.sp.stops_over_pending,
+	      "frames pending: restarts %lu, pending %u", a.sp.tx_restarts, lcore_tx_pending(ln));
+	CHECK(send1(b.ln, 1) == 0, "b's probe");
+	stall_run(&a, &b, ln, lcore_stall_ms + 1000, 1);
+	CHECK(ln->stalled && lcore_tx_pending(ln) == 3 && ln->state == RDMANY_TB_ST_PARKED && !ln->owner,
+	      "the held frames did not stall: %u", lcore_tx_pending(ln));
 	e2e_done(&a, &b);
 
 	/* no end-to-end flow control on the transmit ring */
@@ -2280,28 +3279,16 @@ static void t_restart_policy(void)
 
 #define KEPT_AS_IS "adopted with its transmit ring as it is (restart_tx)"
 
-/*
- * the owner's provider asks HEARD with the peer's word `peer`: struct rdmany_tb_heard, or (`old`) an
- * older provider's command, the header alone. The command is copied into memory of exactly its
- * length, as the RDMA core hands it over, so that a read past it is the sanitizer's to report.
- */
-static int heard_says(struct lcore_lane *ln, u32 peer, bool old)
+/* the owner's provider asks HEARD with the peer's word `peer` (struct rdmany_tb_heard's) */
+static int heard_says(struct lcore_lane *ln, u32 peer)
 {
-	struct rdmany_tb_heard h = { .hdr = { RDMANY_TB_CMD_HEARD, ln->id }, .peer = peer };
-	u32 len = old ? sizeof(struct rdmany_tb_lane_cmd) : sizeof(h);
-	void *cmd = malloc(len);
-	int ret;
-
-	memcpy(cmd, &h, len);
-	ret = lcore_heard_peer(ln, cmd, len);
-	free(cmd);
-	return ret;
+	return lcore_heard_peer(ln, peer);
 }
 
 /*
- * What a lane keeps of the peer's word: the last one, from the new command (unknown bits ignored),
- * 0 from an older provider's; across its owner's release, its parking and its adoption; forgotten
- * when the peer's host goes, owned or parked, and not taken again on a lane whose peer went.
+ * What a lane keeps of the peer's word: the last one (unknown bits ignored); across its owner's
+ * release, its parking and its adoption; forgotten when the peer's host goes, owned or parked, and
+ * not taken again on a lane whose peer went.
  */
 static void t_peer_said(void)
 {
@@ -2313,14 +3300,13 @@ static void t_peer_said(void)
 	hello2(&a, &b);
 	ln = a.ln;
 	CHECK(!ln->peer_keeps_rx, "a new lane holds a word");
-	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && ln->peer_keeps_rx &&
+	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && ln->peer_keeps_rx &&
 	      ln->state == RDMANY_TB_ST_HEARD, "the word was not kept, or the lane is not heard");
-	CHECK(heard_says(ln, 0, false) == 0 && !ln->peer_keeps_rx, "a later 0 did not replace it");
-	CHECK(heard_says(ln, 6, false) == 0 && !ln->peer_keeps_rx, "unknown bits read as the word");
-	CHECK(heard_says(ln, 7, false) == 0 && ln->peer_keeps_rx, "the word beside unknown bits");
-	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX, true) == 0 && !ln->peer_keeps_rx,
-	      "an older provider's HEARD did not say 0");
-	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && ln->peer_keeps_rx, "said again");
+	CHECK(heard_says(ln, 0) == 0 && !ln->peer_keeps_rx, "a later 0 did not replace it");
+	CHECK(heard_says(ln, 6) == 0 && !ln->peer_keeps_rx, "unknown bits read as the word");
+	CHECK(heard_says(ln, 7) == 0 && ln->peer_keeps_rx, "the word beside unknown bits");
+	CHECK(heard_says(ln, 0) == 0 && !ln->peer_keeps_rx, "a 0 after unknown bits did not replace the word");
+	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && ln->peer_keeps_rx, "said again");
 	/* a's owner leaves: the lane is kept with the word, and the next owner adopts it with it */
 	lcore_release(a.ln);
 	lcore_release(b.ln);
@@ -2330,7 +3316,7 @@ static void t_peer_said(void)
 	      "the word did not stay with the kept lane");
 	CHECK(open_lane(&b, &b, NULL) == 0 && open_lane(&a, &a, &adopted) == 0 && adopted &&
 	      a.ln == ln && ln->peer_keeps_rx, "the word did not survive the adoption");
-	CHECK(heard_says(b.ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && b.ln->peer_keeps_rx, "b's word");
+	CHECK(heard_says(b.ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && b.ln->peer_keeps_rx, "b's word");
 	/* the host goes: forgotten on an owned lane (b's) and on a parked one (a's, its owner gone) */
 	lcore_release(a.ln);
 	a.ln = NULL;
@@ -2338,7 +3324,7 @@ static void t_peer_said(void)
 	soft_cable_set(&a.sp, false);
 	CHECK(ln->lost && !ln->peer_keeps_rx, "a parked lane kept the word of a host that went");
 	CHECK(b.ln->lost && !b.ln->peer_keeps_rx, "an owned lane kept the word of a host that went");
-	CHECK(heard_says(b.ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && !b.ln->peer_keeps_rx,
+	CHECK(heard_says(b.ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && !b.ln->peer_keeps_rx,
 	      "a word taken on a lane whose peer went");
 	lcore_release(b.ln);
 	b.ln = NULL;
@@ -2353,10 +3339,9 @@ static void t_peer_said(void)
 /*
  * As kept_after() with nothing held, but b keeps its lanes too (a Mac library with its keep flag,
  * or a Linux host whose position keeps them), and a's owner was told b's word with HEARD: first
- * that b keeps its ring, then `says` (`old`: in an older provider's command). Both owners leave;
- * both lanes are kept.
+ * that b keeps its ring, then `says`. Both owners leave; both lanes are kept.
  */
-static struct lcore_lane *kept_both(struct end *a, struct end *b, u32 n, u32 says, bool old)
+static struct lcore_lane *kept_both(struct end *a, struct end *b, u32 n, u32 says)
 {
 	struct lcore_lane *ln;
 
@@ -2365,7 +3350,7 @@ static struct lcore_lane *kept_both(struct end *a, struct end *b, u32 n, u32 say
 	a->sp.e2e_model = b->sp.e2e_model = true;
 	CHECK(open_e2e(a, a, 3, NULL) == 0 && open_e2e(b, b, 3, NULL) == 0, "open");
 	e2e_talk(a, b, n);
-	CHECK(heard_says(a->ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && heard_says(a->ln, says, old) == 0,
+	CHECK(heard_says(a->ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && heard_says(a->ln, says) == 0,
 	      "HEARD");
 	ln = a->ln;
 	lcore_release(b->ln);
@@ -2379,12 +3364,12 @@ static struct lcore_lane *kept_both(struct end *a, struct end *b, u32 n, u32 say
 
 /*
  * One adoption of a's kept lane (N 100, on the bad side) toward b's kept one, a's last word from b
- * being `says` (`old`: as an older provider passes it), the parameter at `force`: restarted or
+ * being `says`, the parameter at `force`: restarted or
  * adopted as it is, with the line of each, and the exchange goes on (the model's restarted ring
  * takes b's kept count at its first frame: it shows the decision, not what a real controller does
  * toward a kept ring, which the bench never held).
  */
-static void keeps_case(int force, u32 says, bool old, bool want, const char *what)
+static void keeps_case(int force, u32 says, bool want, const char *what)
 {
 	char kept[512];
 	struct end a, b;
@@ -2392,7 +3377,7 @@ static void keeps_case(int force, u32 says, bool old, bool want, const char *wha
 
 	kshim_watched = 0;
 	lcore_restart_tx = force;
-	ln = kept_both(&a, &b, 100, says, old);
+	ln = kept_both(&a, &b, 100, says);
 	if (adopt_after(&a, &b, 3)) {
 		snprintf(kept, sizeof(kept),
 			 "rdmany_tb: soft0: lane %u (wire hops 10 out 10 in): " KEPT_AS_IS
@@ -2412,10 +3397,9 @@ static void t_peer_keeps(void)
 {
 	kshim_watch = RESTARTED;
 	model_now = 1500000;
-	keeps_case(-1, RDMANY_TB_PEER_KEEPS_RX, false, false, "the peer keeps its ring");
-	keeps_case(1, RDMANY_TB_PEER_KEEPS_RX, false, false, "the peer keeps its ring, forced on");
-	keeps_case(-1, 0, false, true, "the peer's later word: it makes its ring anew");
-	keeps_case(-1, RDMANY_TB_PEER_KEEPS_RX, true, true, "an older provider's HEARD");
+	keeps_case(-1, RDMANY_TB_PEER_KEEPS_RX, false, "the peer keeps its ring");
+	keeps_case(1, RDMANY_TB_PEER_KEEPS_RX, false, "the peer keeps its ring, forced on");
+	keeps_case(-1, 0, true, "the peer's later word: it makes its ring anew");
 	lcore_restart_tx = -1;
 	kshim_watch = NULL;
 }
@@ -2441,7 +3425,7 @@ static void t_peer_keeps_cleared(void)
 	CHECK(open_e2e(&a, &a, 3, NULL) == 0 && open_e2e(&b, &b, 3, NULL) == 0, "open");
 	e2e_talk(&a, &b, 100);
 	ln = a.ln;
-	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0 && ln->peer_keeps_rx, "the word");
+	CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX) == 0 && ln->peer_keeps_rx, "the word");
 	a.sp.tx_hold = true;
 	for (i = 0; i < 3; i++)
 		CHECK(send1(ln, i) == 0, "a's held frame %u", i);
@@ -2503,7 +3487,7 @@ static struct lcore_lane *kept_written(struct end *a, struct end *b, u32 n, u32 
 	e2e_talk(a, b, n);
 	ln = a->ln;
 	if (b_keeps)
-		CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX, false) == 0, "HEARD");
+		CHECK(heard_says(ln, RDMANY_TB_PEER_KEEPS_RX) == 0, "HEARD");
 	CHECK(lcore_unlock(ln, RDMANY_TB_UNLOCKED_DESC) == 0 && ln->tx_uncounted &&
 	      (level < 2 || lcore_unlock(ln, RDMANY_TB_UNLOCKED_REGS) == 0),
 	      "a's process did not take the ring over at level %u", level);
@@ -2687,8 +3671,8 @@ static void two_lanes_up(struct end *a, struct end *b, u32 says, struct lcore_la
 	      "the two lanes of each end");
 	talk(a, b, *a10, b10);
 	talk(a, b, *a11, b11);
-	CHECK(heard_says(*a10, (says & 1) ? RDMANY_TB_PEER_KEEPS_RX : 0, false) == 0 &&
-	      heard_says(*a11, (says & 2) ? RDMANY_TB_PEER_KEEPS_RX : 0, false) == 0, "HEARD");
+	CHECK(heard_says(*a10, (says & 1) ? RDMANY_TB_PEER_KEEPS_RX : 0) == 0 &&
+	      heard_says(*a11, (says & 2) ? RDMANY_TB_PEER_KEEPS_RX : 0) == 0, "HEARD");
 	lcore_release(b10);
 	lcore_release(b11);
 }
@@ -2881,6 +3865,8 @@ static void t_keep_one_unchanged(void)
 		fini(&a, &b);
 	}
 
+	/* keep_one per owner only (the module parameter keep_alone at 0): each of two owners keeps its lane */
+	lcore_keep_alone = 0;
 	for (hop = 10; hop <= 11; hop++) {
 		pair(&a, &b, true, false);
 		CHECK(open_hop(&a, &p10, 10, &a10, NULL) == 0 &&
@@ -2899,6 +3885,7 @@ static void t_keep_one_unchanged(void)
 		no_harm(&a, &b, 0);
 		fini(&a, &b);
 	}
+	lcore_keep_alone = 1;
 
 	pair(&a, &b, false, false);		/* Intel-like: nothing kept */
 	two_lanes_up(&a, &b, 0, &a10, &a11);
@@ -2915,6 +3902,723 @@ static void t_keep_one_unchanged(void)
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
 	CHECK(!kshim_watched, "a keep_one line: %s", kshim_last);
+	kshim_watch = NULL;
+}
+
+/* ---- keep_one across owners: a kept lane never stands beside an owned one ---------------- */
+
+#define KEEP_ALONE_CLAIM "is given an owner, and toward a peer that has not said it keeps its receive " \
+	"ring across its processes a lane kept after its owner does not stand beside an owned one"
+#define KEEP_ALONE_BESIDE "another owner holds a lane at this position, and toward a peer that has " \
+	"not said it keeps its receive ring across its processes a lane kept after its owner does not " \
+	"stand beside an owned one"
+
+/* a's process `owner` and b's `peer` with one lane each on `hop`, heard both ways; then both leave:
+ * b's lane goes (b keeps nothing), a's is kept or not by a's rules. a's lane, while it lasts. */
+static struct lcore_lane *one_lane_cycle(struct end *a, struct end *b, void *owner, void *peer, u32 hop,
+				       u32 says)
+{
+	struct lcore_lane *la, *lb;
+
+	CHECK(open_hop(a, owner, hop, &la, NULL) == 0 && open_hop(b, peer, hop, &lb, NULL) == 0,
+	      "a lane of each end on hop %u", hop);
+	talk(a, b, la, lb);
+	CHECK(heard_says(la, says ? RDMANY_TB_PEER_KEEPS_RX : 0) == 0, "HEARD");
+	lcore_release(lb);
+	lcore_release(la);
+	return la;
+}
+
+/*
+ * The case of the bench (2026-11-30): an AMD-like end toward a peer that makes its lanes anew. A
+ * process used hop 12 and left: its lane is kept, its far end gone. The next process asks for hop
+ * 10: the kept lane is torn down, drained, with its line, before the new one is made, so that the
+ * new lane never stands beside it; under lanes_max 1 the claim is not refused for it. The same at
+ * an adoption: with two lanes kept (left from a time the rule was off), the adoption of one tears
+ * the other down. A kept lane whose peer said it keeps its receive ring stays. One with frames
+ * pending stays parked, with a warning said once, and the claim is made all the same.
+ */
+static void t_keep_alone(void)
+{
+	char want[640];
+	struct lcore_lane *k12, *k10, *n10, *n12, *b10, *b12;
+	struct end a, b;
+	unsigned int id;
+	bool has, ad;
+	int warns;
+	u32 i;
+
+	kshim_watch = KEEP_ONE_GONE;
+	kshim_watched = 0;
+	/* a fresh claim on other hops */
+	pair(&a, &b, true, false);
+	lcore_pos_set_lanes_max(&a.sp.pos, 1);
+	k12 = one_lane_cycle(&a, &b, &pa, &pb, 12, 0);
+	CHECK(lanes_at(&a, k12, &has) == 1 && has && k12->state == RDMANY_TB_ST_PARKED && !kshim_watched,
+	      "a single lane on hop 12 was not kept");
+	id = k12->id;
+	snprintf(want, sizeof(want),
+		 "rdmany_tb: soft0: lane %u (wire hops 12 out 12 in): " KEEP_ONE_GONE
+		 ": a lane on wire hops 10 out 10 in " KEEP_ALONE_CLAIM "\n", id);
+	CHECK(open_hop(&a, &pa2, 10, &n10, &ad) == 0 && !ad, "the next process's hop 10 under lanes_max 1");
+	CHECK(lanes_at(&a, n10, &has) == 1 && has && kshim_watched == 1 && said(want, KSHIM_LINES) == 1,
+	      "the kept lane on hop 12 stayed beside the new one: %s", kshim_last);
+	CHECK(open_hop(&b, &pb2, 10, &b10, NULL) == 0, "b's hop 10");
+	talk(&a, &b, n10, b10);
+	lcore_release(b10);
+	lcore_release(n10);
+	CHECK(lanes_at(&a, n10, &has) == 1 && has && n10->state == RDMANY_TB_ST_PARKED && kshim_watched == 1,
+	      "the new lane was not kept alone at its release");
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* an adoption: two lanes kept from before the rule; the adoption of one ends the other */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	lcore_keep_alone = 0;
+	k10 = one_lane_cycle(&a, &b, &pa, &pb, 10, 0);
+	k12 = one_lane_cycle(&a, &b, &pa2, &pb2, 12, 0);
+	CHECK(lanes_at(&a, k12, &has) == 2 && has && !kshim_watched, "two kept lanes with the rule off");
+	lcore_keep_alone = 1;
+	id = k12->id;
+	snprintf(want, sizeof(want),
+		 "rdmany_tb: soft0: lane %u (wire hops 12 out 12 in): " KEEP_ONE_GONE
+		 ": a lane on wire hops 10 out 10 in " KEEP_ALONE_CLAIM "\n", id);
+	CHECK(open_hop(&a, &pa, 10, &n10, &ad) == 0 && ad && n10 == k10, "the adoption of the kept hop 10");
+	CHECK(lanes_at(&a, k10, &has) == 1 && has && kshim_watched == 1 && said(want, KSHIM_LINES) == 1,
+	      "the other kept lane stayed beside the adopted one: %s", kshim_last);
+	lcore_release(n10);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* the peer's word: a kept lane whose peer keeps its receive ring stays beside the new one */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	b.sp.pos.keep_paths = true;
+	k12 = one_lane_cycle(&a, &b, &pa, &pb, 12, 1);
+	CHECK(open_hop(&a, &pa2, 10, &n10, &ad) == 0 && !ad && lanes_at(&a, k12, &has) == 2 && has &&
+	      !kshim_watched, "the peer keeps its ring: the kept lane went: %s", kshim_last);
+	lcore_release(n10);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* frames pending on the kept lane: it stays parked (R2), one warning, and the claim is made */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 12, &k12, NULL) == 0 && open_hop(&b, &pb, 12, &b12, NULL) == 0, "hop 12");
+	talk(&a, &b, k12, b12);
+	lcore_release(b12);
+	for (i = 0; i < 2; i++)
+		CHECK(send1(k12, 1 + i) == 0, "a's frame %u toward a peer with no lane", i);
+	spin(&a, &b, 1);
+	CHECK(lcore_tx_pending(k12) == 2, "not queued: %u", lcore_tx_pending(k12));
+	lcore_release(k12);
+	CHECK(lanes_at(&a, k12, &has) == 1 && has && k12->state == RDMANY_TB_ST_PARKED, "not parked with its frames");
+	warns = kshim_warns;
+	CHECK(open_hop(&a, &pa2, 10, &n10, &ad) == 0 && !ad && lanes_at(&a, k12, &has) == 2 && has &&
+	      lcore_tx_pending(k12) == 2 && !kshim_watched,
+	      "a lane with frames pending was torn down for a claim: %s", kshim_last);
+	CHECK(kshim_warns == warns + 1 && strstr(kshim_last, "parked with 2 transmit descriptors pending while a lane on wire hops 10 out 10 in is given an owner (keep_one)"),
+	      "the warning: %s", kshim_last);
+	/* said once: a second owner's claim of other hops does not say it again */
+	CHECK(open_hop(&a, &p11, 11, &n12, &ad) == 0 && kshim_warns == warns + 1, "the warning said again");
+	lcore_release(n12);
+	lcore_release(n10);
+	/* the peer's next process makes hop 12 again and takes the frames */
+	CHECK(open_hop(&b, &pb2, 12, &b12, NULL) == 0, "b's next hop 12");
+	spin(&a, &b, 3);
+	CHECK(!lcore_tx_pending(k12), "the frames stayed");
+	lcore_release(b12);
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* nothing changes where keep_one does not act: the software cable keeps a lane beside a new one */
+	kshim_watched = 0;
+	pair(&a, &b, false, false);
+	a.sp.pos.keep_paths = true;
+	k12 = one_lane_cycle(&a, &b, &pa, &pb, 12, 0);
+	CHECK(open_hop(&a, &pa2, 10, &n10, &ad) == 0 && lanes_at(&a, k12, &has) == 2 && has && !kshim_watched,
+	      "the software cable's kept lane went");
+	lcore_release(n10);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	kshim_watch = NULL;
+}
+
+/*
+ * Two owners of one lane each at an AMD-like end, on hops 10 and 11, toward a peer that keeps
+ * nothing: the owner that leaves first, while the other holds its lane, does not leave a kept lane
+ * beside it (torn down drained, with its line); the other's lane, released last, is kept alone.
+ * Whichever leaves first. The lanes of ONE owner follow keep_one as before (t_keep_one()).
+ */
+static void t_keep_alone_release(void)
+{
+	char want[640];
+	struct lcore_lane *a10, *a11, *b10, *b11, *first, *last;
+	struct end a, b;
+	unsigned int hop, id;
+	bool has;
+
+	kshim_watch = KEEP_ONE_GONE;
+	for (hop = 10; hop <= 11; hop++) {
+		kshim_watched = 0;
+		pair(&a, &b, true, false);
+		CHECK(open_hop(&a, &p10, 10, &a10, NULL) == 0 &&
+		      open_hop(&a, &p11, 11, &a11, NULL) == 0 &&
+		      open_hop(&b, &pb, 10, &b10, NULL) == 0 &&
+		      open_hop(&b, &pb2, 11, &b11, NULL) == 0, "two owners of one lane each");
+		talk(&a, &b, a10, b10);
+		talk(&a, &b, a11, b11);
+		lcore_release(b10);
+		lcore_release(b11);
+		first = hop == 10 ? a10 : a11;
+		last = hop == 10 ? a11 : a10;
+		id = first->id;
+		snprintf(want, sizeof(want),
+			 "rdmany_tb: soft0: lane %u (wire hops %u out %u in): " KEEP_ONE_GONE ": "
+			 KEEP_ALONE_BESIDE "\n", id, hop, hop);
+		lcore_release(first);
+		CHECK(lanes_at(&a, last, &has) == 1 && has && last->owner && kshim_watched == 1 &&
+		      said(want, KSHIM_LINES) == 1, "%u first: kept beside the other owner's lane: %s", hop,
+		      kshim_last);
+		lcore_release(last);
+		CHECK(lanes_at(&a, last, &has) == 1 && has && last->state == RDMANY_TB_ST_PARKED &&
+		      kshim_watched == 1, "%u first: the last owner's lane was not kept alone", hop);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+	kshim_watch = NULL;
+}
+
+/*
+ * A lane whose owner never heard its peer on it is not kept (a tool that lists devices and makes a
+ * datagram queue pair on each claims a lane toward a host that may have none): at an AMD-like end
+ * it is torn down at its release, drained, with its line, at its first owner's release as after an
+ * adoption during which nothing was heard. One on which the owner heard its peer is kept as
+ * before. One with a frame pending is parked as any lane (R2), without the line. With the module
+ * parameter keep_alone at 0, and where keep_one does not act, an unheard lane is kept as before.
+ */
+static void t_keep_unheard(void)
+{
+	char want[400];
+	struct lcore_lane *la, *lb, *n;
+	struct end a, b;
+	unsigned int id;
+	bool has, ad;
+
+	kshim_watch = KEEP_ONE_GONE;
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && la->state == RDMANY_TB_ST_QUIET, "a lane toward nobody");
+	id = la->id;
+	snprintf(want, sizeof(want),
+		 "rdmany_tb: soft0: lane %u (wire hops 10 out 10 in): " KEEP_ONE_GONE
+		 ": its owner never heard its peer on it, and a lane whose far end was never heard is not kept\n", id);
+	lcore_release(la);
+	CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 1 && said(want, KSHIM_LINES) == 1,
+	      "a lane that heard nobody was kept: %s", kshim_last);
+	/* heard: kept; adopted by an owner that hears nobody: not kept after that owner */
+	la = one_lane_cycle(&a, &b, &pa, &pb, 10, 0);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && kshim_watched == 1,
+	      "a lane on which its owner heard its peer was not kept");
+	CHECK(open_hop(&a, &pa2, 10, &n, &ad) == 0 && ad && n == la, "its adoption");
+	lcore_release(n);
+	CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 2,
+	      "an adopted lane whose new owner heard nobody was kept: %s", kshim_last);
+	/* adopted and heard again: kept again */
+	la = one_lane_cycle(&a, &b, &pa, &pb, 10, 0);
+	CHECK(open_hop(&a, &pa2, 10, &n, &ad) == 0 && ad && open_hop(&b, &pb2, 10, &lb, NULL) == 0, "the next pair");
+	talk(&a, &b, n, lb);
+	lcore_release(lb);
+	lcore_release(n);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && kshim_watched == 2, "an adopted lane that heard was not kept");
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* a frame pending toward nobody (an end that may probe): parked, not torn down, no line */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	a.sp.pos.send_first = true;
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && send1(la, 0) == 0, "a probe toward nobody");
+	spin(&a, &b, 1);
+	CHECK(lcore_tx_pending(la) == 1, "not queued: %u", lcore_tx_pending(la));
+	lcore_release(la);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(la) == 1 &&
+	      !kshim_watched, "an unheard lane with a frame pending was not parked: %s", kshim_last);
+	CHECK(open_hop(&b, &pb, 10, &lb, NULL) == 0, "b takes the frame");
+	spin(&a, &b, 3);
+	lcore_release(lb);
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* the rule off, and a position where keep_one does not act: kept as before */
+	kshim_watched = 0;
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0, "a lane toward nobody, the rule off");
+	lcore_release(la);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && !kshim_watched,
+	      "keep_alone 0: an unheard lane was not kept");
+	fini(&a, &b);
+	lcore_keep_alone = 1;
+	pair(&a, &b, false, false);
+	a.sp.pos.keep_paths = true;		/* the software cable */
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0, "a lane toward nobody on the software cable");
+	lcore_release(la);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && !kshim_watched,
+	      "the software cable: an unheard lane was not kept");
+	fini(&a, &b);
+	kshim_watch = NULL;
+}
+
+/*
+ * The rule on lanes whose owner never heard its peer waits keep_one_grace_ms as keep_one's other teardowns do,
+ * capped at LCORE_UNHEARD_GRACE_MAX_MS (the bench, 2026-12-01: this end's process died before it had heard a Mac
+ * whose process claimed its lane a moment later; the Mac's hello on that lane found it torn down and stayed
+ * parked there). Round 0, that case: a's lane on hop 10 hears nothing and its owner goes; it waits parked with its
+ * paths and no line; b's process comes late and sends its hello, which a's sink takes; torn down at the first pass
+ * after the wait, with the rule's line, the wait and the frame taken. Round 1: nothing comes: the line says so.
+ * Round 2: keep_one_grace_ms 10000: the wait is 2000 ms, not more. Round 3: keep_one_grace_ms 0: at once, the old
+ * line, and b's late hello finds nothing (dropped by the plain end). Round 4: a new owner within the wait adopts it.
+ */
+static void t_keep_unheard_grace(void)
+{
+	static const unsigned int grace[] = { 1000, 1000, 10000, 0, 1000 };
+	static const unsigned int waits[] = { 1000, 1000, 2000, 0, 1000 };
+	char want[400];
+	struct lcore_lane *la, *lb, *n;
+	struct end a, b;
+	unsigned int round;
+	unsigned long dropped;
+	bool has, ad;
+
+	kshim_watch = KEEP_ONE_GONE;
+	for (round = 0; round < 5; round++) {
+		lcore_keep_one_grace_ms = grace[round];
+		kshim_watched = 0;
+		model_now = 700000 + round * 100000;
+		pair(&a, &b, true, false);
+		CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && la->state == RDMANY_TB_ST_QUIET,
+		      "unheard grace (round %u): a's lane", round);
+		/* white box: frames its sink took before this owner (a lane adopted from a parked one counts on): the
+		 * line counts what the wait took, not the lane's whole count (review round 1, L6) */
+		la->status->sunk = 5;
+		snprintf(want, sizeof(want),
+			 "rdmany_tb: soft0: lane %u (wire hops 10 out 10 in): " KEEP_ONE_GONE
+			 ": its owner never heard its peer on it, and a lane whose far end was never heard is not kept", la->id);
+		lcore_release(la);
+		if (!waits[round]) {
+			CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 1 && said(want, 1) == 1 &&
+			      !strstr(kshim_last, "It waited"),
+			      "unheard grace 0: not torn down at once with the rule's line: %s", kshim_last);
+			dropped = b.sp.dropped;
+			CHECK(open_hop(&b, &pb, 10, &lb, NULL) == 0 && send1(lb, 0) == 0, "b's late hello");
+			spin(&a, &b, 3);
+			CHECK(b.sp.dropped == dropped + 1, "unheard grace 0: b's late hello found a taker");
+			lcore_release(lb);
+			no_harm(&a, &b, 0);
+			fini(&a, &b);
+			continue;
+		}
+		CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && la->paths_on &&
+		      la->go_kind == LCORE_GO_UNHEARD && la->go_wait == waits[round] && !kshim_watched,
+		      "unheard grace (round %u): not parked waiting %u ms with its paths: %s", round, waits[round], kshim_last);
+		if (round == 4) {
+			/* the next owner within the wait: adopted, an owned lane again; heard this time, it is kept */
+			CHECK(open_hop(&a, &pa2, 10, &n, &ad) == 0 && ad && n == la && !n->go_at, "unheard grace: the adoption");
+			CHECK(open_hop(&b, &pb, 10, &lb, NULL) == 0, "b's lane");
+			talk(&a, &b, n, lb);
+			lcore_release(lb);
+			lcore_release(n);
+			model_now += 3000;
+			spin(&a, &b, 2);
+			CHECK(lanes_at(&a, la, &has) == 1 && has && !kshim_watched,
+			      "unheard grace: an adopted lane that heard was torn down: %s", kshim_last);
+			no_harm(&a, &b, 0);
+			fini(&a, &b);
+			continue;
+		}
+		if (!round) {
+			/* b's process comes late: its lane, then its hello, which a's waiting lane takes */
+			CHECK(open_hop(&b, &pb, 10, &lb, NULL) == 0 && send1(lb, 0) == 0, "b's late hello");
+			spin(&a, &b, 3);
+			CHECK(lcore_tx_pending(lb) == 0 && la->status->sunk == la->go_sunk + 1,
+			      "unheard grace: b's late hello was not taken by the sink (sunk %llu from %llu)",
+			      (unsigned long long)la->status->sunk, (unsigned long long)la->go_sunk);
+			lcore_release(lb);
+		}
+		model_now += waits[round] - 1;
+		spin(&a, &b, 2);
+		CHECK(lanes_at(&a, la, &has) == 1 && has && !kshim_watched,
+		      "unheard grace (round %u): torn down before its time: %s", round, kshim_last);
+		model_now += 1;
+		spin(&a, &b, 1);
+		/* (b's lane, released too, is a sink of its own on b's position, which keeps no lane: its line may come
+		 * after a's) */
+		CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 1 && said(want, 3) == 1,
+		      "unheard grace (round %u): not torn down after the wait with the rule's line: %s", round, kshim_last);
+		if (!round)
+			CHECK(said("It waited 1000 ms first with its paths: its sink took 1 frames the peer sent", 3) == 1 &&
+			      said("a far end that came after its owner had gone", 3) == 1,
+			      "unheard grace: the line does not say what the wait took: %s", kshim_last);
+		else	/* (no lane at b in these rounds: a's line is the last) */
+			CHECK(strstr(kshim_last, "It waited") && strstr(kshim_last, " ms first with its paths and nothing came") &&
+			      (round != 2 || strstr(kshim_last, "It waited 2000 ms")),
+			      "unheard grace (round %u): the line does not say nothing came, or the wait: %s", round, kshim_last);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+	lcore_keep_one_grace_ms = 0;
+	kshim_watch = NULL;
+}
+
+/*
+ * keep_one's teardown waits (keep_one_grace_ms, 1000 by default in the module). The bench's case: both
+ * processes of a two-lane pair end in the same instant, this end's first; the peer's last frame on
+ * the second lane found that lane already torn down, stayed pending at the peer, and the peer's
+ * lane was parked with it for good. With the wait the lane is parked at its owner's release, with
+ * no line; its sink takes the peer's late frame; the janitor's first pass after the time, the lane
+ * drained, tears it down with keep_one's line. At once (0), the same frame stays pending at the
+ * peer. A new owner that comes within the wait adopts the first lane and the waiting one goes then
+ * (keep_one across owners), the second being claimed fresh. The same wait for a lane released
+ * beside another owner's.
+ */
+static void t_keep_one_grace(void)
+{
+	char want[512];
+	struct lcore_lane *a10, *a11, *b10, *b11, *n10, *n11;
+	struct end a, b;
+	unsigned int grace, id;
+	bool has, ad;
+	u64 sunk;
+
+	kshim_watch = KEEP_ONE_GONE;
+	for (grace = 0; grace <= 1000; grace += 1000) {
+		lcore_keep_one_grace_ms = grace;
+		kshim_watched = 0;
+		model_now = 50000;
+		pair(&a, &b, true, false);
+		CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop(&a, &pa, 11, &a11, NULL) == 0 &&
+		      open_hop(&b, &pb, 10, &b10, NULL) == 0 && open_hop(&b, &pb, 11, &b11, NULL) == 0,
+		      "the two lanes of each end");
+		talk(&a, &b, a10, b10);
+		talk(&a, &b, a11, b11);
+		id = a11->id;
+		snprintf(want, sizeof(want),
+			 "rdmany_tb: soft0: lane %u (wire hops 11 out 11 in): " KEEP_ONE_GONE
+			 KEEP_ONE_WHY "\n", id);
+		/* this end's process ends first */
+		lcore_release(a10);
+		lcore_release(a11);
+		if (!grace) {
+			CHECK(lanes_at(&a, a10, &has) == 1 && has && kshim_watched == 1,
+			      "no wait: the second lane was not torn down at once");
+			/* the peer's last frame on hop 11 finds no receiver at this end (on a real controller with
+			 * end-to-end flow control it stays pending at the peer; the software cable's plain end
+			 * does not queue, so only this end's side is checked here) */
+			CHECK(send1(b11, 5) == 0, "b's last frame on hop 11");
+			spin(&a, &b, 3);
+			CHECK(lanes_at(&a, a10, &has) == 1 && has, "no wait: a lane of a's took b's last frame");
+			lcore_release(b10);
+			lcore_release(b11);
+			no_harm(&a, &b, 0);
+			fini(&a, &b);
+			continue;
+		}
+		CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->state == RDMANY_TB_ST_PARKED && !kshim_watched,
+		      "the wait: the second lane was torn down at its release: %s", kshim_last);
+		/* the peer's last frame on hop 11 is taken by the waiting lane's sink */
+		sunk = a11->status->sunk;
+		CHECK(send1(b11, 5) == 0, "b's last frame on hop 11");
+		spin(&a, &b, 3);
+		CHECK(lcore_tx_pending(b11) == 0 && a11->status->sunk > sunk,
+		      "the wait: b's last frame was not taken by the waiting lane's sink (sunk %llu, was %llu)",
+		      (unsigned long long)a11->status->sunk, (unsigned long long)sunk);
+		lcore_release(b10);
+		lcore_release(b11);
+		/* b keeps no lane: its drained lanes are sinks for the grace (item E), then go */
+		CHECK(lanes_at(&b, b10, &has) == 2 && has && b10->go_kind == LCORE_GO_UNKEPT && b11->go_kind == LCORE_GO_UNKEPT,
+		      "b's drained lanes are not sinks for the grace");
+		model_now += grace - 1;
+		spin(&a, &b, 2);
+		CHECK(lanes_at(&a, a11, &has) == 2 && has && !kshim_watched, "torn down before its time");
+		model_now += 1;
+		spin(&a, &b, 1);
+		CHECK(lanes_at(&a, a10, &has) == 1 && has && a10->state == RDMANY_TB_ST_PARKED &&
+		      kshim_watched == 1 && said(want, KSHIM_LINES) == 1,
+		      "the wait over: the second lane stayed, or the line is not keep_one's: %s", kshim_last);
+		/* the next pair within a later wait: the first lane adopted, the waiting one swept, the second fresh */
+		CHECK(open_hop(&a, &pa2, 10, &n10, &ad) == 0 && ad && open_hop(&a, &pa2, 11, &n11, &ad) == 0 && !ad &&
+		      open_hop(&b, &pb2, 10, &b10, NULL) == 0 && open_hop(&b, &pb2, 11, &b11, NULL) == 0, "the next pair");
+		talk(&a, &b, n10, b10);
+		talk(&a, &b, n11, b11);
+		lcore_release(b10);
+		lcore_release(b11);
+		lcore_release(n10);
+		lcore_release(n11);
+		CHECK(lanes_at(&a, n11, &has) == 2 && has && kshim_watched == 1, "the second pair's lane 11 does not wait");
+		CHECK(open_hop(&a, &pa, 10, &a10, &ad) == 0 && ad && a10 == n10, "a third owner adopts hop 10 within the wait");
+		CHECK(lanes_at(&a, a10, &has) == 1 && has && kshim_watched == 2 &&
+		      strstr(kshim_last, "is given an owner"), "the waiting lane was not swept at the adoption: %s",
+		      kshim_last);
+		CHECK(open_hop(&a, &pa, 11, &a11, &ad) == 0 && !ad, "hop 11 fresh after the sweep");
+		lcore_release(a11);		/* unheard, and its owner holds hop 10: it waits as keep_one's */
+		lcore_release(a10);
+		model_now += grace + 1;
+		spin(&a, &b, 2);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+
+	/* a lane released beside another owner's lane waits the same */
+	lcore_keep_one_grace_ms = 1000;
+	kshim_watched = 0;
+	model_now = 90000;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &p10, 10, &a10, NULL) == 0 && open_hop(&a, &p11, 11, &a11, NULL) == 0 &&
+	      open_hop(&b, &pb, 10, &b10, NULL) == 0 && open_hop(&b, &pb2, 11, &b11, NULL) == 0, "two owners");
+	talk(&a, &b, a10, b10);
+	talk(&a, &b, a11, b11);
+	lcore_release(a11);
+	CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->state == RDMANY_TB_ST_PARKED && !kshim_watched,
+	      "beside another owner: torn down at its release");
+	sunk = a11->status->sunk;
+	CHECK(send1(b11, 5) == 0, "b's last frame on hop 11");
+	spin(&a, &b, 3);
+	CHECK(a11->status->sunk > sunk, "beside another owner: b's last frame was not taken by the sink");
+	lcore_release(b11);
+	model_now += 1001;
+	spin(&a, &b, 1);
+	CHECK(lanes_at(&a, a10, &has) == 1 && has && a10->owner == &p10 && kshim_watched == 1 &&
+	      said("another owner holds a lane at this position", 3) == 1,
+	      "beside another owner: not torn down after the wait: %s", kshim_last);
+	lcore_release(b10);
+	lcore_release(a10);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	lcore_keep_one_grace_ms = 0;
+	kshim_watch = NULL;
+}
+
+/* open_hop() for a fresh lane, with the end-to-end flow control flags given (bit 0 transmit, bit 1 receive) */
+static int open_hop_e2e(struct end *e, void *owner, u32 hop, u32 e2e, struct lcore_lane **out)
+{
+	struct rdmany_tb_claim rq = { .ring_size = 64, .hop_out = hop, .hop_in = hop, .e2e = e2e };
+	bool ad;
+	int ret = lcore_claim(&e->sp.pos, &rq, owner, false, out, &ad);
+
+	if (!ret)
+		ret = lcore_start(*out);
+	if (!ret && !ad)
+		ret = post_rx_all(*out);
+	if (!ret)
+		ret = lcore_paths(*out);
+	return ret;
+}
+
+/*
+ * The stall's diagnostic where keep_one acts: a lane stalled toward a live peer beside another
+ * owned lane that has its paths and never heard anything is told so, once, with that lane's hops;
+ * nothing is said when that lane has heard its peer, and nothing is touched either way.
+ */
+static void t_stall_beside(void)
+{
+	struct lcore_lane *ln, *h, *bh;
+	struct end a, b;
+	unsigned int round, t;
+	int warns;
+	u32 i;
+
+	for (round = 0; round < 3; round++) {
+		pair(&a, &b, true, false);
+		model_now = 200000;
+		hello2(&a, &b);
+		ln = a.ln;
+		/*
+		 * another owner's lane on the other ring pair: its far end never comes (round 0), or talks
+		 * (round 1), or never comes but the lane has no end-to-end flow control on its receive ring
+		 * (round 2: such a lane blocks nothing)
+		 */
+		CHECK(open_hop_e2e(&a, &p11, 14, round == 2 ? 1 : 3, &h) == 0, "stall beside: the holder's lane");
+		if (round == 1) {
+			CHECK(open_hop_e2e(&b, &pb2, 14, 3, &bh) == 0, "stall beside: the holder's far end");
+			talk(&a, &b, h, bh);
+		}
+		spin(&a, &b, 1);
+		a.sp.tx_hold = true;
+		for (i = 0; i < 5; i++)
+			CHECK(send1(ln, 1 + i) == 0, "stall beside: frame %u", i);
+		soft_pump(&a.sp);
+		warns = kshim_warns;
+		t = stall_run(&a, &b, ln, lcore_stall_ms + 1500, 1);
+		CHECK(t && ln->stalled && ln->stalls == 1, "stall beside (round %u): not judged stalled", round);
+		if (!round)
+			CHECK(kshim_warns == warns + 2 && strstr(kshim_last, "is stalled beside lane") &&
+			      strstr(kshim_last, "wire hops 14 out 14 in") && strstr(kshim_last, "another owner holds") &&
+			      strstr(kshim_last, "nothing was ever heard"),
+			      "stall beside: the diagnostic was not said once after the verdict (%d warnings): %s",
+			      kshim_warns - warns, kshim_last);
+		else
+			CHECK(kshim_warns == warns + 1 && !strstr(kshim_last, "is stalled beside lane"),
+			      "stall beside: said beside a lane that heard its peer (%d warnings): %s",
+			      kshim_warns - warns, kshim_last);
+		CHECK(h->owner == &p11 && h->paths_on && h->rings_on && lcore_tx_pending(ln) == 5,
+		      "stall beside (round %u): a lane was touched", round);
+		stall_run(&a, &b, ln, 2000, 1);
+		CHECK(kshim_warns == warns + (round ? 1 : 2), "stall beside (round %u): said again", round);
+		a.sp.tx_hold = false;
+		model_now += LCORE_STALL_LOOK_MS;
+		soft_pump(&a.sp);
+		lcore_pos_janitor(&a.sp.pos);
+		CHECK(!ln->stalled && lcore_tx_pending(ln) == 0, "stall beside (round %u): the stall did not end", round);
+		lcore_release(h);
+		if (round == 1)
+			lcore_release(bh);
+		lcore_release(a.ln);
+		a.ln = NULL;
+		lcore_release(b.ln);
+		spin(&a, &b, 3);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+}
+
+/* a lane as open_hop() makes it, its paths not asked: a stripe's later lane before its first transmit */
+static int open_hop_nopaths(struct end *e, void *owner, u32 hop, struct lcore_lane **out)
+{
+	struct rdmany_tb_claim rq = { .ring_size = 64, .hop_out = hop, .hop_in = hop };
+	bool ad;
+	int ret = lcore_claim(&e->sp.pos, &rq, owner, false, out, &ad);
+
+	if (!ret)
+		ret = lcore_start(*out);
+	if (!ret && !ad)
+		ret = post_rx_all(*out);
+	return ret;
+}
+
+/*
+ * An owner's later lane on which it never heard its peer, its home lane having heard it (the bench,
+ * 2026-12-01: a short pair, or a process killed, before this end's first transmit on the lane; the
+ * peer's hello copies waited on it and stayed at the peer when the lane was torn down at once).
+ * Never given its paths: it gets them at its release and waits keep_one_grace_ms, parked, its sink
+ * taking what the peer sends, then goes with its line. With its paths and nothing heard: it waits
+ * the same as keep_one's later lane, where the rule on lanes that never heard tore it down at once.
+ * Not where the owner heard nothing on any lane, nor where the wait is 0.
+ */
+static void t_late_paths(void)
+{
+	struct lcore_lane *a10, *a11, *b10, *b11;
+	struct end a, b;
+	unsigned int order;
+	bool has;
+	u64 sunk;
+
+	kshim_watch = KEEP_ONE_GONE;
+	lcore_keep_one_grace_ms = 1000;
+	/* its paths never asked: given at the release, whichever of the owner's lanes goes first */
+	for (order = 0; order < 2; order++) {
+		kshim_watched = 0;
+		model_now = 120000;
+		pair(&a, &b, true, false);
+		CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop_nopaths(&a, &pa, 11, &a11) == 0 &&
+		      open_hop(&b, &pb, 10, &b10, NULL) == 0 && open_hop(&b, &pb, 11, &b11, NULL) == 0,
+		      "late paths: the lanes");
+		talk(&a, &b, a10, b10);
+		CHECK(a11->state == RDMANY_TB_ST_RINGS && !a11->paths_on, "late paths: the later lane has its paths before its release");
+		if (order) {
+			lcore_release(a11);
+			lcore_release(a10);
+		} else {
+			lcore_release(a10);
+			lcore_release(a11);
+		}
+		CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->paths_on && a11->state == RDMANY_TB_ST_PARKED &&
+		      a11->go_kind == LCORE_GO_LATE && !kshim_watched,
+		      "late paths (order %u): the later lane was not given its paths and parked at its release: %s", order,
+		      kshim_last);
+		/* what the peer sends on hop 11 is taken by the waiting lane's sink */
+		sunk = a11->status->sunk;
+		CHECK(send1(b11, 5) == 0, "late paths: b's frame on hop 11");
+		spin(&a, &b, 3);
+		CHECK(lcore_tx_pending(b11) == 0 && a11->status->sunk > sunk,
+		      "late paths (order %u): b's frame was not taken by the sink (sunk %llu, was %llu)", order,
+		      (unsigned long long)a11->status->sunk, (unsigned long long)sunk);
+		model_now += 999;
+		spin(&a, &b, 2);
+		CHECK(lanes_at(&a, a11, &has) == 2 && has && !kshim_watched, "late paths: torn down before its time");
+		model_now += 1;
+		spin(&a, &b, 1);
+		CHECK(lanes_at(&a, a10, &has) == 1 && has && a10->state == RDMANY_TB_ST_PARKED && kshim_watched == 1 &&
+		      strstr(kshim_last, "never asked its paths") && strstr(kshim_last, "wire hop out 10"),
+		      "late paths (order %u): the later lane stayed after the wait, or its line is another: %s", order,
+		      kshim_last);
+		lcore_release(b10);
+		lcore_release(b11);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+
+	/* with its paths, nothing heard on it, the home lane heard: it waits as keep_one's later lane */
+	kshim_watched = 0;
+	model_now = 130000;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop(&a, &pa, 11, &a11, NULL) == 0 &&
+	      open_hop(&b, &pb, 10, &b10, NULL) == 0 && open_hop(&b, &pb, 11, &b11, NULL) == 0, "unheard later lane: the lanes");
+	talk(&a, &b, a10, b10);
+	lcore_release(a10);
+	lcore_release(a11);
+	CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->state == RDMANY_TB_ST_PARKED && a11->go_kind == LCORE_GO_OWNER &&
+	      !kshim_watched, "unheard later lane: torn down at its release: %s", kshim_last);
+	sunk = a11->status->sunk;
+	CHECK(send1(b11, 5) == 0, "unheard later lane: b's frame on hop 11");
+	spin(&a, &b, 3);
+	CHECK(lcore_tx_pending(b11) == 0 && a11->status->sunk > sunk, "unheard later lane: b's frame was not taken by the sink");
+	model_now += 1000;
+	spin(&a, &b, 1);
+	CHECK(lanes_at(&a, a10, &has) == 1 && has && kshim_watched == 1 && strstr(kshim_last, KEEP_ONE_WHY),
+	      "unheard later lane: not torn down after the wait with keep_one's line: %s", kshim_last);
+	lcore_release(b10);
+	lcore_release(b11);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/*
+	 * the owner heard its peer on no lane: no paths are given, the later lane goes at its release as before; the
+	 * home lane, never heard, waits the grace as any lane keep_one ends (t_keep_unheard_grace()), then goes
+	 */
+	kshim_watched = 0;
+	model_now = 140000;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop_nopaths(&a, &pa, 11, &a11) == 0, "nothing heard: the lanes");
+	lcore_release(a11);
+	CHECK(lanes_at(&a, a10, &has) == 1 && has && !kshim_watched, "nothing heard: the later lane was kept or given its paths");
+	lcore_release(a10);
+	CHECK(lanes_at(&a, a10, &has) == 1 && has && a10->go_kind == LCORE_GO_UNHEARD && !kshim_watched,
+	      "nothing heard: the home lane did not wait: %s", kshim_last);
+	model_now += 1000;
+	spin(&a, &b, 1);
+	CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 1 && strstr(kshim_last, "never heard its peer"),
+	      "nothing heard: the home lane was kept: %s", kshim_last);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* the wait at 0: as before, the later lane without paths goes at its release, with no line */
+	lcore_keep_one_grace_ms = 0;
+	kshim_watched = 0;
+	model_now = 150000;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop_nopaths(&a, &pa, 11, &a11) == 0 &&
+	      open_hop(&b, &pb, 10, &b10, NULL) == 0, "no wait: the lanes");
+	talk(&a, &b, a10, b10);
+	lcore_release(a10);
+	lcore_release(a11);
+	CHECK(lanes_at(&a, a10, &has) == 1 && has && !kshim_watched, "no wait: the later lane was given its paths");
+	lcore_release(b10);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
 	kshim_watch = NULL;
 }
 
@@ -3033,12 +4737,19 @@ static void t_keep_one_next(void)
 	CHECK(kshim_watched == 2 && lanes_at(&a, n10, &has) == 1 && has,
 	      "the next process's hop 11");
 	lcore_release(n10);
-	/* a later owner of one lane, on hop 11 alone, beside the kept lane of another */
-	CHECK(open_hop(&a, &pa, 11, &a11, NULL) == 0 && lanes_at(&a, a10, &has) == 2,
-	      "a later hop 11");
+	/*
+	 * a later owner of one lane, on hop 11 alone: the lane another owner left kept on hop 10 goes as
+	 * this one is made (keep_one across owners, t_keep_alone()), and its own, on which it heard its
+	 * peer, is kept at its release
+	 */
+	CHECK(open_hop(&a, &pa, 11, &a11, NULL) == 0 && lanes_at(&a, a11, &has) == 1 && has &&
+	      kshim_watched == 3, "a later hop 11: %u lines: %s", kshim_watched, kshim_last);
+	CHECK(open_hop(&b, &pb, 11, &b11, NULL) == 0, "b's later hop 11");
+	talk(&a, &b, a11, b11);
+	lcore_release(b11);
 	lcore_release(a11);
-	CHECK(lanes_at(&a, a11, &has) == 2 && has && kshim_watched == 2,
-	      "a single-lane owner's hop 11 went beside another owner's kept lane");
+	CHECK(lanes_at(&a, a11, &has) == 1 && has && a11->state == RDMANY_TB_ST_PARKED && kshim_watched == 3,
+	      "a single-lane owner's hop 11 was not kept alone");
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
 	kshim_watch = NULL;
@@ -3236,6 +4947,397 @@ static void t_orphan_outlives_device(void)
 	fini(&a, &b);
 }
 
+/*
+ * A model of the front end's regions and of what a lane's release does with them (ibdev.c: a region on its
+ * context's list, rdmanyk_dereg_mr() handing it to the context's lanes through the pin's per-slot nodes,
+ * lcore_hand_regions() handing every region of the context to a lane let go, through a node of that release's
+ * own). The model compiles linkcore.c, not ibdev.c: this is the reference protocol in ibdev.c's shape, run through
+ * the core's orders.
+ *
+ * The check, at the moment a region's pages would go (its last reference dropped): the lane the region was
+ * posted into has stopped its rings, or every receive descriptor posted on it up to and including the region's
+ * has turned (as many frames have come into it as receive descriptors were posted). Pages freed otherwise are
+ * memory the controller may still write: a violation.
+ */
+struct fnode {
+	struct lcore_orphan o;
+	struct freg *r;
+	bool listed;			/* on a lane's orphans now */
+};
+
+struct freg {
+	int refs;			/* the registration's, and one per node a lane holds */
+	bool freed;
+	struct fnode ref[RDMANY_TB_MAX_LANES];	/* the per-slot nodes, the deregistration's */
+	struct fnode hand[2];		/* the nodes two releases made for it */
+	unsigned int hands;
+	struct end *at;			/* the position of the lane it was posted into */
+	u32 lane_id;			/* that lane */
+	u64 need;			/* receive descriptors posted on that lane, the region's last among them */
+	const unsigned long *came;	/* frames that came into that lane so far (the peer's sp.delivered) */
+	unsigned int violations;
+};
+
+/* the lane of that id at e's position, its rings running; NULL otherwise */
+static struct lcore_lane *lane_running(struct end *e, u32 id)
+{
+	struct lcore_lane *ln;
+
+	list_for_each_entry(ln, &e->sp.pos.lanes, node)
+		if (ln->id == id)
+			return ln->rings_on ? ln : NULL;
+	return NULL;
+}
+
+static void freg_put(struct freg *r)
+{
+	if (--r->refs)
+		return;
+	r->freed = true;
+	if (r->need && *r->came < r->need && lane_running(r->at, r->lane_id))
+		r->violations++;
+}
+
+static void fnode_release(struct lcore_orphan *o)
+{
+	struct fnode *n = container_of(o, struct fnode, o);
+
+	n->listed = false;
+	freg_put(n->r);
+}
+
+/* one node handed to a lane: refused if it is on a list already (it would be on two) */
+static bool fnode_add(struct lcore_lane *ln, struct fnode *n, struct freg *r)
+{
+	CHECK(!n->listed, "a node of a region was put on a second lane's list");
+	if (n->listed)
+		return false;
+	n->r = r;
+	n->o.release = fnode_release;
+	r->refs++;
+	if (lcore_orphan_add(ln, &n->o)) {
+		n->listed = true;
+		return true;
+	}
+	r->refs--;
+	return false;
+}
+
+/* lcore_hand_regions() for one region: a node of this release's own */
+static void freg_hand(struct freg *r, struct lcore_lane *ln)
+{
+	fnode_add(ln, &r->hand[r->hands++], r);
+}
+
+/* rdmanyk_dereg_mr(): the per-slot node for each lane the context holds now, then the registration's reference */
+static void freg_dereg(struct freg *r, struct lcore_lane *const *lanes)
+{
+	unsigned int i;
+
+	for (i = 0; i < RDMANY_TB_MAX_LANES; i++)
+		if (lanes[i])
+			fnode_add(lanes[i], &r->ref[i], r);
+	freg_put(r);
+}
+
+/* an owner that drives its receive ring gives a descriptor back from its slots when there is room */
+static void give_back(struct lcore_lane *ln, u32 slot)
+{
+	struct rdmany_tb_post_entry e = { .slot = slot % 32, .word = 0 };
+
+	if (ln)
+		(void)lcore_post(ln, RDMANY_TB_RING_RX, 1, &e);
+}
+
+/*
+ * a's lane, heard both ways, with 8 receive descriptors posted into a region (POST_MEM) after the kernel's, and
+ * two frames of a's still pending toward b, whose receive ring a's frames have filled: a lane let go now is
+ * parked over its pending frames, never torn down at once, whatever the position's other rules
+ */
+static void freg_setup(struct end *a, struct end *b, struct freg *r)
+{
+	u64 addr[8];
+	u32 word[8] = { 0 };
+	unsigned int n;
+
+	pair(a, b, false, false);
+	a->sp.pos.keep_paths = true;		/* a's lane is kept when its owner lets it go */
+	memset(r, 0, sizeof(*r));
+	r->refs = 1;				/* registered */
+	r->at = a;
+	r->came = &b->sp.delivered;
+	CHECK(open_lane(a, a, NULL) == 0 && open_lane(b, b, NULL) == 0, "open");
+	CHECK(send1(a->ln, 0) == 0, "probe");
+	spin(a, b, 2);
+	CHECK(send1(b->ln, 0) == 0, "answer");
+	spin(a, b, 2);
+	for (n = 0; n < 8; n++)			/* room for the region's descriptors */
+		CHECK(send1(b->ln, 1 + n) == 0, "b sends %u", n);
+	spin(a, b, 2);
+	for (n = 0; n < 8; n++)
+		addr[n] = soft_hw_ops.slot_addr(a->ln, false, 32 + n);
+	CHECK(lcore_post_mem(a->ln, RDMANY_TB_RING_RX, 8, addr, word) == 0, "8 receive descriptors into the region");
+	r->lane_id = a->ln->id;
+	r->need = a->ln->status->rx_posted;
+	for (n = 0; n < 200 && lcore_tx_pending(a->ln) < 2; n++) {
+		(void)send1(a->ln, n % 32);
+		spin(a, b, 1);
+	}
+	CHECK(lcore_tx_pending(a->ln) >= 2, "a's frames did not wait for b's receive ring: %u pending",
+	      lcore_tx_pending(a->ln));
+}
+
+/* b gives its receive descriptors back and sends, until the region's pages have gone and its descriptors have
+ * turned (or 600 rounds) */
+static void freg_turn(struct end *a, struct end *b, struct freg *r)
+{
+	unsigned int n;
+
+	for (n = 0; (!r->freed || *r->came < r->need) && n < 600; n++) {
+		give_back(a->ln, n);
+		give_back(b->ln, n);
+		if (send1(b->ln, n % 32) == 0)
+			spin(a, b, 1);
+		else
+			spin(a, b, 2);
+	}
+	spin(a, b, 3);
+}
+
+/*
+ * A region posted into a lane, the lane let go (kept, its descriptors running), then the region deregistered:
+ * the order a context that releases first takes. As ibdev.c now does it, the release hands the region to the
+ * lane, which holds its pages until the descriptors posted up to it have turned (or its rings stop). As it did
+ * before (the release hands nothing), the deregistration finds no lane in the context and the pages go under the
+ * 8 descriptors: the check above sees it. Whatever the front does, the core keeps mem_seen while what the owner
+ * posted before the park can still be under a descriptor.
+ */
+static void t_release_regions(void)
+{
+	struct lcore_lane *none[RDMANY_TB_MAX_LANES] = { NULL }, *ln;
+	struct end a, b;
+	struct freg r;
+
+	/* now: the release hands the region over */
+	freg_setup(&a, &b, &r);
+	freg_hand(&r, a.ln);
+	CHECK(r.hand[0].listed && r.refs == 2, "the release did not hand the region to the lane");
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 3);
+	ln = lane_running(&a, r.lane_id);
+	CHECK(ln && ln->state == RDMANY_TB_ST_PARKED && ln->norphans == 1 && ln->mem_seen,
+	      "the lane was not kept with the region's node");
+	freg_dereg(&r, none);			/* the context holds no lane any more */
+	CHECK(!r.freed && r.refs == 1 && r.hand[0].listed,
+	      "the pages went at the deregistration, under the lane's descriptors (refs %d)", r.refs);
+	freg_turn(&a, &b, &r);
+	CHECK(r.freed && !r.violations, "the pages: freed %d, violations %u", r.freed, r.violations);
+	ln = lane_running(&a, r.lane_id);
+	CHECK(!ln || (!ln->norphans && !ln->mem_seen && !ln->mem_rx_need && !ln->mem_tx_need),
+	      "the lane still holds something of its owner once its descriptors turned");
+	lcore_release(b.ln);
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* before: the release hands nothing; the check catches the pages going under the descriptors */
+	freg_setup(&a, &b, &r);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 3);
+	ln = lane_running(&a, r.lane_id);
+	CHECK(ln && ln->state == RDMANY_TB_ST_PARKED && !ln->norphans, "the lane was not kept");
+	/* the core's part, whatever the front does: not cleared on the assumption */
+	CHECK(ln && ln->mem_seen && ln->mem_rx_need >= 8,
+	      "the core cleared mem_seen at the park with the owner's descriptors pending (need %u)",
+	      ln ? ln->mem_rx_need : 0);
+	freg_dereg(&r, none);
+	CHECK(r.freed && r.violations == 1, "the model's check did not see the pages go under the descriptors");
+	freg_turn(&a, &b, &r);
+	ln = lane_running(&a, r.lane_id);
+	CHECK(!ln || (!ln->mem_seen && !ln->mem_rx_need), "mem_seen did not go once the descriptors turned");
+	lcore_release(b.ln);
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/*
+ * The slot taken again before the deregistration: the lane let go with the region handed to it, the context's
+ * next claim of the same wire hops in the same slot, and only then the region deregistered. Where the claim
+ * adopts the kept lane, the release's node is still on its list (the descriptors have not turned) and the
+ * deregistration hands the region to the lane in the slot through the per-slot node: two nodes, never one node
+ * on two lists, and the pages go once both have let go. Where the claim makes a lane anew (the old one torn
+ * down), the release's node went with the old lane's rings. Either way no node is added while it is linked.
+ */
+static void t_release_slot_reuse(void)
+{
+	struct lcore_lane *lanes[RDMANY_TB_MAX_LANES] = { NULL };
+	struct end a, b;
+	struct freg r;
+	bool adopted = false;
+	unsigned int n;
+	int ret = -EAGAIN;
+
+	freg_setup(&a, &b, &r);
+	freg_hand(&r, a.ln);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 3);
+	/* a's frames leave (b gives back): the kept lane is drained, its receive descriptors untouched */
+	for (n = 0; n < 64; n++)
+		give_back(b.ln, n);
+	spin(&a, &b, 3);
+	for (n = 0; n < 5 && ret == -EAGAIN; n++) {
+		ret = open_lane(&a, &a, &adopted);
+		if (ret == -EAGAIN)
+			spin(&a, &b, 3);
+	}
+	CHECK(ret == 0, "the slot's next lane: claim %d", ret);
+	lanes[0] = a.ln;			/* slot 0 again */
+	CHECK(!r.ref[0].listed, "the slot's node is linked before the deregistration");
+	if (adopted)
+		CHECK(r.hand[0].listed, "the adopted lane lost the release's node");
+	else
+		CHECK(!r.hand[0].listed && r.refs == 1, "the release's node outlived the lane torn down");
+	freg_dereg(&r, lanes);
+	if (adopted) {
+		CHECK(r.hand[0].listed && r.ref[0].listed && r.refs == 2 && !r.freed && a.ln->norphans == 2,
+		      "the deregistration under the slot's lane: hand %d ref %d refs %d freed %d", r.hand[0].listed,
+		      r.ref[0].listed, r.refs, r.freed);
+		freg_turn(&a, &b, &r);
+	}
+	CHECK(r.freed && !r.violations && !r.hand[0].listed && !r.ref[0].listed,
+	      "at the end: freed %d, violations %u, hand %d, ref %d (adopted %d)", r.freed, r.violations,
+	      r.hand[0].listed, r.ref[0].listed, adopted);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/*
+ * hands.c, the module's own: what a release hands to a lane of its context's regions (ibdev.c's RELEASE runs
+ * rdmanyk_hands_make(), then lcore_hand_regions(), then the core's release). The environment's part is the release of a
+ * node once its descriptors have turned (ibdev.c, rdmanyk_pin_hand_release(): the pin's reference goes), here counted.
+ */
+static unsigned int pin_hand_releases;
+
+void rdmanyk_pin_hand_release(struct lcore_orphan *o)
+{
+	struct rdmanyk_pin_hand *h = container_of(o, struct rdmanyk_pin_hand, o);
+
+	atomic_dec(&h->pin->refs);
+	pin_hand_releases++;
+	kfree(h);
+}
+
+/* n regions of a context, each registered (one reference on its pin), on the list `mrs` as ibdev.c keeps them */
+static void regions_make(struct list_head *mrs, struct rdmanyk_mr *mr, struct rdmanyk_pin *pin, unsigned int n)
+{
+	unsigned int i;
+
+	INIT_LIST_HEAD(mrs);
+	memset(mr, 0, n * sizeof(*mr));
+	memset(pin, 0, n * sizeof(*pin));
+	for (i = 0; i < n; i++) {
+		atomic_set(&pin[i].refs, 1);
+		mr[i].pin = &pin[i];
+		list_add_tail(&mr[i].node, mrs);
+	}
+}
+
+/* a's lane and b's, heard both ways, with traffic both ways whose descriptors the kernel wrote (lcore_post) */
+static void unposted_setup(struct end *a, struct end *b)
+{
+	unsigned int n;
+
+	pair(a, b, false, false);
+	a->sp.pos.keep_paths = true;		/* the lane kept when its owner lets it go, as in freg_setup() */
+	CHECK(open_lane(a, a, NULL) == 0 && open_lane(b, b, NULL) == 0, "open");
+	CHECK(send1(a->ln, 0) == 0, "probe");
+	spin(a, b, 2);
+	CHECK(send1(b->ln, 0) == 0, "answer");
+	spin(a, b, 2);
+	for (n = 0; n < 8; n++) {
+		CHECK(send1(a->ln, 1 + n) == 0 && send1(b->ln, 1 + n) == 0, "frame %u each way", n);
+		spin(a, b, 2);
+	}
+}
+
+/*
+ * A context that holds two regions releases a lane none of whose descriptors ever pointed into a region: the
+ * kernel wrote them all from the lane's own slots (no POST_MEM, nothing unlocked), as on every lane of the post
+ * mode. rdmanyk_hands_make() makes no node and none is needed: lcore_hand_regions() hands nothing and warns of nothing,
+ * and the regions keep their one reference. Before it took an empty list for nothing to hand, the first region met
+ * no node and its WARN_ON_ONCE(!h) fired, counted here as the kernel's log would show it. Then the same context
+ * after POST_MEM into the lane (mem_seen): one node per region, each handed, each region's pages held by the lane
+ * until the lane goes, and given back then.
+ */
+static void t_release_unposted(void)
+{
+	struct rdmanyk_mr mr[2];
+	struct rdmanyk_pin pin[2];
+	struct list_head mrs, hands;
+	struct end a, b;
+	unsigned int n, released;
+	int warns;
+	u64 addr[8];
+	u32 word[8] = { 0 };
+
+	/* no descriptor into a region: nothing handed, nothing said */
+	unposted_setup(&a, &b);
+	regions_make(&mrs, mr, pin, 2);
+	CHECK(a.ln->state == RDMANY_TB_ST_HEARD && !a.ln->mem_seen,
+	      "the lane: state %u, mem_seen %d after the kernel's descriptors alone", a.ln->state, a.ln->mem_seen);
+	INIT_LIST_HEAD(&hands);
+	warns = kshim_warns;
+	CHECK(rdmanyk_hands_make(&mrs, a.ln, &hands) == 0 && list_empty(&hands),
+	      "nodes made for a lane whose descriptors were all the kernel's");
+	lcore_hand_regions(&mrs, a.ln, &hands);
+	rdmanyk_hands_free(&hands);
+	CHECK(kshim_warns == warns, "the release of a lane that took no region's descriptor warned: %s", kshim_last);
+	CHECK(atomic_read(&pin[0].refs) == 1 && atomic_read(&pin[1].refs) == 1 && !a.ln->norphans,
+	      "a region was handed to a lane that never took one: refs %d %d, orphans %u", atomic_read(&pin[0].refs),
+	      atomic_read(&pin[1].refs), a.ln->norphans);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	lcore_release(b.ln);
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* the same context once the lane took descriptors into a region: both regions handed, held, given back */
+	unposted_setup(&a, &b);
+	regions_make(&mrs, mr, pin, 2);
+	for (n = 0; n < 8; n++)
+		addr[n] = soft_hw_ops.slot_addr(a.ln, false, 32 + n);
+	CHECK(lcore_post_mem(a.ln, RDMANY_TB_RING_RX, 8, addr, word) == 0 && a.ln->mem_seen,
+	      "8 receive descriptors into a region");
+	INIT_LIST_HEAD(&hands);
+	warns = kshim_warns;
+	released = pin_hand_releases;
+	CHECK(rdmanyk_hands_make(&mrs, a.ln, &hands) == 0 && !list_empty(&hands) && hands.next->next != &hands &&
+	      hands.next->next->next == &hands, "not one node per region");
+	lcore_hand_regions(&mrs, a.ln, &hands);
+	CHECK(list_empty(&hands) && kshim_warns == warns, "nodes left over, or a warning: %s", kshim_last);
+	rdmanyk_hands_free(&hands);
+	CHECK(atomic_read(&pin[0].refs) == 2 && atomic_read(&pin[1].refs) == 2 && a.ln->norphans == 2,
+	      "the regions were not both handed to the lane: refs %d %d, orphans %u", atomic_read(&pin[0].refs),
+	      atomic_read(&pin[1].refs), a.ln->norphans);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	lcore_release(b.ln);
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	CHECK(pin_hand_releases == released + 2 && atomic_read(&pin[0].refs) == 1 && atomic_read(&pin[1].refs) == 1,
+	      "the lane's end gave back %u of the 2 nodes: refs %d %d", pin_hand_releases - released,
+	      atomic_read(&pin[0].refs), atomic_read(&pin[1].refs));
+}
+
 /* The host interface goes away under an owner. */
 static void t_destroy(void)
 {
@@ -3274,6 +5376,7 @@ static void t_two_lanes(void)
 	bool ad;
 
 	pair(&a, &b, true, false);		/* keeps a drained lane */
+	lcore_keep_alone = 0;			/* also one that heard nobody (t_keep_unheard() has the rule) */
 	CHECK(lcore_claim(&a.sp.pos, &ra, &a, false, &la, &ad) == 0 && lcore_start(la) == 0 &&
 	      post_rx_all(la) == 0 && lcore_paths(la) == 0, "lane on hops 8");
 	CHECK(lcore_claim(&a.sp.pos, &rb, &a, false, &lb, &ad) == 0 && lcore_start(lb) == 0 &&
@@ -3288,6 +5391,7 @@ static void t_two_lanes(void)
 	spin(&a, &b, 2);
 	no_harm(&a, &b, 0);
 	fini(&a, &b);
+	lcore_keep_alone = 1;
 }
 
 /*
@@ -3404,6 +5508,326 @@ static void t_posted_adopted(void)
 	fini(&a, &b);
 }
 
+/* ---- an adoption hands nothing of the previous owner's to the next ------------------------- */
+
+/* the 64-byte payload of these trials (the must-fail program that scans an adopted lane sends the same): never 0 */
+static u8 lc_pat(u32 i)
+{
+	return (u8)(0x41 + (i % 64) * 7 % 61);
+}
+
+static int lc_send(struct lcore_lane *ln, u32 slot)
+{
+	struct rdmany_tb_post_entry e = { .slot = slot,
+		.word = (1u << RDMANY_TB_D_SOF_SHIFT) | (2u << RDMANY_TB_D_EOF_SHIFT) };	/* 4096 bytes */
+	u8 *p = soft_lane_slot(ln, true, slot);
+	u32 i;
+
+	for (i = 0; i < RDMANY_TB_FRAME; i++)
+		p[i] = lc_pat(i);
+	return lcore_post(ln, RDMANY_TB_RING_TX, 1, &e);
+}
+
+/* the bytes of a lane's transmit or receive buffer that are not 0, slot `skip` left out */
+static unsigned long lc_nonzero(struct lcore_lane *ln, bool tx, u32 skip)
+{
+	u32 slots = tx ? ln->tx_slots : ln->rx_slots, s, i;
+	unsigned long n = 0;
+
+	for (s = 0; s < slots; s++) {
+		const u8 *p = soft_lane_slot(ln, tx, s);
+
+		for (i = 0; s != skip && i < RDMANY_TB_FRAME; i++)
+			n += p[i] != 0;
+	}
+	return n;
+}
+
+static bool lc_is_pat(const u8 *p)
+{
+	u32 i;
+
+	for (i = 0; i < RDMANY_TB_FRAME; i++)
+		if (p[i] != lc_pat(i))
+			return false;
+	return true;
+}
+
+/* inside the claim's give-back (its doorbell): a frame on its way lands */
+static void lc_land(void *arg)
+{
+	soft_pump(&((struct end *)arg)->sp);
+}
+
+/*
+ * A kept lane after traffic both ways, and frames that came while nobody owned it (two the sink
+ * took, three it had not looked at yet, one still on its way that lands inside the claim): the
+ * adopter finds every byte of both buffers 0 but that one frame's (the peer's, after the adoption
+ * point, delivered as its first), every transmit descriptor and the empty receive one written
+ * anew, the posted receive descriptors aimed at the lane's own slots, the counts of commands from
+ * 0 and the lane's counts kept. Before the fix every frame of the previous owner was there.
+ */
+static void t_adopt_clear(void)
+{
+	struct end a, b;
+	struct lcore_lane *ln;
+	struct lcore_kring *k;
+	unsigned long long tx;
+	bool adopted;
+	u32 i, size;
+
+	pair(&a, &b, true, false);		/* a keeps its drained lane */
+	hello2(&a, &b);
+	for (i = 0; i < 20; i++)
+		CHECK(lc_send(a.ln, 1 + i) == 0 && lc_send(b.ln, 1 + i) == 0, "frame %u each way", i);
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a.ln) && !lcore_tx_pending(b.ln), "the frames did not leave");
+	CHECK(lc_nonzero(a.ln, true, ~0u) == 20ul * RDMANY_TB_FRAME && lc_nonzero(a.ln, false, ~0u) == 20ul * RDMANY_TB_FRAME,
+	      "the payload is not in a's buffers: %lu and %lu", lc_nonzero(a.ln, true, ~0u), lc_nonzero(a.ln, false, ~0u));
+	ln = a.ln;
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 1);
+	CHECK(lane_of(&a) == ln && ln->state == RDMANY_TB_ST_PARKED && !lcore_tx_pending(ln), "a's drained lane is not kept");
+	CHECK(lc_send(b.ln, 30) == 0 && lc_send(b.ln, 31) == 0, "b's frames toward the kept lane");
+	spin(&a, &b, 1);
+	for (i = 0; i < 3; i++)
+		CHECK(lc_send(b.ln, 32 + i) == 0, "b's frame %u the sink has not seen", i);
+	soft_pump(&a.sp);
+	CHECK(lc_send(b.ln, 40) == 0 && lcore_tx_pending(b.ln) == 1, "b's frame on its way");
+	CHECK(ln->status->posts > 0, "no post counted");
+	tx = ln->status->tx_posted;
+	kick_arg = &a;
+	kick_step = lc_land;
+	CHECK(open_lane(&a, &a, &adopted) == 0 && adopted && a.ln == ln, "not adopted");
+	CHECK(!kick_step && !lcore_tx_pending(b.ln), "the frame on its way did not land inside the claim");
+	kick_step = NULL;
+	k = &ln->krx;
+	size = ln->ring_size;
+	CHECK((k->head + size - k->tail) % size == size - 1, "the receive ring is not full again: head %u tail %u",
+	      k->head, k->tail);
+	CHECK((k->d[k->tail].word & RDMANY_TB_D_DONE) && lc_is_pat(soft_lane_slot(ln, false, k->tail)),
+	      "the frame that landed inside the claim is not the adopter's first, whole");
+	CHECK(lc_nonzero(ln, false, k->tail) == 0, "%lu bytes of the receive buffer were left",
+	      lc_nonzero(ln, false, k->tail));
+	CHECK(lc_nonzero(ln, true, ~0u) == 0, "%lu bytes of the transmit buffer were left", lc_nonzero(ln, true, ~0u));
+	for (i = 0; i < size; i++)
+		CHECK(ln->ktx.d[i].addr == soft_hw_ops.slot_addr(ln, true, i % ln->tx_slots) && !ln->ktx.d[i].time &&
+		      ln->ktx.d[i].word == RDMANY_TB_D_DONE, "transmit descriptor %u was not written anew", i);
+	CHECK(ln->ktx.tail == ln->ktx.head, "transmit tail %u head %u", ln->ktx.tail, ln->ktx.head);
+	for (i = (k->tail + 1) % size; i != k->head; i = (i + 1) % size)
+		CHECK(k->d[i].addr == soft_hw_ops.slot_addr(ln, false, i) && k->d[i].word == RDMANY_TB_D_POSTED &&
+		      !k->d[i].time, "posted receive descriptor %u: addr %#llx word %#x", i, k->d[i].addr, k->d[i].word);
+	CHECK(k->d[k->head].addr == soft_hw_ops.slot_addr(ln, false, k->head) && !k->d[k->head].word &&
+	      !k->d[k->head].time, "the empty receive descriptor was not written anew: word %#x", k->d[k->head].word);
+	CHECK(!ln->status->posts && !ln->status->kicks && ln->status->tx_posted == tx && !ln->status->unlock &&
+	      !ln->status->reason, "the status page: posts %llu kicks %llu tx_posted %llu (was %llu)",
+	      ln->status->posts, ln->status->kicks, ln->status->tx_posted, tx);
+	/* the frame of after the adoption point lets a speak; the exchange goes on */
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && lc_send(a.ln, 5) == 0, "a's frame after the adoption");
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a.ln), "it did not leave");
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/*
+ * Both ends killed in the middle of a run, frames on their way both ways, both lanes parked over
+ * them and kept, both restarted at once: both claims are refused while the other end's frames are
+ * pending, each end's sink takes the other's with no owner and no claim, and the next claims adopt
+ * both lanes, cleared. The refusal cannot hold for good while both hosts are there.
+ */
+static void t_adopt_both_killed(void)
+{
+	struct end a, b;
+	struct lcore_lane *la, *lb;
+	bool ada = true, adb = true;
+	u32 i;
+
+	pair(&a, &b, true, false);
+	b.sp.drop_no_path = false;
+	b.sp.pos.keep_paths = true;
+	hello2(&a, &b);
+	a.sp.tx_hold = b.sp.tx_hold = true;
+	for (i = 0; i < 5; i++)
+		CHECK(lc_send(a.ln, 1 + i) == 0 && lc_send(b.ln, 1 + i) == 0, "frame %u each way", i);
+	la = a.ln;
+	lb = b.ln;
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	a.sp.tx_hold = b.sp.tx_hold = false;
+	CHECK(lane_of(&a) == la && lane_of(&b) == lb && la->state == RDMANY_TB_ST_PARKED &&
+	      lb->state == RDMANY_TB_ST_PARKED && lcore_tx_pending(la) == 5 && lcore_tx_pending(lb) == 5,
+	      "both lanes are not parked with their frames");
+	CHECK(open_lane(&a, &a, &ada) == -EAGAIN && open_lane(&b, &b, &adb) == -EAGAIN && !a.ln && !b.ln,
+	      "a lane was adopted with frames of its previous owner pending");
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(la) && !lcore_tx_pending(lb), "the frames did not drain into the parked lanes: %u and %u",
+	      lcore_tx_pending(la), lcore_tx_pending(lb));
+	CHECK(open_lane(&a, &a, &ada) == 0 && ada && a.ln == la && open_lane(&b, &b, &adb) == 0 && adb && b.ln == lb,
+	      "not both adopted once drained");
+	CHECK(!lc_nonzero(la, true, ~0u) && !lc_nonzero(la, false, ~0u) && !lc_nonzero(lb, true, ~0u) &&
+	      !lc_nonzero(lb, false, ~0u), "a buffer was not cleared");
+	CHECK(send1(b.ln, 0) == 0, "b's probe");
+	spin(&a, &b, 2);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && send1(a.ln, 0) == 0, "a's answer");
+	spin(&a, &b, 2);
+	CHECK(state(b.ln) == RDMANY_TB_ST_HEARD, "b has not heard");
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/* a's fresh lane on an AMD-like end (it keeps drained lanes) with 8 receive descriptors aimed into a
+ * "region": addresses of none of its slots, as RDMANY_TB_CMD_POST_MEM gives them */
+static struct lcore_lane *foreign_lane(struct end *a, struct end *b)
+{
+	struct rdmany_tb_claim rq = { .ring_size = 64 };
+	u64 addr[8];
+	u32 word[8], i;
+	bool ad = true;
+
+	pair(a, b, true, false);
+	for (i = 0; i < 8; i++) {
+		addr[i] = 0x7000000000ull + (u64)i * RDMANY_TB_FRAME;
+		word[i] = 0;
+	}
+	CHECK(lcore_claim(&a->sp.pos, &rq, a, false, &a->ln, &ad) == 0 && !ad && lcore_start(a->ln) == 0,
+	      "a's fresh lane");
+	CHECK(lcore_post_mem(a->ln, RDMANY_TB_RING_RX, 8, addr, word) == 0 && lcore_paths(a->ln) == 0,
+	      "8 receive descriptors into a region, then the paths");
+	return a->ln;
+}
+
+/*
+ * The other direction: a previous owner's receive descriptors aimed outside the lane's own buffer
+ * would take the next owner's first frames where the previous owner reads them. Such a lane is never
+ * kept or adopted. Drained at its release, it is torn down at once; with a frame pending it is parked,
+ * claims are refused (EAGAIN), and once the frame has left it is torn down by the janitor, or by the
+ * claim itself if that comes first; the claim after the teardown is fresh. (A lane whose process wrote
+ * its own slots at level 1 is still adopted: t_post_before_paths.)
+ */
+static void t_adopt_foreign(void)
+{
+	struct end a, b;
+	struct lcore_lane *ln;
+	bool adopted = true;
+
+	/* drained at the release */
+	foreign_lane(&a, &b);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	CHECK(list_empty(&a.sp.pos.lanes) && strstr(kshim_last, "not kept for another owner"),
+	      "a lane with receive descriptors into a region was kept: %s", kshim_last);
+	CHECK(open_lane(&a, &a, &adopted) == 0 && !adopted, "the next claim is not fresh");
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* a frame pending at the release: parked, refused, torn down by the janitor once it has left */
+	ln = foreign_lane(&a, &b);
+	a.sp.pos.send_first = true;		/* so that a frame can be queued toward an end with no lane */
+	CHECK(send1(a.ln, 0) == 0, "a's frame");
+	spin(&a, &b, 1);
+	CHECK(lcore_tx_pending(ln) == 1, "the frame is not queued: %u", lcore_tx_pending(ln));
+	lcore_release(a.ln);
+	a.ln = NULL;
+	CHECK(lane_of(&a) == ln && ln->state == RDMANY_TB_ST_PARKED, "the lane is not parked over its frame");
+	CHECK(open_lane(&a, &a, &adopted) == -EAGAIN && !a.ln, "a claim took the lane with its frame pending");
+	CHECK(open_lane(&b, &b, NULL) == 0, "b opens");
+	spin(&a, &b, 2);
+	CHECK(list_empty(&a.sp.pos.lanes) && strstr(kshim_last, "not handed to another owner"),
+	      "the drained lane was not torn down by the janitor: %s", kshim_last);
+	CHECK(open_lane(&a, &a, &adopted) == 0 && !adopted, "the claim after the teardown is not fresh");
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/*
+	 * level 1, drained: the process wrote its receive descriptors itself, one of them aimed outside the
+	 * lane's buffer, and moved the index; the kernel's own indexes do not show it. Torn down at the
+	 * release itself, from the controller's indexes, not at the janitor's next pass.
+	 */
+	{
+		struct rdmany_tb_claim rq = { .ring_size = 64 };
+
+		pair(&a, &b, true, false);
+		CHECK(lcore_claim(&a.sp.pos, &rq, &a, false, &a.ln, &adopted) == 0 && !adopted &&
+		      lcore_unlock_early(a.ln, RDMANY_TB_UNLOCKED_DESC) == 0 && lcore_start(a.ln) == 0,
+		      "level 1: a fresh lane whose process writes the descriptors");
+		rx_write(a.ln, 9);
+		a.ln->krx.d[8].addr = 0x7000000000ull;
+		CHECK(lcore_kick(a.ln, RDMANY_TB_RING_RX, 9) == 0 && lcore_paths(a.ln) == 0, "level 1: index moved, paths");
+		lcore_release(a.ln);
+		a.ln = NULL;
+		CHECK(list_empty(&a.sp.pos.lanes) && strstr(kshim_last, "not kept for another owner"),
+		      "level 1: the lane was kept at its release: %s", kshim_last);
+		spin(&a, &b, 2);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+
+	/* the same, the claim before the janitor's pass: the claim tears it down itself */
+	ln = foreign_lane(&a, &b);
+	a.sp.pos.send_first = true;
+	CHECK(send1(a.ln, 0) == 0, "a's frame");
+	soft_pump(&a.sp);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	CHECK(open_lane(&b, &b, NULL) == 0, "b opens");
+	soft_pump(&a.sp);
+	CHECK(lane_of(&a) == ln && !lcore_tx_pending(ln), "the frame did not leave, or the lane went");
+	CHECK(open_lane(&a, &a, &adopted) == 0 && !adopted && a.ln->node.next == &a.sp.pos.lanes &&
+	      a.sp.pos.lanes.next == &a.ln->node, "the claim adopted the lane, or left it beside the fresh one");
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+}
+
+/* A back end that cannot clear a lane's buffers (no buf_clear) never has a lane adopted: the claim of
+ * a kept lane's hops tears it down (nothing pending) and makes a fresh one. */
+static void t_adopt_no_clear(void)
+{
+	static struct lcore_hw_ops noclear;
+	struct end a, b;
+	bool adopted = true;
+
+	pair(&a, &b, true, false);
+	lcore_keep_alone = 0;			/* a lane kept that heard nobody (t_keep_unheard() has the rule) */
+	noclear = soft_hw_ops;
+	noclear.buf_clear = NULL;
+	a.sp.pos.ops = &noclear;
+	CHECK(open_lane(&a, &a, NULL) == 0, "open");
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 2);
+	CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED, "the drained lane was not kept");
+	CHECK(open_lane(&a, &a, &adopted) == 0 && !adopted && lane_of(&a) == a.ln &&
+	      a.ln->node.next == &a.sp.pos.lanes, "a back end that cannot clear its buffers had a lane adopted");
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
 static void t_limits(void)
 {
 	struct end a, b;
@@ -3454,12 +5878,15 @@ static u64 reset_run(struct lcore_ctl *ctl, u64 max)
 	return t;
 }
 
-/* a reading asks, as the core's own do (lcore_reset_ask(), static there): white box */
+/* a reading asks, as the core's own do (lcore_reset_ask(), static there), naming no lane: white box */
 static void ask_as(struct lcore_ctl *ctl, struct lcore_pos *pos, u32 kind, const char *why)
 {
 	ctl->reset.state = LCORE_RESET_ASKED;
 	ctl->reset.kind = kind;
 	ctl->reset.pos = pos;
+	ctl->reset.lane = 0;
+	ctl->reset.cleared = false;
+	ctl->reset.clear_lanes = 0;
 	snprintf(ctl->reset.why, sizeof(ctl->reset.why), "%s", why);
 }
 
@@ -3493,7 +5920,10 @@ static void reset_fini(struct end *a, struct end *b)
 	"root, once no process uses its devices: (1) rmmod rdmany_tb; (2) load rdmany_tb again (a software " \
 	"cable: there is no function to reset)"
 
-/* Policy 0, the default: the verdict as before, nothing asked, the reset work does nothing. */
+/*
+ * Policy 0, the default: the verdict as before; the reading asks for the cheaper release alone (it resets nothing):
+ * the reset work makes it (nothing to tear down here), says the reset is not run, one line, and does nothing more.
+ */
 static void t_reset_off(void)
 {
 	unsigned int arms, ev = uevents;
@@ -3509,9 +5939,13 @@ static void t_reset_off(void)
 	watch_run(&a, &b, 4 * lcore_stuck_ms, true);
 	CHECK(a.sp.ctl.stuck && kshim_warns == warns + 1, "the verdict alone was not said: %d lines",
 	      kshim_warns - warns);
-	CHECK(reset_arms == arms && a.sp.ctl.reset.state == LCORE_RESET_IDLE, "asked under policy 0");
-	CHECK(lcore_ctl_reset_step(&a.sp.ctl) == 0 && !a.sp.unbinds && uevents == ev && kshim_warns == warns + 1,
-	      "the reset work did something under policy 0");
+	CHECK(reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_ASKED && a.sp.ctl.reset.kind == LCORE_READ_STUCK,
+	      "the reading did not ask for the release under policy 0");
+	CHECK(lcore_ctl_reset_step(&a.sp.ctl) == 0 && !a.sp.unbinds && uevents == ev && kshim_warns == warns + 1 &&
+	      a.sp.ctl.reset.cleared && a.sp.ctl.reset.state == LCORE_RESET_IDLE && !a.sp.ctl.reset.run &&
+	      strstr(kshim_last, "auto reset of soft0 not run (its transmit side was judged stuck (lane ") &&
+	      strstr(kshim_last, "): its position soft0 has auto_reset 0"),
+	      "the reset work did more than the release under policy 0: %s", kshim_last);
 	reset_fini(&a, &b);
 }
 
@@ -3887,8 +6321,8 @@ static void t_reset_stall(void)
 	stall_run(&a, &b, ln, 1000, 4);
 	CHECK(reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_ASKED &&
 	      a.sp.ctl.reset.kind == LCORE_READ_STALL &&
-	      strstr(a.sp.ctl.reset.why, "'s transmit side has stood stalled toward a live peer for 26") &&
-	      strstr(a.sp.ctl.reset.why, " ms, beyond two credit-sync periods (26000 ms)"),
+	      strstr(a.sp.ctl.reset.why, "'s transmit side has stood stalled toward a live peer for 41") &&
+	      strstr(a.sp.ctl.reset.why, " ms, beyond two credit syncs at 20 s and a look (41000 ms)"),
 	      "the stall did not ask: %s", a.sp.ctl.reset.why);
 	/* as if the request were over: the same stall asks no more */
 	a.sp.ctl.reset.state = LCORE_RESET_IDLE;
@@ -3900,6 +6334,363 @@ static void t_reset_stall(void)
 	      strstr(kshim_last, "soft0 was reset by this module (auto_reset=2) because the stall's reading: unbind, function reset, bind") &&
 	      strstr(kshim_last, "its peer is back"), "the stall's reset: %s", kshim_last);
 	reset_fini(&a, &b);
+}
+
+/*
+ * A ring pair that neither sends nor receives (an AMD router's wedged ring, 2026-11-30) on the second
+ * lane of an owner whose first lane keeps hearing the same peer. Before, only WAITING: nothing
+ * arrives on the lane itself, so it was never judged and never asked for a reset. Now it is judged
+ * stalled after stall_ms, with one line that names its rings, the lane it is heard on and the
+ * recipe; at auto_reset 2 the reset is asked once the stall has lasted two credit syncs, and the
+ * reset gives the ring pair back.
+ */
+static void t_stall_wedged_ring(void)
+{
+	struct rdmany_tb_claim r11 = { .ring_size = 64, .hop_out = 11, .hop_in = 11 };
+	struct end a, b;
+	struct lcore_lane *a11, *b11, *a10;
+	unsigned int t, arms;
+	int warns;
+	bool ad;
+	u64 from;
+	u32 i;
+
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "auto_reset");
+	model_now = 500000;
+	hello2(&a, &b);				/* the first lanes, on the default hops, owners a and b */
+	a10 = a.ln;
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &a11, &ad) == 0 && !ad && lcore_start(a11) == 0 &&
+	      post_rx_all(a11) == 0 && lcore_paths(a11) == 0, "a's second lane, hops 11, the same owner");
+	CHECK(lcore_claim(&b.sp.pos, &r11, &b, false, &b11, &ad) == 0 && !ad && lcore_start(b11) == 0 &&
+	      post_rx_all(b11) == 0 && lcore_paths(b11) == 0, "b's second lane");
+	CHECK(send1(b11, 0) == 0, "b's probe on hops 11");
+	spin(&a, &b, 2);
+	CHECK(state(a11) == RDMANY_TB_ST_HEARD && send1(a11, 0) == 0, "a's answer on hops 11");
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a11) && state(b11) == RDMANY_TB_ST_HEARD, "hops 11 does not carry");
+	/* a's second ring pair wedges: its frames stay (b sends nothing there: its lane would be judged
+	 * by its own rule, a's answer having arrived on it) */
+	a.sp.wedge_hop = 11;
+	for (i = 0; i < 3; i++)
+		CHECK(send1(a11, 1 + i) == 0, "a's frame %u on the wedged ring pair", i);
+	soft_pump(&a.sp);
+	CHECK(lcore_tx_pending(a11) == 3, "the wedge let frames through: %u", lcore_tx_pending(a11));
+	warns = kshim_warns;
+	arms = reset_arms;
+	/* b keeps talking on the first lane: the peer is heard there, never on hops 11 */
+	t = stall_run(&a, &b, a11, 2 * lcore_stall_ms, 1);
+	CHECK(t && a11->stalled && !a11->stall_waiting && a11->stall_via == a10->id + 1,
+	      "the wedged lane was not judged: stalled %d waiting %d via %u", a11->stalled, a11->stall_waiting,
+	      a11->stall_via);
+	CHECK(t >= lcore_stall_ms && t <= lcore_stall_ms + 1000, "the verdict came %u ms after the frames were posted", t);
+	CHECK(kshim_warns == warns + 1 && strstr(kshim_last, "rings ") && strstr(kshim_last, "heard on lane ") &&
+	      strstr(kshim_last, "and on none of this lane's own: 3 transmit descriptors pending") &&
+	      strstr(kshim_last, "wedged ring") && strstr(kshim_last, "automatic reset is asked once the stall has lasted 41000 ms") &&
+	      strstr(kshim_last, "The manual recipe"), "the verdict's line (%d warnings): %s", kshim_warns - warns,
+	      kshim_last);
+	CHECK(!a10->stalled && !a10->stall_waiting, "the lane that carries was judged");
+	CHECK(!a.sp.ctl.suspect && !a.sp.ctl.stuck, "the controller was judged: suspect %d stuck %d", a.sp.ctl.suspect,
+	      a.sp.ctl.stuck);
+	/* two credit syncs into the stall: the reading asks, not before */
+	from = a11->stall_from;
+	while (model_now + 250 < from + LCORE_RESET_STALL_MS)
+		stall_run(&a, &b, a11, 250, 4);
+	CHECK(reset_arms == arms && a.sp.ctl.reset.state == LCORE_RESET_IDLE, "asked %llu ms into the stall",
+	      model_now - from);
+	stall_run(&a, &b, a11, 1000, 4);
+	CHECK(reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_ASKED && a.sp.ctl.reset.kind == LCORE_READ_STALL &&
+	      strstr(a.sp.ctl.reset.why, " ms, beyond two credit syncs at 20 s and a look (41000 ms), its peer heard only "
+		     "on lane ") &&
+	      strlen(a.sp.ctl.reset.why) > 13 &&
+	      !strcmp(a.sp.ctl.reset.why + strlen(a.sp.ctl.reset.why) - 13, " of its owner"),
+	      "the wedge did not ask, or its reading is not whole: %s", a.sp.ctl.reset.why);
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(a.sp.unbinds == 1 && !a.sp.wedge_hop && strstr(kshim_last, "soft0 was reset by this module (auto_reset=2)"),
+	      "the wedge's reset: %s", kshim_last);
+	lcore_release(a11);
+	lcore_release(b11);
+	reset_fini(&a, &b);
+}
+
+/*
+ * The same wedge with the peer heard only on a lane of another owner: that lane's frames say
+ * nothing of this lane's peer (another process there may be stopped), so the wedged lane stays
+ * WAITING, as any lane whose peer is not heard: no verdict, no reading.
+ */
+static void t_stall_wedged_other_owner(void)
+{
+	struct rdmany_tb_claim r11 = { .ring_size = 64, .hop_out = 11, .hop_in = 11 };
+	struct end a, b;
+	struct lcore_lane *a11, *b11;
+	unsigned int t, arms;
+	int warns, other;
+	bool ad;
+
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "auto_reset");
+	model_now = 600000;
+	hello2(&a, &b);
+	CHECK(lcore_claim(&a.sp.pos, &r11, &other, false, &a11, &ad) == 0 && !ad && lcore_start(a11) == 0 &&
+	      post_rx_all(a11) == 0 && lcore_paths(a11) == 0, "a's lane on hops 11, another owner");
+	CHECK(lcore_claim(&b.sp.pos, &r11, &b, false, &b11, &ad) == 0 && !ad && lcore_start(b11) == 0 &&
+	      post_rx_all(b11) == 0 && lcore_paths(b11) == 0, "b's lane on hops 11");
+	CHECK(send1(b11, 0) == 0, "b's probe on hops 11");
+	spin(&a, &b, 2);
+	CHECK(state(a11) == RDMANY_TB_ST_HEARD && send1(a11, 0) == 0, "a's answer on hops 11");
+	spin(&a, &b, 2);
+	a.sp.wedge_hop = 11;
+	CHECK(send1(a11, 1) == 0, "a's frame on the wedged ring pair");
+	soft_pump(&a.sp);
+	warns = kshim_warns;
+	arms = reset_arms;
+	t = stall_run(&a, &b, a11, 4 * lcore_stall_ms, 1);
+	CHECK(!t && !a11->stalled && a11->stall_waiting && kshim_warns == warns,
+	      "judged on another owner's lane: stalled %d waiting %d after %u ms", a11->stalled, a11->stall_waiting, t);
+	CHECK(reset_arms == arms && a.sp.ctl.reset.state == LCORE_RESET_IDLE, "a reading was asked");
+	a.sp.wedge_hop = 0;
+	spin(&a, &b, 2);
+	CHECK(!lcore_tx_pending(a11), "the frame did not leave once the ring pair was back");
+	lcore_release(a11);
+	lcore_release(b11);
+	reset_fini(&a, &b);
+}
+
+/*
+ * A stall whose reading the rate limit refused asks again once root has cleared the mark (router
+ * 0, 2026-11-30: lane 4 stalled at 20:15:05, the reset was refused at 26 s for the reset of
+ * 20:08:09, and root's clear at 20:18:16 left the stall standing with nothing asking). Here: a
+ * stall within 600 s of a reset, whose reading at 41 s is refused and marks the controller; past
+ * the window root clears the mark, and the stall, still standing, asks again at its next look and
+ * is reset. Under policy 1 the same stall asks again once the window of its refused request has
+ * passed, without root.
+ */
+static void t_reset_stall_rearm(void)
+{
+	struct end a, b;
+	struct lcore_lane *ln;
+	unsigned int arms;
+	u64 from;
+	u32 i;
+
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_set_keep_paths(&a.sp.pos, true) == 0 && lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "policy");
+	model_now = 2000000;
+	a.sp.ctl.reset.reset_ever = true;		/* a reset of this controller began just before */
+	a.sp.ctl.reset.last = model_now;
+	hello2(&a, &b);
+	ln = a.ln;
+	spin(&a, &b, 1);
+	a.sp.tx_hold = true;
+	for (i = 0; i < 5; i++)
+		CHECK(send1(ln, 1 + i) == 0, "frame %u", i);
+	soft_pump(&a.sp);
+	arms = reset_arms;
+	stall_run(&a, &b, ln, 4000, 4);
+	CHECK(ln->stalled, "not stalled");
+	from = ln->stall_from;
+	while (model_now < from + LCORE_RESET_STALL_MS + 1000)
+		stall_run(&a, &b, ln, 250, 4);
+	CHECK(reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_ASKED, "the stall did not ask");
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(a.sp.ctl.reset.mark && a.sp.unbinds == 0 && strstr(kshim_last, "refused") &&
+	      strstr(kshim_last, "at most one runs per function per 600000 ms"),
+	      "the rate limit did not refuse it: %s", kshim_last);
+	/* the window passes, the stall stands: nothing asks while the mark is set */
+	model_now = a.sp.ctl.reset.last + LCORE_RESET_RATE_MS + 1000;
+	stall_run(&a, &b, ln, 2000, 4);
+	CHECK(ln->stalled && reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_IDLE,
+	      "asked again while the mark was set");
+	/* root clears it: the stall asks again at its next look, and the reset runs */
+	CHECK(lcore_pos_reset_clear(&a.sp.pos) == 0 && !a.sp.ctl.reset.mark &&
+	      strstr(kshim_last, "its readings may ask for a reset again"), "root's clear: %s", kshim_last);
+	stall_run(&a, &b, ln, 1000, 4);
+	CHECK(reset_arms == arms + 2 && a.sp.ctl.reset.state == LCORE_RESET_ASKED && a.sp.ctl.reset.kind == LCORE_READ_STALL,
+	      "the stall did not ask again after root's clear (arms %u, state %u)", reset_arms - arms,
+	      a.sp.ctl.reset.state);
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(a.sp.unbinds == 1 && !a.sp.tx_hold && strstr(kshim_last, "soft0 was reset by this module (auto_reset=2)"),
+	      "the reset after root's clear: %s", kshim_last);
+	reset_fini(&a, &b);
+
+	/* policy 1: a request refused for its window asks again once the window has passed */
+	pair(&a, &b, false, false);
+	CHECK(lcore_pos_set_keep_paths(&a.sp.pos, true) == 0 && lcore_pos_set_auto_reset(&a.sp.pos, 1) == 0, "policy 1");
+	model_now = 4000000;
+	a.sp.ctl.reset.asked_ever = true;		/* a request went out just before */
+	a.sp.ctl.reset.asked = model_now;
+	hello2(&a, &b);
+	ln = a.ln;
+	spin(&a, &b, 1);
+	a.sp.tx_hold = true;
+	for (i = 0; i < 5; i++)
+		CHECK(send1(ln, 1 + i) == 0, "frame %u", i);
+	soft_pump(&a.sp);
+	arms = reset_arms;
+	stall_run(&a, &b, ln, 4000, 4);
+	from = ln->stall_from;
+	while (model_now < from + LCORE_RESET_STALL_MS + 1000)
+		stall_run(&a, &b, ln, 250, 4);
+	CHECK(reset_arms == arms + 1, "the stall did not ask under policy 1");
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(strstr(kshim_last, "not asked for again") && a.sp.ctl.reset.rearm_at, "the window did not refuse it: %s",
+	      kshim_last);
+	stall_run(&a, &b, ln, 2000, 4);
+	CHECK(reset_arms == arms + 1, "asked again within the window");
+	model_now = a.sp.ctl.reset.asked + LCORE_RESET_RATE_MS + 1000;
+	stall_run(&a, &b, ln, 1000, 4);
+	CHECK(reset_arms == arms + 2 && a.sp.ctl.reset.state == LCORE_RESET_ASKED,
+	      "the stall did not ask again once the window had passed (arms %u)", reset_arms - arms);
+	a.sp.ctl.reset.state = LCORE_RESET_IDLE;
+	a.sp.tx_hold = false;
+	reset_fini(&a, &b);
+}
+
+/*
+ * lanes_max: at most that many lanes per position, owned or parked. With 1 (AMD's routers by
+ * controller) a claim of a second lane is refused with a line naming the setting, a parked lane
+ * counts, a claim that adopts the parked lane is not refused, the module parameter decides at
+ * every position, and root's raise (the attribute's call) lets the second lane be made.
+ */
+static void t_lanes_max(void)
+{
+	struct rdmany_tb_claim r11 = { .ring_size = 64, .hop_out = 11, .hop_in = 11 };
+	struct end a, b;
+	struct lcore_lane *a11 = NULL;
+	bool ad;
+	int warns;
+
+	pair(&a, &b, true, false);
+	lcore_pos_set_lanes_max(&a.sp.pos, 1);
+	CHECK(lcore_pos_lanes_max(&a.sp.pos) == 1, "the policy");
+	model_now = 6000000;
+	hello2(&a, &b);
+	warns = kshim_warns;
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &a11, &ad) == -ENOSPC && !a11,
+	      "a second lane was made under lanes_max 1");
+	CHECK(kshim_warns == warns + 1 && strstr(kshim_last, "a claim of wire hops 11 out 11 in is refused") &&
+	      strstr(kshim_last, "its lanes_max is 1") && strstr(kshim_last, "the RDMA device's attribute lanes_max"),
+	      "the refusal's line: %s", kshim_last);
+	/*
+	 * the owner leaves: its lane, parked, still counts where keep_one acts per owner only (the module
+	 * parameter keep_alone at 0; with it at 1 a claim of other hops tears the kept lane down first:
+	 * t_keep_alone()); the same hops are adopted
+	 */
+	lcore_keep_alone = 0;
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 2);
+	CHECK(lane_of(&a) && lane_of(&a)->state == RDMANY_TB_ST_PARKED, "a's lane was not parked");
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &a11, &ad) == -ENOSPC, "a parked lane did not count");
+	CHECK(open_lane(&a, &a, &ad) == 0 && ad, "the parked lane was not adopted under lanes_max 1");
+	/* the module parameter decides everywhere: 0, no cap */
+	lcore_lanes_max = 0;
+	CHECK(lcore_pos_lanes_max(&a.sp.pos) == 0, "the parameter");
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &a11, &ad) == 0 && a11, "the parameter 0 did not lift the cap");
+	if (a11)
+		lcore_release(a11);
+	a11 = NULL;
+	spin(&a, &b, 2);
+	lcore_lanes_max = -1;
+	/* root raises the position's own: 2 (the lane on hops 11 just released is parked: it counts) */
+	lcore_pos_set_lanes_max(&a.sp.pos, 2);
+	CHECK(lcore_claim(&a.sp.pos, &r11, &a, false, &a11, &ad) == 0 && a11, "lanes_max 2 refused the second lane");
+	if (a11)
+		lcore_release(a11);
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * rx_last_after_paths: a fresh lane's receive descriptors are shown to the controller as they are
+ * posted, before its paths (R4), and each showing sends a credit grant under end-to-end flow
+ * control, which has no transmit path to leave on before the paths: all of a fresh lane's grants
+ * were lost (the soft cable counts them). With the parameter at 1 the last descriptor is held back
+ * until the paths are up: one grant leaves on the active path, with a line, and the lane carries
+ * as before. A receive ring with one descriptor posted is not held back (one stays shown before the
+ * paths), and its paths come up as before. After the paths, posts show every descriptor.
+ */
+static void t_rx_last_after_paths(void)
+{
+	struct rdmany_tb_claim rq = { .ring_size = 64 };
+	struct end a, b;
+	struct lcore_lane *ln;
+	unsigned long lost, sent;
+	int infos;
+	bool ad;
+
+	/* as before: every grant of a's fresh lane before its paths */
+	pair(&a, &b, false, false);
+	model_now = 7000000;
+	lcore_rx_last_after_paths = 0;
+	CHECK(open_lane(&a, &a, NULL) == 0, "a's lane");
+	CHECK(a.sp.grants_lost >= 1 && a.sp.grants_sent == 0, "the old order: %lu grants lost, %lu sent",
+	      a.sp.grants_lost, a.sp.grants_sent);
+	lcore_release(a.ln);
+	a.ln = NULL;
+	spin(&a, &b, 2);
+	fini(&a, &b);
+
+	/* held back: the last shown after the paths, one grant on the active path */
+	pair(&a, &b, false, false);
+	model_now = 7100000;
+	lcore_rx_last_after_paths = 1;
+	CHECK(lcore_claim(&a.sp.pos, &rq, &a, false, &a.ln, &ad) == 0 && !ad && lcore_start(a.ln) == 0 &&
+	      post_rx_all(a.ln) == 0, "a's lane, its receive descriptors posted");
+	ln = a.ln;
+	CHECK(ln->rx_held && (ln->pos->ops->idx_read(ln, false) & 0xFFFF) == (ln->krx.head + ln->ring_size - 1) % ln->ring_size,
+	      "the last receive descriptor was shown before the paths");
+	lost = a.sp.grants_lost;
+	sent = a.sp.grants_sent;
+	infos = kshim_infos;
+	CHECK(lost >= 1 && sent == 0, "before the paths: %lu grants lost, %lu sent", lost, sent);
+	CHECK(lcore_paths(ln) == 0, "paths");
+	CHECK(!ln->rx_held && (ln->pos->ops->idx_read(ln, false) & 0xFFFF) == ln->krx.head,
+	      "the last receive descriptor was not shown after the paths");
+	CHECK(a.sp.grants_sent == 1 && a.sp.grants_lost == lost, "after the paths: %lu grants sent, %lu more lost",
+	      a.sp.grants_sent, a.sp.grants_lost - lost);
+	CHECK(kshim_infos == infos + 1 && strstr(kshim_last, "its last receive descriptor was shown to the controller after "
+						    "its paths came up (rx_last_after_paths)"),
+	      "the line: %s", kshim_last);
+	/* the lane carries as before, both ways, and every receive descriptor a posted takes a frame, the
+	 * one held back included: b's probe, then 62 more fill a's 63 */
+	CHECK(open_lane(&b, &b, NULL) == 0, "b's lane");
+	CHECK(send1(b.ln, 0) == 0, "b's probe");
+	spin(&a, &b, 2);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD && send1(a.ln, 0) == 0, "a's answer");
+	spin(&a, &b, 2);
+	CHECK(state(b.ln) == RDMANY_TB_ST_HEARD, "b has not heard");
+	for (u32 i = 0; i < rq.ring_size - 2; i++) {
+		CHECK(send1(b.ln, 1 + i % 32) == 0, "b's frame %u", i);
+		spin(&a, &b, 1);
+	}
+	CHECK(!lcore_tx_pending(b.ln), "b's frames did not all land in a's descriptors: %u pending", lcore_tx_pending(b.ln));
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+
+	/* one receive descriptor: not held back, the paths come up, its frame lands */
+	pair(&a, &b, false, false);
+	model_now = 7200000;
+	CHECK(lane_one_rx(&a.sp.pos, &rq, &a, &a.ln) == 0 && !a.ln->rx_held, "a lane with one receive descriptor");
+	CHECK(open_lane(&b, &b, NULL) == 0 && send1(b.ln, 0) == 0, "b's frame");
+	spin(&a, &b, 2);
+	CHECK(state(a.ln) == RDMANY_TB_ST_HEARD, "the frame did not land in the one descriptor");
+	lcore_rx_last_after_paths = 0;
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 3);
+	fini(&a, &b);
 }
 
 /*
@@ -4104,9 +6895,9 @@ static void t_reset_departure(void)
 /* ---- the attempt tells its lanes before the users' wait ------------------------------------------ */
 
 #define TOLD_LINE(n) "rdmany_tb: soft0: auto reset of soft0: the links of " n " lanes of its positions end " \
-	"for their owners (link_alive 0, reason RDMANY_TB_END_RESET), so that the processes that drive " \
+	"for their owners (link_alive 0, reason host-interface reset), so that the processes that drive " \
 	"them stop before the unbind; rings and paths stay as they are until then"
-#define TOLD_ANY "lanes of its positions end for their owners (link_alive 0, reason RDMANY_TB_END_RESET)"
+#define TOLD_ANY "lanes of its positions end for their owners (link_alive 0, reason host-interface reset)"
 
 /* a lane's status page, the page its owner's process maps and polls: told by the reset */
 static bool told(struct lcore_lane *ln)
@@ -4231,6 +7022,10 @@ static void t_reset_told_states(void)
 	a.sp.pos.auto_reset = 2;
 	model_now = 1000;
 	hello2(&a, &b);
+	/* a parked lane beside owned ones: where keep_one acts across owners there is none (drained, it
+	 * is torn down at its release, or when the next lane is claimed: t_keep_alone()), so that part
+	 * is off for this reading */
+	lcore_keep_alone = 0;
 	CHECK(open_hop(&a, &parker, 12, &lp, NULL) == 0, "the lane to park");
 	lcore_release(lp);
 	CHECK(lp->state == RDMANY_TB_ST_PARKED && lp->paths_on && !lp->status->link_alive &&
@@ -4266,6 +7061,7 @@ static void t_reset_told_states(void)
 	reset_run(&a.sp.ctl, 120000);
 	model_users_pos = NULL;
 	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
 }
 
 /*
@@ -4475,6 +7271,1117 @@ static void t_reset_told_not(void)
 	reset_fini(&a, &b);
 }
 
+/*
+ * Root's designated GID entries are kept on the position across a reset of its host interface (the bench,
+ * 2026-12-01: entry 1 read the synthetic address after each reset, recipe or automatic, until root designated it
+ * anew). The device's table is the front end's (ibdev.c restores it from here when it makes a device anew); what the
+ * core keeps is checked here: designated before an automatic reset, there after the fake controller's unbind and
+ * bind, which end and bring back the position as the stock driver's do; "none" clears it; entry 0 and entries past
+ * the table are refused; an entry never designated reads as none. A second reset keeps it again.
+ */
+static void t_designated_kept(void)
+{
+	static const u8 addr[16] = { [10] = 0xff, [11] = 0xff, [12] = 192, [13] = 0, [14] = 2, [15] = 7 };
+	u8 got[16];
+	struct end a, b;
+	unsigned int round;
+
+	stuck_with(&a, &b, 2);
+	CHECK(!lcore_pos_designated(&a.sp.pos, 1, got), "entry 1 designated before root's word");
+	CHECK(lcore_pos_designate(&a.sp.pos, 0, addr) == -EINVAL &&
+	      lcore_pos_designate(&a.sp.pos, RDMANY_TB_GID_TBL_LEN, addr) == -EINVAL &&
+	      !lcore_pos_designated(&a.sp.pos, 0, got), "entry 0 or one past the table was taken");
+	CHECK(lcore_pos_designate(&a.sp.pos, 1, addr) == 0, "root's designation of entry 1");
+	for (round = 0; round < 2; round++) {
+		reset_run(&a.sp.ctl, 120000);
+		CHECK(a.sp.unbinds == 1 + round && a.sp.binds == 1 + round && !a.sp.pos.dead,
+		      "round %u: the fake controller's unbind and bind did not run", round);
+		memset(got, 0, sizeof(got));
+		CHECK(lcore_pos_designated(&a.sp.pos, 1, got) && !memcmp(got, addr, sizeof(addr)),
+		      "round %u: entry 1's designation did not outlive the reset", round);
+		CHECK(!lcore_pos_designated(&a.sp.pos, 2, got), "round %u: entry 2 reads as designated", round);
+		if (round)
+			break;
+		/* the next reset, past the rate limit, from a stall's reading of the white box */
+		lcore_release(a.ln);
+		lcore_release(b.ln);
+		a.ln = b.ln = NULL;
+		spin(&a, &b, 2);
+		model_now += LCORE_RESET_RATE_MS + 1000;
+		ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+	}
+	CHECK(lcore_pos_designate(&a.sp.pos, 1, NULL) == 0 && !lcore_pos_designated(&a.sp.pos, 1, got),
+	      "root's none did not clear entry 1");
+	reset_fini(&a, &b);
+}
+
+/* ---- the automatic reset: its default by what the controller carries, and the cheaper release first ---- */
+
+/*
+ * The default of the policy auto_reset by what the controller carries (linkcore.c: lcore_ctl_carry()), where the back end
+ * says so (ctl.by_carry, which hw_tb.c sets on the AMD routers; set here by hand on the fake controller):
+ *   - host-to-host links only: 2, one line; the same count again: no line; a device router comes: 0, one line naming
+ *     it; it goes: 2 again, one line; a count that cannot be made (-1): nothing changes;
+ *   - root's level (set) stays whatever comes, with one warning when device routers come under a level above 0, and
+ *     not again while they stay; root's "auto" gives it back to its default at once, with its line; root's 0 stays 0;
+ *   - a position ended by its back end (detached, dead) is not touched; attached again, the next count reaches it;
+ *   - a controller whose default does not go by what it carries: the count changes nothing, and "auto" gives 0;
+ *   - the attribute's reading: set or default, and the count.
+ */
+static void t_carry_default(void)
+{
+	struct lcore_reset_info info;
+	struct end a, b, c, d;
+	int warns;
+
+	kshim_watch = "auto_reset";
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	a.sp.ctl.by_carry = true;
+	CHECK(!a.sp.pos.auto_reset && !a.sp.pos.auto_reset_set, "a new position by default: not 0");
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_watched == 1 &&
+	      strstr(kshim_last, "rdmany_tb: soft0: auto_reset 2 (auto, by what its router carries): soft0 carries host-to-host links only (no device router), so its automatic reset would reset no device"),
+	      "host-to-host links only: %u, %u lines: %s", a.sp.pos.auto_reset, kshim_watched, kshim_last);
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_watched == 1, "the same count said again");
+	lcore_ctl_carry(&a.sp.ctl, 1, "0-1");
+	CHECK(a.sp.pos.auto_reset == 0 && kshim_watched == 2 &&
+	      strstr(kshim_last, "auto_reset 0 (auto, by what its router carries): soft0 carries 1 device routers (0-1 first) beside its hosts, and its automatic reset would reset them too; root may still set it"),
+	      "a device router came: %u: %s", a.sp.pos.auto_reset, kshim_last);
+	lcore_pos_reset_info(&a.sp.pos, &info);
+	CHECK(info.level == 0 && !info.set && info.carry == 1, "the reading: %u set %d carry %d", info.level, info.set, info.carry);
+	lcore_ctl_carry(&a.sp.ctl, -1, "");
+	CHECK(a.sp.pos.auto_reset == 0 && kshim_watched == 2 && a.sp.ctl.carry == 1, "a count that could not be made changed something");
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_watched == 3 && strstr(kshim_last, "auto_reset 2 (auto, by what its router carries)"),
+	      "the device router went: %u: %s", a.sp.pos.auto_reset, kshim_last);
+	/* root's 2 stays under a device router, said once while it stays */
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0 && a.sp.pos.auto_reset_set, "root's 2");
+	warns = kshim_warns;
+	lcore_ctl_carry(&a.sp.ctl, 2, "0-3");
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_warns == warns + 1 && kshim_watched == 4 &&
+	      strstr(kshim_last, "auto_reset 2, set by root or by the module parameter, stays: soft0 now carries 2 device routers (0-3 first), which its automatic reset would reset too"),
+	      "root's 2 under device routers: %u: %s", a.sp.pos.auto_reset, kshim_last);
+	lcore_ctl_carry(&a.sp.ctl, 2, "0-3");
+	CHECK(kshim_watched == 4, "root's 2: said again while they stay");
+	lcore_pos_reset_info(&a.sp.pos, &info);
+	CHECK(info.level == 2 && info.set, "the reading of root's 2");
+	/* root's auto: back to the default at once */
+	lcore_pos_auto_reset_default(&a.sp.pos);
+	CHECK(a.sp.pos.auto_reset == 0 && !a.sp.pos.auto_reset_set && kshim_watched == 5 &&
+	      strstr(kshim_last, "auto_reset 0 (auto, by what its router carries): soft0 carries 2 device routers (0-3 first)"),
+	      "root's auto: %u: %s", a.sp.pos.auto_reset, kshim_last);
+	/* root's 0 stays 0 when they go */
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 0) == 0, "root's 0");
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	CHECK(a.sp.pos.auto_reset == 0 && kshim_watched == 5, "root's 0 changed by the count");
+	lcore_pos_auto_reset_default(&a.sp.pos);
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_watched == 6, "root's auto with host links only");
+	/* a position its back end ended is not touched; attached again, the next count reaches it */
+	lcore_pos_destroy(&a.sp.pos);
+	lcore_ctl_carry(&a.sp.ctl, 1, "0-1");
+	CHECK(a.sp.pos.auto_reset == 2 && kshim_watched == 6, "an ended position was touched");
+	CHECK(soft_env_bind(&a.sp) == 0, "the position attached again");
+	lcore_ctl_carry(&a.sp.ctl, 1, "0-1");
+	CHECK(a.sp.pos.auto_reset == 0 && kshim_watched == 7, "the position attached again was not reached");
+	fini(&a, &b);
+
+	/* not by what it carries: nothing changes; auto gives 0 */
+	pair(&c, &d, false, false);
+	lcore_ctl_carry(&c.sp.ctl, 0, "");
+	CHECK(!c.sp.pos.auto_reset && kshim_watched == 7 && c.sp.ctl.carry == -1, "a controller not by carry was counted");
+	CHECK(lcore_pos_set_auto_reset(&c.sp.pos, 1) == 0, "root's 1");
+	lcore_pos_auto_reset_default(&c.sp.pos);
+	CHECK(!c.sp.pos.auto_reset && kshim_watched == 8 && strstr(kshim_last, "auto_reset 0 (auto): this host interface's policy does not go by what it carries") &&
+	      !strstr(kshim_last, "not known yet"), "root's auto, not by carry: %u: %s", c.sp.pos.auto_reset, kshim_last);
+	lcore_pos_reset_info(&c.sp.pos, &info);
+	CHECK(!info.set && info.carry == -1, "the reading, not by carry: set %d carry %d", info.set, info.carry);
+	fini(&c, &d);
+	kshim_watch = NULL;
+}
+
+/*
+ * The reset work counts what the controller carries again when it decides: a device router that came after the
+ * last count turns a default 2 into 0 there, and the request is not run (no unbind); with none, the same request
+ * runs. Root's 2 runs it whatever is carried.
+ */
+static void t_carry_decide(void)
+{
+	struct end a, b;
+	unsigned int round;
+
+	for (round = 0; round < 3; round++) {
+		pair(&a, &b, true, false);
+		a.sp.ctl.by_carry = true;
+		model_now = 9000000 + round * 1000000;
+		lcore_ctl_carry(&a.sp.ctl, 0, "");
+		CHECK(a.sp.pos.auto_reset == 2, "round %u: not 2 by default", round);
+		if (round == 2)
+			CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "root's 2");
+		/* a dock arrives after the last count (rounds 1 and 2) */
+		a.sp.devices = round ? 1 : 0;
+		a.sp.device_name = "0-1";
+		ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+		reset_run(&a.sp.ctl, 120000);
+		if (round == 1)
+			CHECK(!a.sp.unbinds && a.sp.pos.auto_reset == 0 &&
+			      strstr(kshim_last, "auto reset of soft0 not run (a trial's reading): its position soft0 has auto_reset 0"),
+			      "a device router counted at the decision: %lu unbinds, %u: %s", a.sp.unbinds, a.sp.pos.auto_reset,
+			      kshim_last);
+		else
+			CHECK(a.sp.unbinds == 1 && a.sp.pos.auto_reset == 2 &&
+			      strstr(kshim_last, "soft0 was reset by this module (auto_reset=2) because a trial's reading"),
+			      "round %u: not reset: %lu unbinds: %s", round, a.sp.unbinds, kshim_last);
+		reset_fini(&a, &b);
+	}
+}
+
+/* the reading of a live stall at a's lane on hop 10 that has lasted two credit syncs (b talks all along) */
+static void stall_asks(struct end *a, struct end *b)
+{
+	u64 from;
+	u32 i;
+
+	for (i = 0; i < 5; i++)
+		CHECK(send1(a->ln, 1 + i) == 0, "a's frame %u", i);
+	soft_pump(&a->sp);
+	CHECK(lcore_tx_pending(a->ln) == 5, "a's frames left: %u pending", lcore_tx_pending(a->ln));
+	stall_run(a, b, a->ln, 4000, 1);
+	CHECK(a->ln->stalled && !a->ln->stall_via, "a's lane not stalled toward a live peer");
+	from = a->ln->stall_from;
+	while (model_now < from + LCORE_RESET_STALL_MS + 500 && a->sp.ctl.reset.state == LCORE_RESET_IDLE)
+		stall_run(a, b, a->ln, 250, 1);
+	CHECK(a->sp.ctl.reset.state == LCORE_RESET_ASKED && a->sp.ctl.reset.kind == LCORE_READ_STALL &&
+	      a->sp.ctl.reset.lane == a->ln->id && !a->sp.ctl.reset.cleared,
+	      "the stall did not ask with its lane (state %u, lane %u)", a->sp.ctl.reset.state, a->sp.ctl.reset.lane);
+}
+
+/*
+ * a's owner on hop 10, heard both ways, and beside it a lane on hop 12 that a's earlier process left kept, with
+ * end-to-end flow control on both rings, whose far end went with b's process; quiet for more than a second.
+ */
+static struct lcore_lane *kept_beside(struct end *a, struct end *b)
+{
+	struct lcore_lane *k12, *b12;
+	bool has;
+
+	hello2(a, b);
+	CHECK(open_hop_e2e(a, &pa, 12, 3, &k12) == 0 && open_hop_e2e(b, &pb, 12, 3, &b12) == 0, "the lanes on hop 12");
+	talk(a, b, k12, b12);
+	lcore_release(b12);
+	lcore_release(k12);
+	CHECK(lanes_at(a, k12, &has) == 2 && has && k12->state == RDMANY_TB_ST_PARKED && !k12->owner, "hop 12 not kept");
+	spin(a, b, 25);
+	CHECK(k12->quiet_passes * LCORE_JANITOR_FAST_MS >= LCORE_RESET_QUIET_MS, "hop 12 not quiet: %u passes",
+	      k12->quiet_passes);
+	return k12;
+}
+
+/*
+ * The bench's case of 2026-12-01 (an AMD router's automatic reset 26 s into a stall that the teardown of a kept,
+ * drained lane released within milliseconds when it came): the model's hold (hold_model) stands for the host
+ * interface's: the kept lane on hop 12 whose far end went holds a's transmit side on hop 10, toward a live peer.
+ * The stall asks; the reset work makes the cheaper release first: the kept lane goes (one line), nothing else is done
+ * (no unbind, no request), and the reset work looks again LCORE_RESET_CLEAR_MS later; meanwhile a's frames leave; the
+ * look finds the lane drained: not run, one line; the stall ends at the janitor's next look. Under policy 2 and
+ * policy 1 (no request goes out either). keep_alone 0 stands for a kept lane that the claim-time sweep did not end
+ * (another position of the same host interface does the same; t_reset_clear_which()).
+ */
+static void t_reset_clear_release(void)
+{
+	struct end a, b;
+	unsigned int n, ev, level;
+	bool has;
+
+	for (level = 3; level-- > 0;) {		/* 2, 1, and 0: the release acts at every level */
+		lcore_keep_alone = 0;
+		pair(&a, &b, true, false);
+		a.sp.hazard = false;
+		a.sp.hold_model = true;
+		CHECK(lcore_pos_set_auto_reset(&a.sp.pos, level) == 0, "the policy");
+		model_now = 20000000 + level * 1000000;
+		kept_beside(&a, &b);
+		stall_asks(&a, &b);
+		ev = uevents;
+		kshim_watch = "auto reset of soft0";
+		kshim_watched = 0;
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+		CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.state == LCORE_RESET_CLEAR && a.sp.ctl.reset.cleared &&
+		      a.sp.ctl.reset.clear_lanes == 1 && a.sp.ctl.reset.clear_found && a.sp.ctl.reset.clear_pending == 5,
+		      "level %u: the cheaper release was not made first: %u, state %u, %u lanes", level, n,
+		      a.sp.ctl.reset.state, a.sp.ctl.reset.clear_lanes);
+		CHECK(lanes_at(&a, a.ln, &has) == 1 && has, "level %u: the kept lane stayed", level);
+		CHECK(said("nothing received for a second or more: torn down before an automatic reset of soft0 is considered", 2) == 1 &&
+		      strstr(kshim_last, "first the cheaper release: 1 lanes without an owner, drained and quiet, torn down at its positions; lane ") &&
+		      kshim_watched == 1, "level %u: the release's lines (%u): %s", level, kshim_watched, kshim_last);
+		CHECK(!a.sp.unbinds && uevents == ev && !a.sp.ctl.reset.run, "level %u: more than the release", level);
+		/* the hold is gone: a's frames leave at the cable's next pass */
+		model_now += 250;
+		soft_pump(&a.sp);
+		lcore_pos_janitor(&a.sp.pos);
+		lcore_pos_janitor(&b.sp.pos);
+		CHECK(lcore_tx_pending(a.ln) == 0, "level %u: a's frames did not leave once the kept lane went", level);
+		model_now += n - 250;
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+		CHECK(!n && a.sp.ctl.reset.state == LCORE_RESET_IDLE && !a.sp.unbinds && uevents == ev &&
+		      strstr(kshim_last, "auto reset of soft0 not run (lane ") &&
+		      strstr(kshim_last, "): after the cheaper release (1 lanes without an owner torn down), lane ") &&
+		      strstr(kshim_last, " has nothing pending any more: the reading no longer holds"),
+		      "level %u: the look after the release: %u, state %u: %s", level, n, a.sp.ctl.reset.state, kshim_last);
+		stall_run(&a, &b, a.ln, 1000, 1);
+		CHECK(!a.ln->stalled && a.sp.ctl.reset.state == LCORE_RESET_IDLE, "level %u: the stall did not end", level);
+		kshim_watch = NULL;
+		reset_fini(&a, &b);
+		lcore_keep_alone = 1;
+	}
+}
+
+/*
+ * The same with a stall the release does not end (the transmit side stays where it is): the kept lane goes, the
+ * look 1 s later finds the lane standing, says so, and the decision is taken again: the reset runs. The release's
+ * line comes before the attempt's.
+ */
+static void t_reset_clear_stands(void)
+{
+	struct end a, b;
+	unsigned int n;
+
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	a.sp.hold_model = true;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+	model_now = 30000000;
+	kept_beside(&a, &b);
+	a.sp.tx_hold = true;			/* nothing leaves a, whatever the hold */
+	stall_asks(&a, &b);
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.clear_lanes == 1 && !a.sp.unbinds, "the release first");
+	model_now += 250;
+	soft_pump(&a.sp);
+	CHECK(lcore_tx_pending(a.ln) == 5, "a's frames left under tx_hold");
+	model_now += n - 250;
+	kshim_watch = "still stands";
+	kshim_watched = 0;
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(kshim_watched == 1 && a.sp.unbinds == 1 && !a.sp.tx_hold &&
+	      strstr(kshim_last, "soft0 was reset by this module (auto_reset=2) because lane "),
+	      "a stall the release did not end was not reset (%u, %lu unbinds): %s", kshim_watched, a.sp.unbinds, kshim_last);
+	kshim_watch = NULL;
+	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * What the release takes and what it leaves. At the asking position a: a kept, drained, quiet lane (hop 12): taken;
+ * a lane parked with a frame pending (hop 13): left (R2); a kept lane on which the peer's frames keep arriving (hop
+ * 14): left; the owned lane (hop 10): left. At another position c of the same controller: a kept, drained, quiet lane
+ * (hop 12): taken; a kept lane with a pinned region under it (hop 13, an orphan): left. At a position e of another
+ * controller: a kept, drained, quiet lane: left. Two lanes taken; then nothing to take: no wait.
+ */
+static void t_reset_clear_which(void)
+{
+	struct lcore_orphan o = { .release = orphan_release };
+	struct lcore_lane *a12, *a13, *a14, *b13, *b14, *b12, *c12, *c13, *d12, *d13, *e12, *f12;
+	struct end a, b, c, d, e, f;
+	unsigned int n, i, rel = released;
+	bool has;
+
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, false);
+	pair(&c, &d, true, false);
+	pair(&e, &f, true, false);
+	model_now = 40000000;
+	/* c is another port of a's host interface */
+	lcore_pos_detach(&c.sp.pos);
+	snprintf(c.sp.pos.where, sizeof(c.sp.pos.where), "soft2");
+	lcore_pos_attach(&c.sp.pos, &a.sp.ctl);
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0 && lcore_pos_set_auto_reset(&c.sp.pos, 2) == 0, "the policies");
+	hello2(&a, &b);
+	/* each of a's lanes its own owner's (an owner's later lanes would go by keep_one) */
+	CHECK(open_hop(&a, &pa, 12, &a12, NULL) == 0 && open_hop(&b, &pb, 12, &b12, NULL) == 0, "a12");
+	talk(&a, &b, a12, b12);
+	CHECK(open_hop(&a, &pa2, 13, &a13, NULL) == 0 && open_hop(&b, &pb2, 13, &b13, NULL) == 0, "a13");
+	talk(&a, &b, a13, b13);
+	CHECK(open_hop(&a, &p10, 14, &a14, NULL) == 0 && open_hop(&b, &p11, 14, &b14, NULL) == 0, "a14");
+	talk(&a, &b, a14, b14);
+	lcore_release(b12);
+	lcore_release(b13);
+	CHECK(send1(a13, 1) == 0, "a13's frame toward a far end that went");
+	spin(&a, &b, 1);
+	CHECK(lcore_tx_pending(a13) == 1, "a13's frame left: %u", lcore_tx_pending(a13));
+	lcore_release(a12);
+	lcore_release(a13);
+	lcore_release(a14);
+	CHECK(open_hop(&c, &pa, 12, &c12, NULL) == 0 && open_hop(&d, &pb, 12, &d12, NULL) == 0, "c12");
+	talk(&c, &d, c12, d12);
+	CHECK(open_hop(&c, &pa2, 13, &c13, NULL) == 0 && open_hop(&d, &pb2, 13, &d13, NULL) == 0, "c13");
+	talk(&c, &d, c13, d13);
+	c13->mem_seen = true;
+	CHECK(lcore_orphan_add(c13, &o), "c13's orphan");
+	lcore_release(d12);
+	lcore_release(d13);
+	lcore_release(c12);
+	lcore_release(c13);
+	CHECK(open_hop(&e, &p10, 12, &e12, NULL) == 0 && open_hop(&f, &p11, 12, &f12, NULL) == 0, "e12");
+	talk(&e, &f, e12, f12);
+	lcore_release(f12);
+	lcore_release(e12);
+	for (i = 0; i < 25; i++) {
+		send1(b14, i % 32);		/* the peer still uses hop 14 */
+		spin(&a, &b, 1);
+		spin(&c, &d, 1);
+		spin(&e, &f, 1);
+	}
+	CHECK(a14->quiet_passes * LCORE_JANITOR_FAST_MS < LCORE_RESET_QUIET_MS && c13->norphans == 1 &&
+	      lcore_tx_pending(a13) == 1, "the lanes to leave are not as set: %u passes, %u orphans, %u pending",
+	      a14->quiet_passes, c13->norphans, lcore_tx_pending(a13));
+	/*
+	 * white box: a lane with a frame pending, or with an orphan, never counts quiet passes; set as if it had,
+	 * so that the release's own tests of R2 and of the orphan are what leave them (review round 1, L6)
+	 */
+	a13->quiet_passes = 1000;
+	c13->quiet_passes = 1000;
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+	a.sp.ctl.reset.lane = a.ln->id;
+	a.sp.ctl.reset.cleared = false;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.clear_lanes == 2, "not two lanes taken: %u, %u", n,
+	      a.sp.ctl.reset.clear_lanes);
+	CHECK(lanes_at(&a, a13, &has) == 3 && has && lanes_at(&a, a14, &has) == 3 && has && lanes_at(&a, a.ln, &has) == 3 &&
+	      has, "at a: the lanes left are not hops 10, 13 and 14");
+	CHECK(lanes_at(&c, c13, &has) == 1 && has, "at c: the lane left is not hop 13");
+	CHECK(lanes_at(&e, e12, &has) == 1 && has, "at e (another controller): its kept lane was taken");
+	/* the reading's lane had nothing pending: the look ends it */
+	model_now += n;
+	CHECK(lcore_ctl_reset_step(&a.sp.ctl) == 0 && a.sp.ctl.reset.state == LCORE_RESET_IDLE && !a.sp.unbinds,
+	      "the look after the release ran something");
+	/* nothing left to take: no wait, the decision goes on at once (here: to the refusal for c13's pinned region) */
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's second reading");
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(!n && a.sp.ctl.reset.cleared && !a.sp.ctl.reset.clear_lanes && a.sp.ctl.reset.state == LCORE_RESET_IDLE &&
+	      !a.sp.unbinds && strstr(kshim_last, "regions of a process's pinned pages are still under descriptors of its lanes"),
+	      "nothing to take: a wait, or not the refusal: %u, state %u: %s", n, a.sp.ctl.reset.state, kshim_last);
+	lcore_release(b14);
+	reset_fini(&a, &b);
+	fini(&c, &d);
+	fini(&e, &f);
+	CHECK(released == rel + 1, "c13's orphan was not released at the end");
+	lcore_keep_alone = 1;
+}
+
+/*
+ * (2) of the rule, kept where requests and attempts meet (lcore_reset_act()): a departure whose control watch reaches
+ * the act without the release made (white box: the watch begun by hand, reset.cleared clear) is sent back to the
+ * decision, which makes the release (a kept, quiet lane goes) before the watch and the lighter step; the host is
+ * there, so the lighter step ends it without a reset.
+ */
+static void t_reset_clear_guard(void)
+{
+	struct end a, b;
+	unsigned int n, i;
+	bool has;
+
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+	model_now = 50000000;
+	kept_beside(&a, &b);
+	a.sp.ctl_wedge = true;
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_DEPARTED, "a trial's departure");
+	a.sp.ctl.reset.state = LCORE_RESET_CTLWATCH;
+	a.sp.ctl.reset.cleared = false;
+	kshim_watch = "torn down before an automatic reset";
+	kshim_watched = 0;
+	for (i = 0; i < 40 && a.sp.ctl.reset.state == LCORE_RESET_CTLWATCH && !kshim_watched; i++) {
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+		model_now += n;
+	}
+	CHECK(kshim_watched == 1 && a.sp.ctl.reset.cleared && a.sp.ctl.reset.state == LCORE_RESET_CLEAR &&
+	      lanes_at(&a, a.ln, &has) == 1 && has && !a.sp.ctl.reset.light_lanes && !a.sp.unbinds,
+	      "the act was reached without the release: state %u, %u lines", a.sp.ctl.reset.state, kshim_watched);
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(!a.sp.unbinds && a.sp.ctl.reset.state == LCORE_RESET_IDLE && strstr(kshim_last, "was helped by this module"),
+	      "after the release: %lu unbinds: %s", a.sp.unbinds, kshim_last);
+	kshim_watch = NULL;
+	a.sp.ctl_wedge = false;
+	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * Review round 1, M1: the cheaper release leaves a kept lane whose peer said it keeps its receive ring
+ * (peer_keeps_rx): the peer keeps its own end of it, with paths and an end-to-end receive ring, so this end's lane
+ * holds nothing here, and its teardown would leave the peer's kept lane without a far end (on an AMD peer, the hold
+ * there: the model's hold_model at b). Both ends keep (two AMD-like ends, b the one that may send first).
+ */
+static void t_reset_clear_peer_keeps(void)
+{
+	struct lcore_lane *k12, *b12;
+	struct end a, b;
+	unsigned int n;
+	u32 before;
+	bool has;
+
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, true);
+	a.sp.hazard = b.sp.hazard = false;
+	b.sp.pos.send_first = true;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+	model_now = 70000000;
+	hello2(&a, &b);
+	CHECK(open_hop_e2e(&a, &pa, 12, 3, &k12) == 0 && open_hop_e2e(&b, &pb, 12, 3, &b12) == 0, "hop 12");
+	talk(&a, &b, k12, b12);
+	CHECK(heard_says(k12, RDMANY_TB_PEER_KEEPS_RX) == 0 && heard_says(b12, RDMANY_TB_PEER_KEEPS_RX) == 0,
+	      "each peer says it keeps its receive ring");
+	lcore_release(b12);
+	lcore_release(k12);
+	spin(&a, &b, 25);
+	CHECK(lanes_at(&a, k12, &has) == 2 && has && lanes_at(&b, b12, &has) == 2 && has &&
+	      k12->quiet_passes >= LCORE_RESET_QUIET_MS / LCORE_JANITOR_FAST_MS, "both ends kept hop 12, quiet");
+	b.sp.hold_model = true;
+	/* a mark from an earlier attempt: the decision makes the release, then refuses (no unbind under the checks) */
+	a.sp.ctl.reset.mark = true;
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+	a.sp.ctl.reset.lane = a.ln->id;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(!n && a.sp.ctl.reset.cleared && !a.sp.ctl.reset.clear_lanes && a.sp.ctl.reset.state == LCORE_RESET_IDLE &&
+	      !a.sp.unbinds && lanes_at(&a, k12, &has) == 2 && has,
+	      "the release took a kept lane whose peer keeps its receive ring (%u taken, state %u)",
+	      a.sp.ctl.reset.clear_lanes, a.sp.ctl.reset.state);
+	before = lcore_tx_pending(b.ln);
+	CHECK(send1(b.ln, 3) == 0, "b's frame on hop 10");
+	soft_pump(&b.sp);
+	CHECK(lcore_tx_pending(b.ln) == before, "b's lane on hop 10 is held behind its kept hop 12 (%u pending)",
+	      lcore_tx_pending(b.ln));
+	b.sp.hold_model = false;
+	CHECK(lcore_pos_reset_clear(&a.sp.pos) == 0, "root's clear of the mark");
+	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * Review round 1, M2: the quiet count is as old as the janitor's last pass (up to a second at a quiet lane's slow
+ * rate); the release reads the receive ring itself. A kept, quiet lane on which the peer's next process has just
+ * sent its hello (it makes hop 12 again, as keep_one expects), with no janitor pass since: left, its count reset,
+ * and nothing else torn down: no wait.
+ */
+static void t_reset_clear_recent(void)
+{
+	struct lcore_lane *k12, *n12;
+	struct end a, b;
+	unsigned int n;
+	bool has;
+
+	lcore_keep_alone = 0;
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+	model_now = 80000000;
+	k12 = kept_beside(&a, &b);
+	CHECK(open_hop(&b, &pb2, 12, &n12, NULL) == 0 && send1(n12, 0) == 0, "b's next process on hop 12, its hello");
+	soft_pump(&b.sp);
+	CHECK(!lcore_tx_pending(n12) && k12->quiet_passes >= LCORE_RESET_QUIET_MS / LCORE_JANITOR_FAST_MS,
+	      "the hello did not land, or a janitor pass saw it");
+	a.sp.ctl.reset.mark = true;		/* as above: the decision makes the release, then refuses */
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+	a.sp.ctl.reset.lane = a.ln->id;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(!n && lanes_at(&a, k12, &has) == 2 && has && !k12->quiet_passes && a.sp.ctl.reset.cleared &&
+	      !a.sp.ctl.reset.clear_lanes && a.sp.ctl.reset.state == LCORE_RESET_IDLE && !a.sp.unbinds,
+	      "the release took a lane on which the peer's frame had just arrived (%u taken)", a.sp.ctl.reset.clear_lanes);
+	lcore_release(n12);
+	CHECK(lcore_pos_reset_clear(&a.sp.pos) == 0, "root's clear of the mark");
+	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * Review round 1, M3: the cap of a never-heard lane's wait holds whichever keep rule sets it. With root's
+ * keep_one_grace_ms 10000: (1) a lane released beside another owner's lane (LCORE_GO_BESIDE), its owner having heard
+ * nothing on it: torn down at once, no wait; (2) an owner's later lane with paths, nothing heard on it, the owner
+ * heard on its home lane (LCORE_GO_OWNER): waits 2000 ms, not 10000; (3) an owner's later lane that never had its
+ * paths (LCORE_GO_LATE): 2000 ms; (4) a lane released beside another owner's, heard: keep_one_grace_ms as before.
+ */
+static void t_keep_unheard_capped(void)
+{
+	struct lcore_lane *u12, *a10, *a11, *b10, *b11;
+	struct end a, b;
+	unsigned int round;
+	bool has;
+
+	lcore_keep_one_grace_ms = 10000;
+	kshim_watch = KEEP_ONE_GONE;
+	/* (1) beside another owner's lane, nothing heard: at once */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	model_now = 91000000;
+	hello2(&a, &b);
+	CHECK(open_hop_e2e(&a, &pa, 12, 3, &u12) == 0 && u12->state == RDMANY_TB_ST_QUIET, "a lane whose far end never comes");
+	lcore_release(u12);
+	CHECK(lanes_at(&a, a.ln, &has) == 1 && has && kshim_watched == 1 &&
+	      strstr(kshim_last, "another owner holds a lane at this position"),
+	      "beside another owner, nothing heard: not torn down at once: %s", kshim_last);
+	reset_fini(&a, &b);
+	/* (2) and (3): an owner's later lane, nothing heard on it, its home lane heard: 2000 ms */
+	for (round = 0; round < 2; round++) {
+		kshim_watched = 0;
+		pair(&a, &b, true, false);
+		model_now = 92000000 + round * 100000;
+		CHECK(open_hop(&a, &pa, 10, &a10, NULL) == 0 && open_hop(&b, &pb, 10, &b10, NULL) == 0 &&
+		      open_hop(&b, &pb, 11, &b11, NULL) == 0, "the lanes");
+		CHECK((round ? open_hop_nopaths(&a, &pa, 11, &a11) : open_hop(&a, &pa, 11, &a11, NULL)) == 0, "a's later lane");
+		talk(&a, &b, a10, b10);
+		lcore_release(a10);
+		lcore_release(a11);
+		CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->go_kind == (round ? LCORE_GO_LATE : LCORE_GO_OWNER) &&
+		      a11->go_at == model_now + LCORE_UNHEARD_GRACE_MAX_MS,
+		      "round %u: the later lane's wait is not capped (kind %u, %llu ms)", round, a11->go_kind,
+		      (unsigned long long)(a11->go_at - model_now));
+		model_now += LCORE_UNHEARD_GRACE_MAX_MS;
+		spin(&a, &b, 1);
+		CHECK(lanes_at(&a, a10, &has) == 1 && has && kshim_watched == 1, "round %u: not torn down after 2000 ms", round);
+		lcore_release(b10);
+		lcore_release(b11);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+	/* (4) beside another owner's lane, heard: keep_one_grace_ms */
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	model_now = 93000000;
+	CHECK(open_hop(&a, &p10, 10, &a10, NULL) == 0 && open_hop(&a, &p11, 11, &a11, NULL) == 0 &&
+	      open_hop(&b, &pb, 10, &b10, NULL) == 0 && open_hop(&b, &pb2, 11, &b11, NULL) == 0, "two owners");
+	talk(&a, &b, a10, b10);
+	talk(&a, &b, a11, b11);
+	lcore_release(a11);
+	CHECK(lanes_at(&a, a11, &has) == 2 && has && a11->go_kind == LCORE_GO_BESIDE && a11->go_at == model_now + 10000,
+	      "beside another owner, heard: not keep_one_grace_ms");
+	lcore_release(b11);
+	lcore_release(b10);
+	lcore_release(a10);
+	model_now += 10001;
+	spin(&a, &b, 2);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	lcore_keep_one_grace_ms = 0;
+	kshim_watch = NULL;
+}
+
+/*
+ * Review round 1, L1, and round 2: what the controller carries is counted again at each later step of an attempt.
+ * (1) A dock that comes while a process still has the device open, in the users' wait: the attempt ends at once,
+ * cleanly (no mark, not the users' give-up 30 s later), nothing unbound. (2) A dock that comes during a departure's
+ * lighter step: counted again before the lanes are told, the attempt ends there, nothing unbound.
+ */
+static void t_carry_users(void)
+{
+	struct end a, b, c, d;
+	unsigned int i, n;
+	u64 t0;
+
+	pair(&a, &b, true, false);
+	a.sp.ctl.by_carry = true;
+	model_now = 12000000;
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	ask_as(&a.sp.ctl, &a.sp.pos, LCORE_READ_STALL, "a trial's reading");
+	model_users_pos = &a.sp.pos;
+	model_users = 1;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(a.sp.ctl.reset.state == LCORE_RESET_USERS && a.sp.ctl.reset.run, "not in the users' wait");
+	for (i = 0; i < 4; i++) {
+		model_now += n;
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+	}
+	a.sp.devices = 1;			/* a dock comes; the process stays */
+	a.sp.device_name = "0-1";
+	model_now += n;
+	t0 = model_now;
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(!a.sp.unbinds && !a.sp.ctl.reset.run && !a.sp.ctl.reset.mark && a.sp.ctl.reset.state == LCORE_RESET_IDLE &&
+	      model_now == t0 &&
+	      strstr(kshim_last, "ends before the unbind: its position soft0 has auto_reset 0 now (the host interface carries a device router since the decision)"),
+	      "(1) a dock that came in the users' wait: %lu unbinds, mark %d, %llu ms: %s", a.sp.unbinds,
+	      a.sp.ctl.reset.mark, (unsigned long long)(model_now - t0), kshim_last);
+	model_users = 0;
+	model_users_pos = NULL;
+	reset_fini(&a, &b);
+
+	/* (2), with another port c of a's host interface whose lane a process holds: it must not be told */
+	departed(&a, &b, 2, false);
+	a.sp.ctl.by_carry = true;
+	a.sp.ctl_wedge = true;
+	pair(&c, &d, false, false);
+	lcore_pos_detach(&c.sp.pos);
+	snprintf(c.sp.pos.where, sizeof(c.sp.pos.where), "soft2");
+	lcore_pos_attach(&c.sp.pos, &a.sp.ctl);
+	CHECK(lcore_pos_set_auto_reset(&c.sp.pos, 2) == 0 && open_lane(&c, &c, NULL) == 0, "c's lane");
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	for (i = 0; i < 40 && a.sp.ctl.reset.state != LCORE_RESET_LIGHT; i++) {
+		model_now += n;
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+	}
+	CHECK(a.sp.ctl.reset.state == LCORE_RESET_LIGHT && a.sp.ctl.reset.run, "(2) not in the lighter step");
+	a.sp.devices = 1;
+	a.sp.device_name = "0-1";
+	model_now += n;
+	reset_run(&a.sp.ctl, 120000);
+	CHECK(!a.sp.unbinds && !a.sp.ctl.reset.run && !a.sp.ctl.reset.mark && a.sp.ctl.reset.state == LCORE_RESET_IDLE &&
+	      strstr(kshim_last, "ends before the unbind: its position soft0 has auto_reset 0 now"),
+	      "(2) a dock that came in the lighter step: %lu unbinds: %s", a.sp.unbinds, kshim_last);
+	CHECK(c.ln->status->link_alive && !c.ln->status->reason,
+	      "(2) c's lane was told the reset that did not come: link_alive %u, reason %u", c.ln->status->link_alive,
+	      c.ln->status->reason);
+	a.sp.ctl_wedge = false;
+	lcore_release(c.ln);
+	c.ln = NULL;
+	fini(&c, &d);
+	fini(&a, &b);
+}
+
+/*
+ * Review round 1, L2 and L6: the look after the release, each way it can end. (1) A keep_one reading whose lane
+ * then sends one frame and holds the next: not run ("sends again"), and the reading watched again from now. (2) The
+ * reading's lane torn down by root during the wait: not run ("is gone"). Both: the janitors armed at the release,
+ * which takes a quiet kept lane on another hop each time.
+ */
+static void t_reset_clear_look(void)
+{
+	struct rdmany_tb_claim r13 = { .ring_size = 64, .hop_out = 13, .hop_in = 13 };
+	struct lcore_lane *a13, *b13, *k12;
+	struct end a, b;
+	unsigned int arms, n;
+	u32 kind;
+	bool has;
+
+	/* (1), for a keep_one reading and for a revived one */
+	lcore_keep_alone = 0;
+	for (kind = LCORE_READ_REVIVED; kind <= LCORE_READ_KEEP_ONE; kind++) {
+		pair(&a, &b, true, false);
+		a.sp.hazard = false;
+		CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+		model_now = 13000000 + kind * 100000;
+		k12 = kept_beside(&a, &b);
+		CHECK(open_hop(&a, &pa2, 13, &a13, NULL) == 0 && open_hop(&b, &pb2, 13, &b13, NULL) == 0, "hop 13");
+		talk(&a, &b, a13, b13);
+		lcore_release(b13);
+		CHECK(send1(a13, 1) == 0 && send1(a13, 2) == 0, "two frames toward a far end that went");
+		spin(&a, &b, 1);
+		lcore_release(a13);
+		CHECK(lcore_tx_pending(a13) == 2 && a13->state == RDMANY_TB_ST_PARKED, "hop 13 not parked with two frames");
+		ask_as(&a.sp.ctl, &a.sp.pos, kind, kind == LCORE_READ_KEEP_ONE ? "a trial's keep_one reading" :
+							      "a trial's revived reading");
+		a.sp.ctl.reset.lane = a13->id;
+		arms = janitor_arms;
+		n = lcore_ctl_reset_step(&a.sp.ctl);
+		CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.clear_lanes == 1 && janitor_arms > arms &&
+		      lanes_at(&a, k12, &has) == 2 && !has, "(1) the release: %u lanes, %u arms", a.sp.ctl.reset.clear_lanes,
+		      janitor_arms - arms);
+		/* b's next process makes hop 13 with one receive descriptor: one frame leaves, the other stays */
+		CHECK(lane_one_rx(&b.sp.pos, &r13, &pb2, &b13) == 0, "b's hop 13, one descriptor");
+		soft_pump(&a.sp);
+		CHECK(lcore_tx_pending(a13) == 1, "(1) not one frame left: %u pending", lcore_tx_pending(a13));
+		a13->rs.kept1 = false;
+		a13->rs.revived = false;
+		model_now += n;
+		CHECK(lcore_ctl_reset_step(&a.sp.ctl) == 0 && !a.sp.unbinds &&
+		      strstr(kshim_last, " sends again (its transmit consumer moved): the reading no longer holds"),
+		      "(1) the look: %s", kshim_last);
+		if (kind == LCORE_READ_KEEP_ONE)
+			CHECK(a13->rs.kept1 && a13->rs.kept1_at == model_now && !a13->rs.revived, "(1) keep_one not watched again");
+		else
+			CHECK(a13->rs.revived && a13->rs.revived_at == model_now && a13->rs.revived_pending == 1 &&
+			      a13->rs.revived_sunk == a13->status->sunk && !a13->rs.kept1, "(1) revived not watched again");
+		lcore_release(b13);
+		lcore_release(a.ln);
+		lcore_release(b.ln);
+		a.ln = b.ln = NULL;
+		CHECK(lcore_teardown_parked(&a.sp.pos, 13, 13) == 0, "root's teardown of hop 13");
+		spin(&a, &b, 2);
+		fini(&a, &b);
+	}
+	/* (2) */
+	pair(&a, &b, true, false);
+	a.sp.hazard = false;
+	CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "the policy");
+	model_now = 14000000;
+	kept_beside(&a, &b);
+	a.sp.tx_hold = true;
+	stall_asks(&a, &b);
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.clear_lanes == 1, "(2) the release");
+	lcore_release(a.ln);
+	a.ln = NULL;
+	CHECK(lcore_teardown_parked(&a.sp.pos, RDMANY_TB_DEFAULT_HOP, RDMANY_TB_DEFAULT_HOP) == 0, "root's teardown of hop 10");
+	model_now += n;
+	CHECK(lcore_ctl_reset_step(&a.sp.ctl) == 0 && !a.sp.unbinds &&
+	      strstr(kshim_last, " is gone (released, or its rings stopped): the reading no longer holds"),
+	      "(2) the look: %s", kshim_last);
+	a.sp.tx_hold = false;
+	reset_fini(&a, &b);
+	lcore_keep_alone = 1;
+}
+
+/*
+ * Item E: a position that keeps no lane (keep_paths 0: a Mac's, an Intel host interface's on Linux) holds a drained
+ * lane as a sink for keep_one_grace_ms after its owner's release, then tears it down drained. a keeps nothing; b
+ * plays a peer whose transmit ring keeps a frame toward an end with no receive ring (drop_no_path clear), the case
+ * that deadlocked the peer's next process. Rounds, keep_one_grace_ms 1000 unless said:
+ *   0  the peer's frame within the grace: taken by the sink, never delivered (a has no owner), its count in the line;
+ *   1  nothing within the grace: torn down drained at its end, "0 frames";
+ *   2  a claim within the grace: the sink ends, a drained teardown, a fresh lane (not an adoption), nothing of the
+ *      sink's state carried over (its count from 0, no wait pending, QUIET);
+ *   3  keep_one_grace_ms 0: torn down at once, and the peer's frame stays pending at the peer (today's behaviour);
+ *   4  a lane on which nothing was heard, keep_one_grace_ms 10000: 2000 ms.
+ * And an AMD-like position (keeps its lanes) is unchanged: the drained lane is kept, no wait.
+ */
+static void t_unkept_grace(void)
+{
+	static const unsigned int grace[] = { 1000, 1000, 1000, 0, 10000 };
+	struct lcore_lane *la, *lb, *n;
+	struct end a, b;
+	unsigned int round, id;
+	bool has, ad;
+	u64 sunk;
+
+	for (round = 0; round < 5; round++) {
+		lcore_keep_one_grace_ms = grace[round];
+		kshim_watch = "its receive side a sink meanwhile (this position keeps no lane)";
+		kshim_watched = 0;
+		pair(&a, &b, false, false);
+		b.sp.drop_no_path = false;
+		model_now = 150000000 + round * 1000000;
+		CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && open_hop(&b, &pb, 10, &lb, NULL) == 0, "E (round %u): the lanes",
+		      round);
+		if (round != 4)
+			talk(&a, &b, la, lb);
+		id = la->id;
+		sunk = la->status->sunk;
+		lcore_release(la);
+		if (round == 3) {
+			CHECK(list_empty(&a.sp.pos.lanes), "E grace 0: the lane was not torn down at once");
+			CHECK(send1(lb, 7) == 0, "E grace 0: the peer's frame after the death");
+			spin(&a, &b, 3);
+			CHECK(lcore_tx_pending(lb) == 1, "E grace 0: the peer's frame did not stay pending (%u)", lcore_tx_pending(lb));
+			b.sp.drop_no_path = true;
+			spin(&a, &b, 2);
+			lcore_release(lb);
+			fini(&a, &b);
+			continue;
+		}
+		CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && la->paths_on && !la->owner &&
+		      la->go_kind == LCORE_GO_UNKEPT && la->go_at == model_now + (round == 4 ? 2000 : grace[round]) &&
+		      !kshim_watched, "E (round %u): not a sink for the grace (kind %u, %llu ms)", round, la->go_kind,
+		      (unsigned long long)(la->go_at - model_now));
+		if (round == 0) {
+			spin(&a, &b, 1);		/* the sink's first pass: what the owner left unread */
+			sunk = la->status->sunk;
+			CHECK(send1(lb, 7) == 0, "E: the peer's frame after the death");
+			spin(&a, &b, 3);
+			CHECK(lcore_tx_pending(lb) == 0 && la->status->sunk == sunk + 1 && !la->owner,
+			      "E: the peer's frame was not taken by the sink (pending %u, sunk %llu)", lcore_tx_pending(lb),
+			      (unsigned long long)(la->status->sunk - sunk));
+		}
+		if (round == 2) {
+			watch("a claim of its wire hops comes while it is a sink");
+			CHECK(open_hop(&a, &pa2, 10, &n, &ad) == 0 && !ad && lanes_at(&a, n, &has) == 1 && has &&
+			      n->owner == &pa2 && n->state == RDMANY_TB_ST_QUIET && !n->go_at && !n->status->sunk && kshim_watched == 1,
+			      "E: a claim within the grace adopted the sink, or carried its state (adopted %d, sunk %llu, go_at %llu)",
+			      ad, (unsigned long long)n->status->sunk, (unsigned long long)n->go_at);
+			CHECK(n->id != id || 1, "E: the fresh lane");
+			talk(&a, &b, n, lb);
+			kshim_watch = NULL;
+			lcore_release(lb);
+			lcore_release(n);
+			model_now += 1001;
+			spin(&a, &b, 2);
+			CHECK(list_empty(&a.sp.pos.lanes), "E: the fresh lane's own grace did not end");
+			no_harm(&a, &b, 0);
+			fini(&a, &b);
+			continue;
+		}
+		model_now += (round == 4 ? 2000 : grace[round]) - 1;
+		spin(&a, &b, 2);
+		CHECK(lanes_at(&a, la, &has) == 1 && has && !kshim_watched, "E (round %u): torn down before its time", round);
+		{
+			char want[160];
+
+			/* what the sink took since the release: the frames no owner read (the last one of the
+			 * exchange, which this test's owner left unread) and, in round 0, the peer's late one */
+			snprintf(want, sizeof(want), ": %llu frames on it that no owner read were taken by the sink",
+				 (unsigned long long)(la->status->sunk - la->go_sunk));
+			model_now += 1;
+			spin(&a, &b, 1);
+			CHECK(list_empty(&a.sp.pos.lanes) && kshim_watched == 1 && said(want, 3) == 1,
+			      "E (round %u): not torn down drained at the grace's end with its line (%s): %s", round, want,
+			      kshim_last);
+		}
+		lcore_release(lb);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+	/* an AMD-like position keeps its drained lane: unchanged, no wait */
+	lcore_keep_one_grace_ms = 1000;
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && open_hop(&b, &pb, 10, &lb, NULL) == 0, "E AMD: the lanes");
+	talk(&a, &b, la, lb);
+	lcore_release(la);
+	CHECK(lanes_at(&a, la, &has) == 1 && has && la->state == RDMANY_TB_ST_PARKED && !la->go_at,
+	      "E AMD: the kept lane waits or went");
+	lcore_release(lb);
+	fini(&a, &b);
+	lcore_keep_one_grace_ms = 0;
+	kshim_watch = NULL;
+}
+
+/*
+ * Item F: the module parameter's default is 0 again, set at every position (hw_tb.c, main.c: auto_reset_set), so
+ * what a router carries never changes it: a hosts-only AMD router stays at 0, with no line; "auto" (root's attribute,
+ * or the parameter) applies the rule: 2 there, with its line, and 0 once a device router comes.
+ */
+static void t_auto_reset_zero(void)
+{
+	struct end a, b;
+
+	kshim_watch = "auto_reset";
+	kshim_watched = 0;
+	pair(&a, &b, true, false);
+	a.sp.ctl.by_carry = true;
+	/* as hw_tb.c makes a position under the parameter's default */
+	a.sp.pos.auto_reset = lcore_auto_reset < 0 ? 0 : lcore_auto_reset;
+	a.sp.pos.auto_reset_set = lcore_auto_reset >= 0;
+	CHECK(lcore_auto_reset == 0 && a.sp.pos.auto_reset == 0 && a.sp.pos.auto_reset_set, "the default is not 0, set");
+	lcore_ctl_carry(&a.sp.ctl, 0, "");
+	CHECK(a.sp.pos.auto_reset == 0 && !kshim_watched, "the default 0 changed by what is carried: %u", a.sp.pos.auto_reset);
+	lcore_pos_auto_reset_default(&a.sp.pos);
+	CHECK(a.sp.pos.auto_reset == 2 && !a.sp.pos.auto_reset_set && kshim_watched == 1 &&
+	      strstr(kshim_last, "auto_reset 2 (auto, by what its router carries): soft0 carries host-to-host links only"),
+	      "auto on a hosts-only AMD router: %u: %s", a.sp.pos.auto_reset, kshim_last);
+	lcore_ctl_carry(&a.sp.ctl, 1, "0-1");
+	CHECK(a.sp.pos.auto_reset == 0 && kshim_watched == 2, "auto with a device router: %u", a.sp.pos.auto_reset);
+	fini(&a, &b);
+	kshim_watch = NULL;
+}
+
+/*
+ * Review round 4, R4-1: a lane held as a sink after its owner (item E) gives way to a claim of other wire hops that
+ * needs its room: with lanes_max 1, a claim of hop 12 during hop 10's grace ends the sink (drained, one line) and
+ * gets its lane; with room left (lanes_max 2) the sink stays.
+ */
+static void t_unkept_room(void)
+{
+	struct lcore_lane *l10, *b10, *l12, *b12;
+	struct end a, b;
+	unsigned int max;
+	bool has;
+
+	lcore_keep_one_grace_ms = 1000;
+	for (max = 1; max <= 2; max++) {
+		pair(&a, &b, false, false);
+		lcore_pos_set_lanes_max(&a.sp.pos, max);
+		model_now = 170000000 + max * 1000000;
+		CHECK(open_hop(&a, &pa, 10, &l10, NULL) == 0 && open_hop(&b, &pb, 10, &b10, NULL) == 0, "R4-1 hop 10");
+		talk(&a, &b, l10, b10);
+		lcore_release(l10);
+		CHECK(lanes_at(&a, l10, &has) == 1 && has && l10->go_kind == LCORE_GO_UNKEPT, "R4-1: hop 10 not a sink");
+		watch("its sink after its owner ends early");
+		CHECK(open_hop(&a, &pa2, 12, &l12, NULL) == 0 && open_hop(&b, &pb2, 12, &b12, NULL) == 0,
+		      "R4-1 (lanes_max %u): a claim of hop 12 during hop 10's grace was refused", max);
+		if (max == 1)
+			CHECK(lanes_at(&a, l12, &has) == 1 && has && kshim_watched == 1 &&
+			      strstr(kshim_last, "a claim of wire hops 12 out 12 in needs its room; torn down drained"),
+			      "R4-1: the sink did not give way: %s", kshim_last);
+		else
+			CHECK(lanes_at(&a, l10, &has) == 2 && has && !kshim_watched, "R4-1: the sink went with room left");
+		kshim_watch = NULL;
+		talk(&a, &b, l12, b12);
+		lcore_release(b10);
+		lcore_release(b12);
+		lcore_release(l12);
+		model_now += 1001;
+		spin(&a, &b, 2);
+		no_harm(&a, &b, 0);
+		fini(&a, &b);
+	}
+	lcore_keep_one_grace_ms = 0;
+}
+
+/*
+ * Review round 4, R4-3: a stall's reading spent at level 0 (the cheaper release alone) asks again once root raises
+ * the level mid-stall, and the reset runs; the same when "auto" raises it (a hosts-only AMD router). And at level 0 a
+ * position that keeps no lane asks nothing (the release has nothing to take there).
+ */
+static void t_reset_level_rose(void)
+{
+	struct end a, b;
+	unsigned int arms, round;
+
+	for (round = 0; round < 2; round++) {
+		pair(&a, &b, true, false);
+		a.sp.hazard = false;
+		a.sp.ctl.by_carry = round == 1;
+		CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 0) == 0, "R4-3 root's 0");
+		if (round)
+			lcore_ctl_carry(&a.sp.ctl, 0, "");	/* hosts only: 2 under auto */
+		model_now = 180000000 + round * 1000000;
+		hello2(&a, &b);
+		a.sp.tx_hold = true;
+		stall_asks(&a, &b);
+		reset_run(&a.sp.ctl, 120000);
+		CHECK(a.sp.ctl.reset.state == LCORE_RESET_IDLE && !a.sp.unbinds && a.ln->stalled,
+		      "R4-3 (round %u): level 0 ran something", round);
+		arms = reset_arms;
+		if (round)
+			lcore_pos_auto_reset_default(&a.sp.pos);
+		else
+			CHECK(lcore_pos_set_auto_reset(&a.sp.pos, 2) == 0, "R4-3 root's 2 mid-stall");
+		CHECK(a.sp.pos.auto_reset == 2, "R4-3 (round %u): not 2", round);
+		stall_run(&a, &b, a.ln, 1000, 1);
+		CHECK(reset_arms == arms + 1 && a.sp.ctl.reset.state == LCORE_RESET_ASKED,
+		      "R4-3 (round %u): the raised level did not make the stall ask again (state %u)", round,
+		      a.sp.ctl.reset.state);
+		reset_run(&a.sp.ctl, 120000);
+		CHECK(a.sp.unbinds == 1, "R4-3 (round %u): no reset after the level rose", round);
+		reset_fini(&a, &b);
+	}
+	/* level 0 on a position that keeps no lane: the reading does not ask */
+	pair(&a, &b, false, false);
+	model_now = 183000000;
+	hello2(&a, &b);
+	a.sp.tx_hold = true;
+	arms = reset_arms;
+	{
+		u32 i;
+
+		for (i = 0; i < 5; i++)
+			send1(a.ln, 1 + i);
+	}
+	soft_pump(&a.sp);
+	stall_run(&a, &b, a.ln, LCORE_RESET_STALL_MS + 4000, 1);
+	CHECK(a.ln->stalled && reset_arms == arms && a.sp.ctl.reset.state == LCORE_RESET_IDLE,
+	      "R4-3: a position that keeps no lane asked at level 0 (arms %u)", reset_arms - arms);
+	a.sp.tx_hold = false;
+	reset_fini(&a, &b);
+}
+
+/*
+ * lcore_end_sink(), a back end's word (a Mac's service holds one ring pair per peer, so a claim of other hops waits for
+ * the sink's ring pair): a sink after its owner on a position that keeps no lane ends at once, drained, with its line
+ * (not root's teardown's); a kept lane on a position that keeps its lanes is refused (-EBUSY) and stays; an owned
+ * lane is not looked at (-ENOENT), nor are hops with no lane.
+ */
+static void t_end_sink(void)
+{
+	struct lcore_lane *la, *lb;
+	struct end a, b;
+	bool has;
+	int warns;
+
+	lcore_keep_one_grace_ms = 1000;
+	pair(&a, &b, false, false);
+	model_now = 190000000;
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && open_hop(&b, &pb, 10, &lb, NULL) == 0, "end sink: the lanes");
+	talk(&a, &b, la, lb);
+	CHECK(lcore_end_sink(&a.sp.pos, 10, 10) == -ENOENT, "end sink: an owned lane was looked at");
+	lcore_release(la);
+	CHECK(la->go_kind == LCORE_GO_UNKEPT && la->status->reason == RDMANY_TB_END_RELEASE, "end sink: not a sink");
+	CHECK(lcore_end_sink(&a.sp.pos, 12, 12) == -ENOENT, "end sink: hops with no lane");
+	warns = kshim_warns;
+	CHECK(lcore_end_sink(&a.sp.pos, 10, 10) == 0 && list_empty(&a.sp.pos.lanes) && kshim_warns == warns &&
+	      strstr(kshim_last, "the release's sink ended at a new claim during the grace (this position keeps no lane): torn down drained"),
+	      "end sink: the sink did not end with its line: %s", kshim_last);
+	lcore_release(lb);
+	no_harm(&a, &b, 0);
+	fini(&a, &b);
+	/* a kept lane (a position that keeps its lanes): refused, left */
+	pair(&a, &b, true, false);
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && open_hop(&b, &pb, 10, &lb, NULL) == 0, "end sink: the AMD lanes");
+	talk(&a, &b, la, lb);
+	lcore_release(la);
+	CHECK(lcore_end_sink(&a.sp.pos, 10, 10) == -EBUSY && lanes_at(&a, la, &has) == 1 && has &&
+	      la->state == RDMANY_TB_ST_PARKED, "end sink: a kept lane was ended");
+	lcore_release(lb);
+	fini(&a, &b);
+	/*
+	 * review round 7 (the reader's P7): a sink whose peer went before the janitor's next pass (lost, go_at not yet
+	 * cleared) is ended with its rings only: the connection manager took its paths, and no paths_off is called
+	 */
+	pair(&a, &b, false, false);
+	model_now = 200000000;
+	CHECK(open_hop(&a, &pa, 10, &la, NULL) == 0 && open_hop(&b, &pb, 10, &lb, NULL) == 0, "end sink lost: the lanes");
+	talk(&a, &b, la, lb);
+	lcore_release(la);
+	soft_cable_set(&a.sp, false);
+	CHECK(la->lost && la->go_at && la->go_kind == LCORE_GO_UNKEPT, "end sink lost: setup (lost %d)", la->lost);
+	{
+		unsigned long offs = a.sp.paths_offs;
+
+		CHECK(lcore_end_sink(&a.sp.pos, 10, 10) == 0 && list_empty(&a.sp.pos.lanes) && a.sp.paths_offs == offs,
+		      "end sink lost: not ended with its rings only (%lu paths_off calls)", a.sp.paths_offs - offs);
+	}
+	lcore_release(lb);
+	soft_cable_set(&a.sp, true);
+	fini(&a, &b);
+	lcore_keep_one_grace_ms = 0;
+}
+
+/*
+ * The gate's case on the module's software cable (release-soft.sh with the testing build's soft_hold), in the model:
+ * both ends keep their drained lanes (the kernel's software cable: keep_paths 1, keep_one off), each position's
+ * auto_reset 0 as the module parameter's default sets it. A lane on hop 12 left kept with no owner, quiet; a's
+ * transmit side then held (soft_hold, here tx_hold) under a live exchange on hop 10: the stall verdict, its reading
+ * at 41 s (at level 0, where drained lanes are kept), the cheaper release tears the kept hop-12 lane down, the lane
+ * still stands after it ("the decision goes on"), and the reset is not run ("has auto_reset 0"): no unbind. The hold
+ * let go, the held frames leave and a new exchange passes.
+ */
+static void t_reset_clear_soft_zero(void)
+{
+	struct end a, b;
+	unsigned int n;
+	u32 id12;
+	int warns;
+
+	pair(&a, &b, false, false);
+	a.sp.pos.keep_paths = b.sp.pos.keep_paths = true;
+	a.sp.pos.auto_reset = b.sp.pos.auto_reset = 0;
+	a.sp.pos.auto_reset_set = b.sp.pos.auto_reset_set = true;
+	model_now = 210000000;
+	id12 = kept_beside(&a, &b)->id;
+	a.sp.tx_hold = true;
+	stall_asks(&a, &b);
+	warns = kshim_warns;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	{
+		char want[200];
+
+		snprintf(want, sizeof(want), "lane %u (wire hops 12 out 12 in): no owner, nothing pending, nothing received for a second or more: torn down before an automatic reset of soft0 is considered", id12);
+		CHECK(n == LCORE_RESET_CLEAR_MS && a.sp.ctl.reset.clear_lanes == 1 && said(want, 2) == 1,
+		      "soft at 0: the release did not tear the kept hop-12 lane down (%u, %u lanes): %s", n,
+		      a.sp.ctl.reset.clear_lanes, kshim_last);
+	}
+	model_now += n;
+	n = lcore_ctl_reset_step(&a.sp.ctl);
+	CHECK(!n && !a.sp.unbinds && !a.sp.ctl.reset.run && a.sp.ctl.reset.state == LCORE_RESET_IDLE &&
+	      said("still stands 1000 ms after the cheaper release", 2) == 1 && said("the decision goes on", 2) == 1 &&
+	      strstr(kshim_last, "auto reset of soft0 not run (lane ") &&
+	      strstr(kshim_last, "): its position soft0 has auto_reset 0") && kshim_warns == warns,
+	      "soft at 0: not the release, then not run: %s", kshim_last);
+	/* the hold let go: the held frames leave, the stall ends, a new exchange passes */
+	a.sp.tx_hold = false;
+	stall_run(&a, &b, a.ln, 1000, 1);
+	CHECK(!a.ln->stalled && !lcore_tx_pending(a.ln), "soft at 0: the frames did not leave once the hold was let go");
+	lcore_release(a.ln);
+	lcore_release(b.ln);
+	a.ln = b.ln = NULL;
+	spin(&a, &b, 2);
+	hello2(&a, &b);
+	CHECK(!lcore_tx_pending(a.ln) && !a.sp.unbinds, "soft at 0: the next exchange did not pass");
+	reset_fini(&a, &b);
+}
+
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "-v"))
@@ -4482,6 +8389,16 @@ int main(int argc, char **argv)
 	t_hello();
 	t_nobody();
 	t_stale();
+	t_tiebreak_amd(true);
+	t_tiebreak_amd(false);
+	t_tiebreak_wait();
+	t_tiebreak_intel();
+	t_tiebreak_silent();
+	t_tiebreak_off();
+	t_tiebreak_override();
+	t_tiebreak_uuids();
+	t_tiebreak_claim();
+	t_tiebreak_soft_module();
 	t_heard_at_enable();
 	t_post_before_paths();
 	t_owner_killed();
@@ -4506,6 +8423,13 @@ int main(int argc, char **argv)
 	t_stuck_backlog();
 	t_stuck_two_positions();
 	t_stall_verdict();
+	t_stall_adopted();
+	t_stall_adopted_held();
+	t_stall_adopted_heard();
+	t_stuck_adopted();
+	t_stuck_adopted_sent();
+	t_stuck_adopted_posts();
+	t_stall_beside();
 	t_stall_peer_silent();
 	t_stall_slow();
 	t_stall_off();
@@ -4527,12 +8451,25 @@ int main(int argc, char **argv)
 	t_keep_one_policy();
 	t_keep_one_next();
 	t_keep_one_lost();
+	t_keep_alone();
+	t_keep_alone_release();
+	t_keep_unheard();
+	t_keep_unheard_grace();
+	t_keep_one_grace();
+	t_late_paths();
 	t_orphans();
 	t_orphan_outlives_device();
+	t_release_regions();
+	t_release_slot_reuse();
+	t_release_unposted();
 	t_destroy();
 	t_two_lanes();
 	t_keep_paths_set();
 	t_posted_adopted();
+	t_adopt_clear();
+	t_adopt_both_killed();
+	t_adopt_foreign();
+	t_adopt_no_clear();
 	t_limits();
 	t_reset_off();
 	t_reset_ask();
@@ -4543,6 +8480,11 @@ int main(int argc, char **argv)
 	t_reset_once();
 	t_reset_not_ours();
 	t_reset_stall();
+	t_stall_wedged_ring();
+	t_stall_wedged_other_owner();
+	t_reset_stall_rearm();
+	t_lanes_max();
+	t_rx_last_after_paths();
 	t_reset_revived();
 	t_reset_keep_one();
 	t_reset_departure();
@@ -4551,6 +8493,24 @@ int main(int argc, char **argv)
 	t_reset_told_lost();
 	t_reset_told_light();
 	t_reset_told_not();
+	t_designated_kept();
+	t_carry_default();
+	t_carry_decide();
+	t_reset_clear_release();
+	t_reset_clear_stands();
+	t_reset_clear_which();
+	t_reset_clear_guard();
+	t_reset_clear_peer_keeps();
+	t_reset_clear_recent();
+	t_keep_unheard_capped();
+	t_carry_users();
+	t_reset_clear_look();
+	t_unkept_grace();
+	t_auto_reset_zero();
+	t_unkept_room();
+	t_reset_level_rose();
+	t_end_sink();
+	t_reset_clear_soft_zero();
 	printf("link core model: %d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

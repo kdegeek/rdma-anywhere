@@ -15,6 +15,10 @@
  * Options:
  *   -d NAME    verbs device (default: the first one)
  *   -p PORT    TCP port of the control connection (default 18515)
+ *   -a ADDR    the listening side binds to ADDR; -A: to every interface. By
+ *              default it binds to its device's designated address (an IPv4
+ *              address of this host in GID 1 to 3, as the connection manager
+ *              finds it), else to 127.0.0.1
  *   -s LIST    message sizes in bytes, comma separated
  *   -n N       iterations per size (default 10000; 1000 above 64 KiB)
  *   -w N       warm-up iterations (default 200)
@@ -41,6 +45,10 @@
  *              bounce arena). -x LIST chooses among base,gap,fence,copy,threads
  *              (default all); -n scales the iteration counts (percent).
  *
+ * The listening side takes one test, from the first client whose parameters
+ * are in range (params_bad: every field checked before any is used); a client
+ * refused is told nothing, its connection closed, and the next one is awaited.
+ *
  * lat prints the one-way latency, half the round trip of a ping and its pong.
  * bw prints the rate seen by the receiver and the period between completions.
  * Every message carries its number in its first word; the receiver checks the
@@ -49,6 +57,7 @@
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sched.h>
@@ -58,6 +67,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -98,6 +108,13 @@ struct params {
 	uint32_t sizes[MAX_SIZES];
 	uint32_t iters, iters_large, warm, depth, verify, reverse;
 };
+
+/* What the listening side accepts of a client's parameters (params_bad): it reads them from the network */
+#define PERF_MAX_SIZE   (64u << 20)             /* a message */
+#define PERF_MAX_ITERS  100000000u              /* iterations, of either kind */
+#define PERF_MAX_WARM   1000000u
+#define PERF_MAX_DEPTH  4096u                   /* bw: sends in flight */
+#define PERF_MAX_SEND   ((uint64_t)1 << 30)     /* bw: the send area, depth x the largest message's frames */
 
 struct result {
 	uint64_t count, bytes, ns, errors;
@@ -428,6 +445,50 @@ static uint32_t frame_len(uint32_t size)
 {
 	uint32_t len = (size + FRAME - 1) & ~(FRAME - 1);
 	return len ? len : FRAME;
+}
+
+#ifdef RDMANY_TESTING
+/* RDMANY_TEST_PERF_NO_NSIZES_CLAMP=1 (a testing build only, rdmany_perf_asan): params_bad takes nsizes as it comes, for
+ * the run that must fail (AddressSanitizer reports the read past the 32 sizes) */
+static int test_no_nsizes_clamp(void)
+{
+	const char *v = getenv("RDMANY_TEST_PERF_NO_NSIZES_CLAMP");
+
+	return v && *v && atoi(v) != 0;
+}
+#endif
+
+/* Why the parameters are out of range, or NULL: every field checked before any is used, at the listening side (they
+ * come from the network) and at the client (its own command line, so that it is told here and not refused there) */
+static const char *params_bad(const struct params *pr)
+{
+	uint32_t largest = 0;
+	int clamp = 1;
+
+#ifdef RDMANY_TESTING
+	clamp = !test_no_nsizes_clamp();
+#endif
+	if (pr->mode > 1)
+		return "the test is neither lat nor bw";
+	if (clamp && (pr->nsizes < 1 || pr->nsizes > MAX_SIZES))
+		return "the count of sizes is not 1 to 32";
+	for (uint32_t i = 0; i < pr->nsizes; i++) {
+		if (pr->sizes[i] > PERF_MAX_SIZE)
+			return "a size is above 64 MiB";
+		if (frame_len(pr->sizes[i]) > largest)
+			largest = frame_len(pr->sizes[i]);
+	}
+	if (pr->iters < 1 || pr->iters > PERF_MAX_ITERS || pr->iters_large < 1 || pr->iters_large > PERF_MAX_ITERS)
+		return "the iterations are not 1 to 100000000";
+	if (pr->warm > PERF_MAX_WARM)
+		return "the warm-up is above 1000000";
+	if (pr->depth < 1 || pr->depth > PERF_MAX_DEPTH)
+		return "the sends in flight are not 1 to 4096";
+	if (pr->mode && (uint64_t)pr->depth * largest > PERF_MAX_SEND)
+		return "the sends in flight times the largest size are above 1 GiB";
+	if (pr->verify > 1 || pr->reverse > 1)
+		return "a flag is neither 0 nor 1";
+	return NULL;
 }
 
 static void fill(uint8_t *buf, uint32_t size, uint32_t number)
@@ -1024,8 +1085,8 @@ static void run_x(struct conn *c, int sock, const struct params *pr, uint8_t *sb
 	x_base(&x, a);          /* also brings the channel up */
 	if (!rdmany_debug_qp_window || rdmany_debug_qp_window(c->qp, &wc, &wc_len, &area))
 		fail("x: no access to the window (not this project's library?)");
-	/* the window mapping starts at window offset 16 KiB; the upper half of the peer's area */
-	x.top = (uint8_t *)wc + area / 2 - 16384;
+	/* the window mapping starts at the peer's payload base, where its bounce arena begins; its upper half */
+	x.top = (uint8_t *)wc + area / 2;
 	x.top_len = area / 2;
 	if (posix_memalign((void **)&x.src, 16384, x.top_len))
 		fail("out of memory");
@@ -1055,41 +1116,122 @@ static void run_x(struct conn *c, int sock, const struct params *pr, uint8_t *sb
 
 /* ---- main ------------------------------------------------------------------------------ */
 
-static int tcp_setup(const char *server_addr, int port)
+/* Is a (network order) an address of one of this host's interfaces? */
+static int addr_is_local(struct in_addr a)
+{
+	struct ifaddrs *ifa, *i;
+	int yes = 0;
+
+	if (getifaddrs(&ifa))
+		return 0;
+	for (i = ifa; i && !yes; i = i->ifa_next)
+		if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET &&
+		    ((struct sockaddr_in *)(void *)i->ifa_addr)->sin_addr.s_addr == a.s_addr)
+			yes = 1;
+	freeifaddrs(ifa);
+	return yes;
+}
+
+/* The device's designated address, as the connection manager finds it (rdmany/cm/rcm.c, dev_designated): an IPv4-mapped
+ * GID at index 1 to 3 that is an address of this host. 1 found. */
+static int designated_addr(struct ibv_context *ctx, struct in_addr *out)
+{
+	static const uint8_t v4[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+	union ibv_gid g;
+
+	for (int i = 1; i <= 3; i++) {
+		if (ibv_query_gid(ctx, 1, i, &g) || memcmp(g.raw, v4, 12) || !memcmp(g.raw + 12, "\0\0\0\0", 4))
+			continue;
+		memcpy(&out->s_addr, g.raw + 12, 4);
+		if (addr_is_local(*out))
+			return 1;
+	}
+	return 0;
+}
+
+/* The listening side: bound where it was told (bind_any: every interface; else bind_addr), one connection at a time;
+ * the first client whose parameters are in range is the test's (*pr), others are closed with a line. A client that
+ * sends nothing within 10 s is closed too. */
+static int tcp_listen_accept(const struct in_addr *bind_addr, int bind_any, int port, struct params *pr)
 {
 	struct sockaddr_in sa;
+	struct timeval tv = { 10, 0 }, none = { 0, 0 };
 	int one = 1, fd = socket(AF_INET, SOCK_STREAM, 0);
+	char ip[INET_ADDRSTRLEN];
 
 	if (fd < 0)
 		die("socket");
 	memset(&sa, 0, sizeof(sa));
 	sa.sin_family = AF_INET;
 	sa.sin_port = htons((uint16_t)port);
-	if (!server_addr) {
-		setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-		sa.sin_addr.s_addr = htonl(INADDR_ANY);
-		if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, 1))
-			die("bind/listen");
-		int conn = accept(fd, NULL, NULL);
-		if (conn < 0)
+	sa.sin_addr.s_addr = bind_any ? htonl(INADDR_ANY) : bind_addr->s_addr;
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) || listen(fd, 4))
+		die("bind/listen");
+	inet_ntop(AF_INET, &sa.sin_addr, ip, sizeof(ip));
+	printf("I listen=%s:%d (%s)\n", ip, port, bind_any ? "every interface: -A" :
+	       "the address given; -A for every interface");
+	for (;;) {
+		struct sockaddr_in from;
+		socklen_t flen = sizeof(from);
+		size_t got = 0;
+		const char *why = NULL;
+		int conn = accept(fd, (struct sockaddr *)&from, &flen);
+
+		if (conn < 0) {
+			if (errno == EINTR || errno == ECONNABORTED)
+				continue;
 			die("accept");
-		close(fd);
-		fd = conn;
-	} else {
-		if (inet_pton(AF_INET, server_addr, &sa.sin_addr) != 1)
-			fail("server address must be an IPv4 address");
-		/* The listener may not be there yet. A socket whose connect failed
-		 * cannot be used again on every system: a new one per attempt. */
-		int tries = 0;
-		while (connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
-			if (++tries > 400)
-				die("connect");
-			close(fd);
-			usleep(100000);
-			fd = socket(AF_INET, SOCK_STREAM, 0);
-			if (fd < 0)
-				die("socket");
 		}
+		setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		while (got < sizeof(*pr)) {
+			ssize_t r = read(conn, (char *)pr + got, sizeof(*pr) - got);
+
+			if (r <= 0)
+				break;
+			got += (size_t)r;
+		}
+		if (got < sizeof(*pr))
+			why = "its parameters did not come whole within 10 s";
+		else
+			why = params_bad(pr);
+		if (!why) {
+			setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof(none));
+			close(fd);
+			setsockopt(conn, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+			return conn;
+		}
+		inet_ntop(AF_INET, &from.sin_addr, ip, sizeof(ip));
+		fprintf(stderr, "rdmany_perf: a client from %s:%u refused: %s; its connection closed, the next one awaited\n", ip,
+			(unsigned)ntohs(from.sin_port), why);
+		close(conn);
+		memset(pr, 0, sizeof(*pr));
+	}
+}
+
+/* The connecting side: to the listener at server_addr, port */
+static int tcp_connect(const char *server_addr, int port)
+{
+	struct sockaddr_in sa;
+	int one = 1, tries = 0, fd = socket(AF_INET, SOCK_STREAM, 0);
+
+	if (fd < 0)
+		die("socket");
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, server_addr, &sa.sin_addr) != 1)
+		fail("server address must be an IPv4 address");
+	/* The listener may not be there yet. A socket whose connect failed
+	 * cannot be used again on every system: a new one per attempt. */
+	while (connect(fd, (struct sockaddr *)&sa, sizeof(sa))) {
+		if (++tries > 400)
+			die("connect");
+		close(fd);
+		usleep(100000);
+		fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (fd < 0)
+			die("socket");
 	}
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 	return fd;
@@ -1097,8 +1239,8 @@ static int tcp_setup(const char *server_addr, int port)
 
 int main(int argc, char **argv)
 {
-	const char *devname = NULL, *server_addr = NULL, *sizes = NULL, *rawpath = NULL, *xlist = NULL;
-	int port = 18515, cpu = -1, opt, xmode = 0, n_given = 0;
+	const char *devname = NULL, *server_addr = NULL, *sizes = NULL, *rawpath = NULL, *xlist = NULL, *bind_arg = NULL;
+	int port = 18515, cpu = -1, opt, xmode = 0, n_given = 0, bind_any = 0;
 	struct params pr;
 
 	memset(&pr, 0, sizeof(pr));
@@ -1107,17 +1249,22 @@ int main(int argc, char **argv)
 	pr.warm = 200;
 	pr.depth = 16;
 	if (argc < 2 || (strcmp(argv[1], "lat") && strcmp(argv[1], "bw") && strcmp(argv[1], "x"))) {
-		fprintf(stderr, "usage: rdmany_perf lat|bw|x [-d dev] [-p port] [-s sizes] [-n iters] [-w warm] [-D depth] "
-				"[-c cpu] [-v] [-r file] [-g usec] [-G usec] [-x list] [server-address]\n");
+		fprintf(stderr, "usage: rdmany_perf lat|bw|x [-d dev] [-p port] [-a addr | -A] [-s sizes] [-n iters] [-w warm] "
+				"[-D depth] [-c cpu] [-v] [-r file] [-g usec] [-G usec] [-x list] [server-address]\n"
+				"Without a server address it listens on its device's designated address (as the connection "
+				"manager finds it), else on 127.0.0.1, or on -a's address, or with -A on every interface: whoever "
+				"can reach that address and port can connect and start a test, which runs once and ends.\n");
 		return 2;
 	}
 	pr.mode = !strcmp(argv[1], "bw");
 	xmode = !strcmp(argv[1], "x");
 	optind = 2;
-	while ((opt = getopt(argc, argv, "d:p:s:n:N:w:D:c:vRr:g:G:x:")) != -1) {
+	while ((opt = getopt(argc, argv, "d:p:a:As:n:N:w:D:c:vRr:g:G:x:")) != -1) {
 		switch (opt) {
 		case 'd': devname = optarg; break;
 		case 'p': port = atoi(optarg); break;
+		case 'a': bind_arg = optarg; break;
+		case 'A': bind_any = 1; break;
 		case 's': sizes = optarg; break;
 		case 'g': gap_spin_us = atol(optarg); break;
 		case 'G': gap_sleep_us = atol(optarg); break;
@@ -1166,6 +1313,11 @@ int main(int argc, char **argv)
 		pr.nsizes++;
 		sizes = *end == ',' ? end + 1 : end;
 	}
+	const char *bad = params_bad(&pr);
+	if (bad) {
+		fprintf(stderr, "rdmany_perf: %s\n", bad);
+		return 2;
+	}
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	signals_to_a_thread();
 	if (cpu >= 0) {
@@ -1188,12 +1340,21 @@ int main(int argc, char **argv)
 	 * receive area mapped and registered, when the other side starts. */
 	if (listener)
 		dev_open(&c, devname);
-	int sock = tcp_setup(server_addr, port);
+	int sock;
 	if (listener) {
-		xread(sock, &pr, sizeof(pr));
+		/* where to listen: -A every interface, -a an address, else the device's designated address, else 127.0.0.1 */
+		struct in_addr ba;
+		if (bind_arg) {
+			if (inet_pton(AF_INET, bind_arg, &ba) != 1)
+				fail("-a: an IPv4 address");
+		} else if (!bind_any && !designated_addr(c.ctx, &ba)) {
+			inet_pton(AF_INET, "127.0.0.1", &ba);
+		}
+		sock = tcp_listen_accept(&ba, bind_any, port, &pr);
 		if (xmode && (!pr.reverse || pr.mode || pr.nsizes != 1 || pr.sizes[0] != 8 || pr.warm))
 			fail("x on the listening side: the other side must run rdmany_perf lat -R -w 0 -n <budget> -s 8");
 	} else {
+		sock = tcp_connect(server_addr, port);
 		xwrite(sock, &pr, sizeof(pr));
 	}
 	/* test role: the "server" echoes (lat) or receives (bw) */

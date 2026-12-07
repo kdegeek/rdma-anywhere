@@ -17,8 +17,10 @@
  * channel, still waits 100 ms later and wakes on the event raised after
  * that; then a QP moved to the error state raises IBV_EVENT_QP_FATAL on its
  * context's asynchronous descriptor only, read with ibv_get_async_event()
- * and acknowledged; teardown in the order upstream requires (events
- * acknowledged, then QPs, CQs, channels).
+ * and acknowledged; the events of two more QPs left unread, the first QP
+ * destroyed: its record is gone, the destruction did not wait, and the
+ * reader (patch 0003) hands out the second QP's; teardown in the order
+ * upstream requires (events acknowledged, then QPs, CQs, channels).
  */
 #include <fcntl.h>
 #include <pthread.h>
@@ -471,6 +473,39 @@ static void async_event(struct side *a, struct side *b)
 	OK("IBV_EVENT_QP_FATAL on loop1's descriptor only, acknowledged");
 }
 
+/*
+ * A QP destroyed with its event unread: the record leaves the descriptor at
+ * once (verbs_darwin_async_close()), the destruction waits for nothing, and
+ * the next QP's record, behind it, is the one handed out.
+ */
+static void async_unread(struct side *b)
+{
+	struct ibv_qp *q1 = make_qp(b, b->cq), *q2 = make_qp(b, b->cq);
+	struct ibv_qp_attr attr;
+	struct ibv_async_event ev;
+	int64_t t0, t1;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_ERR;
+	CHECK_RC(ibv_modify_qp(q1, &attr, IBV_QP_STATE));
+	CHECK_RC(ibv_modify_qp(q2, &attr, IBV_QP_STATE));
+	CHECK(fd_readable(b->ctx->async_fd, WAIT_MS) == 1);
+	t0 = now_ms();
+	CHECK_RC(ibv_destroy_qp(q1));
+	t1 = now_ms();
+	CHECK(t1 - t0 < 1000);
+	memset(&ev, 0, sizeof(ev));
+	CHECK(ibv_get_async_event(b->ctx, &ev) == 0);
+	CHECK(ev.event_type == IBV_EVENT_QP_FATAL);
+	CHECK(ev.element.qp == q2);
+	ibv_ack_async_event(&ev);
+	CHECK(fd_readable(b->ctx->async_fd, 0) == 0);
+	CHECK_RC(ibv_destroy_qp(q2));
+	OK("a QP destroyed with its event unread: the record gone at once "
+	   "(%lld ms), the next QP's event handed out and acknowledged",
+	   (long long)(t1 - t0));
+}
+
 static void close_side(struct side *s)
 {
 	CHECK_RC(ibv_destroy_qp(s->qp));
@@ -509,6 +544,7 @@ int main(void)
 	reader_skips(&a, &b);
 	blocking_reader(&a, &b);
 	async_event(&a, &b);
+	async_unread(&b);
 
 	close_side(&a);
 	close_side(&b);

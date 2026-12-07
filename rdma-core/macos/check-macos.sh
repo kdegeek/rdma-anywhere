@@ -13,7 +13,10 @@
 #   3  make check: the library's own tests over its test provider
 #   4  the engine's own suite on this Mac (make check of rdmany/engine/, with the
 #      engine's own <infiniband/verbs.h>: the scenarios, the simulated
-#      links, the striped link's lanes and their faults), and the glue's
+#      links, the striped link's lanes and their faults); the Mac link's
+#      open against a fake extension (make kextcheck of host/: its test
+#      over the SDK's IOKit, every case and the runs that must fail), on
+#      its own so that it runs whatever the suite answered; and the glue's
 #      table of links (make check of tests/rdmany/verbs, plain and under the
 #      thread sanitizer) and its choice between separate and joined links
 #      (plain and under AddressSanitizer with UBSan)
@@ -55,6 +58,39 @@
 #      says why (receives still waited on past the bound included), and
 #      the ends that must go on (peer-closes-no-send, the ping-pongs' last
 #      exchange) go on: the Linux series' list, the runner's verdict
+#  16  the connection manager: rdma-core's librdmacm with the manager in user
+#      space (build-rdmacm-macos.sh); its runs only with CHECK_CM_RUNS=1 (on
+#      macOS the connection manager builds but has not passed its checks yet:
+#      supported on Linux only in 0.2), then over the simulated cable, two
+#      processes, each holding both of its ends (as a host holds both ends of
+#      the Linux module's software cable) and listening at 127.0.0.1: the
+#      manager's scenarios (cm_scenarios, one must fail), and upstream's
+#      rdma_server with rdma_client, ucmatose (four connections each way),
+#      rping (RDMA read and write) and udaddy (datagrams, at its own port
+#      7174: it has no port option); each pair passes on both programs' exit
+#      status 0 and a line only success prints; then rdma_client with
+#      RDMANY_CM=0, which must fail
+#  17  device names (rdmany_names.h) over the simulated cable: by default
+#      (a real cable is named after its port, rdma_<enX>), with the word
+#      interface and with the word position, a simulated cable keeps
+#      rdmany<N> and nothing is said; a map (RDMANY_DEVICE_NAMES): one
+#      process holding both ends lists them under the map's names (by a
+#      domain and by a position name) and nothing else, and RDMANY_DESIGNATED
+#      by the new name lands in that device's GID 1; then by name across two
+#      processes, one map at both ends: ibv_rc_pingpong between rdma_en5 and
+#      rdma_en6, and RDMANY_JOIN_DEVICES over two renamed cables per end with
+#      rdmany_perf; a map entry that two cables select alike is given to
+#      none, with a line; an entry of RDMANY_DESIGNATED naming a device
+#      the process does not list is said in one line, and one with no
+#      device or naming a listed device is not. A real cable's name after
+#      its port is the Mac runs' to see (no step here opens or lists a real
+#      cable)
+#  18  the plain build names no test switch: the strings of every binary it
+#      installs (the library, the programs), rdmany_perf, and the connection
+#      manager's library and programs (its scenarios, a test program, left
+#      out) hold no RDMANY_TEST_, RDMANY_TEST_ or RDFI_TEST_ name and no
+#      fault seed, but the exceptions named and dated in the step, each to
+#      be removed; a name planted in a copy of a binary must be caught
 #
 # Nothing here opens a real cable: every device is a simulated cable end
 # (RDMANY_SIM is set for every program the provider runs in, and the
@@ -78,7 +114,9 @@
 # their addresses over TCP on 127.0.0.1.
 #
 # Environment: CC (default clang) is used for every compile, here, in the
-# library's Makefile and in rdma-core/macos/build-provider.sh. The variables of the engine and
+# library's Makefile and in rdma-core/macos/build-provider.sh. JOBS (default the number of
+# processors, sysctl hw.ncpu) is the parallel jobs of the library's and the
+# engine's builds. The variables of the engine and
 # the provider (RDMANY_*) and of the provider loader are cleared
 # first: each step sets what it needs.
 #
@@ -88,11 +126,13 @@
 ROOT_FROM_HERE=../..					# this script's folder, seen from the root
 IMPORT_PY=rdma-core/macos/import.py		# makes the library's tree
 PROVIDER_BUILD=rdma-core/macos/build-provider.sh		# builds the provider as one object
+RDMACM_BUILD=rdma-core/macos/build-rdmacm.sh		# librdmacm with the connection manager (step 16)
 PROVIDER_TESTS=tests/rdmany/sys/macos			# test_objects.c, fork_check.c
 SCENARIOS=tests/rdmany/verbs/scenarios.c			# the scenarios wrapper, shared with Linux
 POLICY=tests/rdmany/verbs/policy.c			# the failure policy's test, shared with Linux
 SEAM_HEADER=rdmany/include/rdmany_sys.h	# RDMANY_EXIT_LINK_LOST
 ENGINE_INCLUDE=rdmany/include				# the engine's headers, for scenarios.c
+PROVIDER_INCLUDE=rdmany/include				# the provider's extension (rdmanydv.h), for policy.c
 ENGINE_SCENARIOS=tests/rdmany/engine/test_verbs.c		# what scenarios.c includes
 ENGINE_DIR=rdmany/engine				# the engine's Makefile (make check runs ENGINE_SUITE)
 ENGINE_SUITE=tests/rdmany/engine/run.sh		# the engine's suite
@@ -134,7 +174,7 @@ set -f			# no pathname expansion: the command strings below are split on spaces 
 
 HERE=$(cd "$(dirname "$0")" && pwd) || exit 1
 ROOT=$(cd "$HERE/$ROOT_FROM_HERE" && pwd) || exit 1
-for f in "$IMPORT_PY" "$PROVIDER_BUILD" "$SEAM_HEADER" "$PROVIDER_TESTS/test_objects.c" \
+for f in "$IMPORT_PY" "$PROVIDER_BUILD" "$RDMACM_BUILD" "$SEAM_HEADER" "$PROVIDER_TESTS/test_objects.c" \
 	 "$PROVIDER_TESTS/fork_check.c" "$SCENARIOS" "$POLICY" "$ENGINE_SCENARIOS" "$ENGINE_DIR/Makefile" \
 	 "$ENGINE_SUITE" "$GLUE_TESTS/Makefile"; do
 	[ -f "$ROOT/$f" ] || { echo "$ME: $ROOT/$f is missing: the paths at the head of this script follow the tree" >&2; exit 1; }
@@ -162,7 +202,7 @@ for t in python3 make nm ld otool install ar mktemp sed awk grep tail sleep; do
 done
 set -- $CC
 command -v "$1" > /dev/null 2>&1 || { echo "$ME: the compiler $1 (CC) not found" >&2; exit 1; }
-JOBS=$(sysctl -n hw.ncpu 2> /dev/null)
+JOBS=${JOBS:-$(sysctl -n hw.ncpu 2> /dev/null)}
 case $JOBS in ''|*[!0-9]*) JOBS=4 ;; esac
 
 # ---- the environment: nothing of a previous run or of a shell may change what is checked
@@ -202,7 +242,7 @@ fi
 TREE=$W/tree		# the library's tree, made by import.py
 PROV=$W/prov		# the provider's objects
 BIN=$W/bin		# the provider tests and the program of step 12
-ENG=$W/eng		# the engine's build and its test programs (step 4)
+ENG=$W/eng		# the engine's build and its test programs, the Mac link's among them (step 4)
 GLUE=$W/glue		# the glue's tests (step 4)
 SIM=$W/sim		# every simulated cable
 LOGS=$W/log
@@ -210,9 +250,9 @@ PREFIX=$W/prefix	# given at every build and at the install, as the Makefile asks
 # Programs run from the work directory, and the children a test forks (they keep its path in their
 # arguments): what the last sweep at exit looks for. Never empty: W is an absolute path.
 WRE=$(printf '%s' "$W" | sed 's/\./\\./g')
-SWEEP="$WRE/(bin|eng|glue|tree/build/bin|prefix/bin)/"
+SWEEP="$WRE/(bin|eng|glue|tree/build/bin|prefix/bin|rdmacm/bin)/"
 
-NSTEPS=15; STEP=0
+NSTEPS=18; STEP=0
 
 # Descriptors: macOS gives a shell 256 by default, and the engine's scale scenarios open nineteen devices in one
 # process on the simulated cable, about nineteen descriptors each (scale-peer-slots fails at the fourteenth open
@@ -225,11 +265,30 @@ esac
 ulimit -n "$NOFILE" 2>/dev/null || echo "$ME: could not raise the descriptor limit to $NOFILE (it is $(ulimit -n))" >&2
 
 # Time limits, in seconds.
-T_IMPORT=900; T_BUILD=1800; T_CHECK=900; T_ENGINE=3600; T_GLUE=600; T_PROVIDER=1200; T_LINK=600; T_CC=600
+T_IMPORT=900; T_BUILD=1800; T_CHECK=900; T_ENGINE=3600; T_KEXT=300; T_GLUE=600; T_PROVIDER=1200; T_LINK=600; T_CC=600
 T_OBJECTS=180; T_SCENARIOS=900; T_PAIR=120; T_KILL=90; T_RUN=120
 
 PORT_BASE=$((20000 + ($$ % 1000) * 16))	# TCP ports of the ping-pongs' exchange: PORT_BASE + 1 ...
 NPAIR=0
+# Those ports must be free. Another program's listener on one of them made a ping-pong's server fail with
+# "Couldn't listen to port" (seen on a Mac on 2026-12-02: a remote-desktop agent listening on two ports of 127.0.0.1).
+# The listeners are read once (netstat sees every user's), and the base moves on by 256 until neither of this run's
+# ranges holds one: PORT_BASE + 1 to + 224 (the ping-pongs', then the connection manager's from CM_BASE, step 16)
+# and the connection manager's TCP ports, 10000 above its own (rdmany/cm/rcm_wire.h, RCM_PORT_OFFSET).
+LISTENING=$(netstat -an -p tcp 2> /dev/null | awk '$NF == "LISTEN" { n = $4; sub(/.*[.:]/, "", n); print n }' | sort -un)
+ports_busy() {	# ports_busy <base>: status 0 when a listener holds a port this run would use from that base
+	for _l in $LISTENING; do
+		[ "$_l" -gt "$1" ] && [ "$_l" -le $(($1 + 224)) ] && return 0
+		[ "$_l" -ge $(($1 + 10200)) ] && [ "$_l" -le $(($1 + 10224)) ] && return 0
+	done
+	return 1
+}
+_moves=0
+while ports_busy "$PORT_BASE" && [ $_moves -lt 62 ]; do
+	_moves=$((_moves + 1))
+	PORT_BASE=$((20000 + (PORT_BASE - 20000 + 256) % 16000))
+done
+[ $_moves -gt 0 ] && echo "$ME: a listener of another program holds a port of the first range tried; this run's ports start at $((PORT_BASE + 1)) ($_moves moves of 256)" >&2
 
 # ---- processes: every one bounded, every one accounted for
 
@@ -344,7 +403,7 @@ problem() {	# problem <status> <what> [log]: one failure of the step; the first 
 	[ -n "$STEP_RC" ] || STEP_RC=$_rc
 	TIMED_OUT=0
 }
-STEP_RC=""
+STEP_RC=""; LAST_FAILED=""
 end_step() {	# prints the rest of the step's line
 	_secs=$(( $(date +%s) - STEP_T0 ))
 	if [ -z "$STEP_RC" ]; then
@@ -354,6 +413,7 @@ end_step() {	# prints the rest of the step's line
 		if [ "$FIRST_RC" = 0 ]; then FIRST_RC=$STEP_RC; FIRST_NAME=$STEP_NAME; fi
 		FAILED="$FAILED $STEP"
 	fi
+	if [ -n "$STEP_RC" ]; then LAST_FAILED=1; else LAST_FAILED=""; fi
 	STEP_RC=""
 }
 summary() {
@@ -368,8 +428,9 @@ summary() {
 	echo "$ME: FAILED at step(s)$FAILED of $NSTEPS (first: $FIRST_NAME); status $FIRST_RC; $_secs s; $CCVER; macOS $OSVER; logs in $LOGS"
 	exit "$FIRST_RC"
 }
-stop_if_failed() {	# the build steps: nothing after them can run without them
-	[ "$FIRST_RC" = 0 ] || summary
+stop_if_failed() {	# after a build step: nothing after it can run without it. Only that step's own failure stops
+	# the run: an earlier test step that failed (the engine's suite, step 4) leaves the later steps to run
+	[ -z "$LAST_FAILED" ] || summary
 }
 count() {	# count <pattern> <file>: matching lines
 	grep -c -e "$1" "$2" 2> /dev/null || true
@@ -432,10 +493,14 @@ stop_if_failed
 # word, a lane refused or mute), the routed links. VERBS=own: the engine's own <infiniband/verbs.h>, whatever
 # the SDK has. Its programs and simulated fabrics stay in the work directory. A failure here is the engine's
 # on this system, before any of the provider: the provider steps still run.
-step "the engine's own suite (make check of rdmany/engine/) and the glue's (make check of tests/rdmany/verbs)"
+# The Mac link's open against a fake extension (tests/phy/thunderbolt/macos/user/test_kext_claim.c, phy/thunderbolt/macos/user/tb_link_macos.c included whole,
+# over the SDK's IOKit, the extension's calls answered by the test) runs on its own (make kextcheck: every case, then
+# the runs that must fail, tests/phy/thunderbolt/macos/user/kext_run.sh), not inside the suite's make check (KEXT_IN_CHECK=), which stops
+# at the first of its parts that fails: it runs whatever the suite answered, with a log and a verdict of its own.
+step "the engine's own suite (make check of rdmany/engine/), the Mac link's test (make kextcheck) and the glue's (make check of tests/rdmany/verbs)"
 mkdir "$SIM/eng"
 run $T_ENGINE "$LOGS/4-engine.log" env RDMANY_TEST_DIR="$SIM/eng" \
-	make -C "$ROOT/$ENGINE_DIR" -j"$JOBS" CC="$CC" VERBS=own OUT="$ENG" check
+	make -C "$ROOT/$ENGINE_DIR" -j"$JOBS" CC="$CC" VERBS=own OUT="$ENG" KEXT_IN_CHECK= check
 nok=$(count ' ok (' "$LOGS/4-engine.log")
 ngroups=$(count '^== ' "$LOGS/4-engine.log")
 if [ "$RC" = 0 ] && grep -q '^ALL OK$' "$LOGS/4-engine.log"; then
@@ -444,10 +509,17 @@ else
 	problem "$RC" "the engine's make check ($ngroups groups, $(count '^FAILURES$' "$LOGS/4-engine.log") FAILURES line)" \
 		"$LOGS/4-engine.log"
 fi
+run $T_KEXT "$LOGS/4-kext.log" make -C "$ROOT/$ENGINE_DIR" CC="$CC" VERBS=own OUT="$ENG" kextcheck
+if [ "$RC" = 0 ] && grep -q '^kextcheck: ALL OK$' "$LOGS/4-kext.log"; then
+	fact "kext: $(count '^[a-z0-9-]* ok$' "$LOGS/4-kext.log") cases ok, $(count '^[a-z0-9-]* ok (failed for its reason)$' "$LOGS/4-kext.log") runs that must fail failed for their reason, $(count 'warning:' "$LOGS/4-kext.log") warnings"
+else
+	problem "$RC" "make kextcheck ($(count '^[a-z0-9-]* FAILED' "$LOGS/4-kext.log") lines FAILED)" "$LOGS/4-kext.log"
+fi
 run $T_GLUE "$LOGS/4-glue.log" make -C "$ROOT/$GLUE_TESTS" CC="$CC" OUT="$GLUE" check
 if [ "$RC" = 0 ]; then
 	fact "glue: $(sed -n 's/^test_links: \([0-9]*\) checks, 0 failed$/\1/p' "$LOGS/4-glue.log" | sed -n 1p) checks, plain and under the thread sanitizer"
 	fact "join: $(sed -n 's/^test_join: \([0-9]*\) checks, 0 failed$/\1/p' "$LOGS/4-glue.log" | sed -n 1p) checks, plain and under AddressSanitizer with UBSan"
+	fact "names: $(sed -n 's/^test_names: \([0-9]*\) checks, 0 failed$/\1/p' "$LOGS/4-glue.log" | sed -n 1p) checks, the same"
 else
 	problem "$RC" "the glue's make check" "$LOGS/4-glue.log"
 fi
@@ -461,7 +533,7 @@ if [ "$RC" != 0 ]; then
 else
 	fact "$(count 'warning:' "$LOGS/5-provider.log") warnings"
 	run $T_LINK "$LOGS/5-link.log" make -C "$TREE" CC="$CC" WERROR=-Werror PREFIX="$PREFIX" \
-		PROVIDER_OBJS_EXTRA="$PROV/rdmany.o" PROVIDER_LDLIBS="$LDLIBS_PROVIDER" lib
+		PROVIDER_OBJS_EXTRA="$PROV/rdmany.o" PROVIDER_EXPORTS="$PROV/rdmany.exports" PROVIDER_LDLIBS="$LDLIBS_PROVIDER" lib
 	if [ "$RC" != 0 ]; then
 		problem "$RC" "make lib with the provider" "$LOGS/5-link.log"
 	else
@@ -526,9 +598,13 @@ end_step
 # by default, and an explicit list leaves nothing to it.
 # The scenarios: scenarios.c's own list (scen_scope) less peer-lost-silent, which is for a link that cannot tell
 # that its peer's process is gone (tests/rdmany/engine/run.sh runs it only on the Linux link made as mute as the kernel's
-# lanes); the simulated cable tells (link_sim.c, peer_gone), so there the scenario fails by design.
+# lanes); the simulated cable tells (link_sim.c, peer_gone), so there the scenario fails by design. And less
+# reg-memlock, which checks the line the Linux seam prints when the kernel refuses a registration for the locked-
+# memory limit (RLIMIT_MEMLOCK): a Mac pins nothing at registration (provider_macos.c), so there is no such refusal
+# to see. And less peer-lost-silent-cause-is-caught, which scenarios.c compiles under #ifdef __linux__ only (needs
+# Linux's rdma-core/linux/build-provider.sh testing switch).
 SCEN_NAMES=$(sed -n '/^static char scen_scope\[\]/,/^};/p' "$ROOT/$SCENARIOS" | grep -o '"[a-z0-9-]*"' | tr -d '"' |
-	grep -v '^peer-lost-silent$' | tr '\n' ' ')
+	grep -v '^peer-lost-silent$' | grep -v '^reg-memlock$' | grep -v '^peer-lost-silent-cause-is-caught$' | tr '\n' ' ')
 [ -n "$SCEN_NAMES" ] || { echo "$ME: no scenario list found in $SCENARIOS (scen_scope)" >&2; exit 1; }
 step "the engine scenarios through the library, RDMANY_ON_LINK_LOSS=error, two lanes and one"
 for ln in two one; do
@@ -661,8 +737,12 @@ else
 		t1=$(date +%s)
 		kill -KILL "$sp"
 		# Waited for at once: on macOS the simulated cable learns that its peer is gone once the
-		# peer's process is reaped.
-		finish "$sp" "$sd"
+		# peer's process is reaped. The shell's notice of this kill ("<pid> Killed: 9 ...", which bash,
+		# macOS's sh, prints at the wait) goes to the killed end's own log, not into this step's line; the
+		# killed end must have ended by the kill (128 + 9), any other status is a problem of the step. The
+		# survivor is waited for as any process: a crash of it is said where it happens and fails the step.
+		finish "$sp" "$sd" 2>> "$LOGS/11-kill-server.log"
+		[ "$RC" = $((128 + 9)) ] || problem "$RC" "the killed end, which did not end by the kill" "$LOGS/11-kill-server.log"
 		finish "$cp" "$cdog"
 		fact "server killed; the client ended $(( $(date +%s) - t1 )) s later with status $RC, RDMANY_EXIT_LINK_LOST is $want"
 		[ "$RC" = "$want" ] || problem "$RC" "the survivor" "$LOGS/11-kill-client.log"
@@ -677,7 +757,7 @@ end_step
 # 12 ---------------------------------------------------------------------------------------------------
 step "make install into the work directory, a program built from the installed files"
 run $T_LINK "$LOGS/12-install.log" make -C "$TREE" CC="$CC" WERROR=-Werror PREFIX="$PREFIX" \
-	PROVIDER_OBJS_EXTRA="$PROV/rdmany.o" PROVIDER_LDLIBS="$LDLIBS_PROVIDER" install
+	PROVIDER_OBJS_EXTRA="$PROV/rdmany.o" PROVIDER_EXPORTS="$PROV/rdmany.exports" PROVIDER_LDLIBS="$LDLIBS_PROVIDER" install
 PC=$PREFIX/lib/pkgconfig/libibverbs-rdma-anywhere.pc
 if [ "$RC" != 0 ]; then
 	problem "$RC" "make install" "$LOGS/12-install.log"
@@ -734,6 +814,16 @@ EOF
 			fact "the program lists rdmany0 and rdmany1, the installed ibv_devices 2 devices"
 		fi
 	fi
+	# the install refuses a testing build (the Makefile's not-testing, which install runs first): a copy of the
+	# library given the name only a testing build holds must be refused, with the line
+	cp "$TREE/build/lib/libibverbs-rdma-anywhere.1.dylib" "$W/planted-lib" && printf 'RDMANY_TEST_KEEP_FREED\0' >> "$W/planted-lib"
+	run $T_RUN "$LOGS/12-not-testing.log" make -C "$TREE" PREFIX="$PREFIX" NOT_TESTING_LIB="$W/planted-lib" not-testing
+	if [ "$RC" != 0 ] && grep -q 'is a testing build (RDMANY_TESTING): never installed' "$LOGS/12-not-testing.log"; then
+		fact "a library marked as a testing build is refused by the install"
+	else
+		problem 1 "a library marked as a testing build was not refused by the install's check" "$LOGS/12-not-testing.log"
+	fi
+	rm -f "$W/planted-lib"
 fi
 end_step
 
@@ -742,6 +832,10 @@ end_step
 # against the ported library, as the bench measures with it on a real cable: rdmany_perf in the work directory's
 # bin, then one short latency run of it over the simulated cable (one lane, payload checked).
 step "rdmany_perf, the benchmark, built against the library and run once over the simulated cable"
+# beside the library's programs: the two tools about macOS's Thunderbolt Bridge, which the library's line names
+# without a path (docs/install-macos.md, section 7); they need neither the library nor the extension
+run $T_CC "$LOGS/13-bridge-tools.log" env CC="$CC" sh "$ROOT/tools/macos/build-tb-bridge.sh" "$TREE/build/bin"
+[ "$RC" = 0 ] || problem "$RC" "build-tb-bridge.sh" "$LOGS/13-bridge-tools.log"
 PERF_CF="-std=gnu11 -O2 -g -Wall -Wextra -Wno-sign-compare -Wno-unused-parameter -Wno-missing-field-initializers -pthread"
 run $T_CC "$LOGS/13-perf-cc.log" $CC $PERF_CF -I"$TREE/compat/darwin" -I"$TREE/include" -I"$TREE" "$ROOT/tools/diag/rdmany_perf.c" \
 	-o "$BIN/rdmany_perf" "$LIB" -Wl,-rpath,"$TREE/build/lib" -Wl,-U,_rdmany_debug_qp_area -Wl,-U,_rdmany_debug_qp_window \
@@ -840,8 +934,9 @@ done
 if [ "$RC" != 0 ] || [ -z "$libobjs" ] || [ -n "$missing" ]; then
 	problem "${RC:-1}" "the library's objects (LIB_OBJS) not found:${missing:- none listed}" "$LOGS/15-lib-objs.log"
 else
-	run $T_CC "$LOGS/15-policy-cc.log" $CC $CF -DVERBS_DEBUG -I"$ROOT/$ENGINE_INCLUDE" "$ROOT/$POLICY" \
-		-o "$BIN/policy" "$PROV/provider_macos.o" "$PROV/eng/eng.o" $libobjs $LDLIBS_PROVIDER
+	run $T_CC "$LOGS/15-policy-cc.log" $CC $CF -DVERBS_DEBUG -I"$ROOT/$ENGINE_INCLUDE" -I"$ROOT/$PROVIDER_INCLUDE" "$ROOT/$POLICY" \
+		-o "$BIN/policy" "$PROV/provider_macos.o" "$PROV/rdmany_bridge_darwin.o" "$PROV/eng/eng.o" $libobjs \
+		$LDLIBS_PROVIDER
 	if [ "$RC" != 0 ]; then
 		problem "$RC" "compile policy" "$LOGS/15-policy-cc.log"
 	else
@@ -870,6 +965,221 @@ for ln in two one; do
 		problem 1 "scenarios under abort, $ln lane(s): at least $POLICY_MIN_STOPS stops expected, each with the provider's message ($stopped stops, $said messages)" "$log"
 	fi
 done
+end_step
+
+# 16 ---------------------------------------------------------------------------------------------------
+# rdma-core's librdmacm with the connection manager in user space (rdmany/cm; build-rdmacm-macos.sh against the
+# library of step 5, which exports the provider's rdmanydv_qp_reads_status), then its programs over one simulated
+# cable: each process holds both ends (RDMANY_SIM=<directory>:1,2), as a host holds both ends of the Linux module's
+# software cable, and the manager finds the cable between server and client by its key (the devices' `position`
+# files, provider_macos.c). Listeners at 127.0.0.1 (RDMANY_CM_LISTEN: a simulated cable has no designated
+# address); connection-manager ports from CM_BASE (TCP ports 10000 above).
+CMO=$W/rdmacm; CMB=$CMO/bin; CM_BASE=$((PORT_BASE + 200)); NCM=0
+cm_pair() {	# cm_pair <label> <server's line> <client's line> <server command> <client command>: one new cable
+	_label=$1; _ws=$2; _wc=$3; _srv=$4; _cli=$5
+	NCM=$((NCM + 1)); _d=$SIM/cm$NCM
+	_slog=$LOGS/16-$_label-server.log; _clog=$LOGS/16-$_label-client.log
+	mkdir "$_d"
+	start $T_PAIR "$_slog" env RDMANY_CM_LISTEN=127.0.0.1 RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$_d:1,2" $_srv
+	_sp=$PID; _sd=$DOG
+	sleep 2			# the server listening: upstream's clients do not retry
+	start $T_PAIR "$_clog" env RDMANY_CM_LISTEN=127.0.0.1 RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$_d:1,2" $_cli
+	_cp=$PID; _cd=$DOG
+	finish "$_cp" "$_cd"; _crc=$RC
+	[ "$_crc" = 0 ] || kill -KILL "$_sp" 2> /dev/null
+	finish "$_sp" "$_sd"; _src=$RC
+	if [ "$_crc" != 0 ]; then
+		problem "$_crc" "$_label client (server $_src)" "$_clog"
+	elif [ "$_src" != 0 ]; then
+		problem "$_src" "$_label server" "$_slog"
+	elif ! grep -q -- "$_ws" "$_slog" || ! grep -q -- "$_wc" "$_clog"; then
+		problem 1 "$_label: \"$_ws\" and \"$_wc\" expected" "$_clog"
+	else
+		fact "$_label"
+	fi
+}
+step "the connection manager: librdmacm with it, its scenarios and upstream's programs over the simulated cable"
+run $T_BUILD "$LOGS/16-build.log" env CC="$CC" sh "$ROOT/$RDMACM_BUILD" "$TREE" "$CMO"
+if [ "$RC" != 0 ]; then
+	problem "$RC" "build-rdmacm-macos.sh" "$LOGS/16-build.log"
+elif [ "${CHECK_CM_RUNS:-0}" != 1 ]; then
+	fact "built ($(count 'warning:' "$LOGS/16-build.log") warnings); its runs not done: on macOS the connection manager" \
+		"has not passed its checks yet (supported on Linux only in 0.2); CHECK_CM_RUNS=1 runs them"
+else
+	fact "built ($(count 'warning:' "$LOGS/16-build.log") warnings)"
+	mkdir "$SIM/cms"
+	run $T_SCENARIOS "$LOGS/16-cm_scenarios.log" env RDMANY_CM_LISTEN=127.0.0.1 RDMANY_SIM_GROUP=1,2 \
+		RDMANY_SIM="$SIM/cms:1,2" "$CMB/cm_scenarios" -a 127.0.0.1 -p "$CM_BASE"
+	if [ "$RC" = 0 ] && grep -q 'cm_scenarios: all scenarios ok' "$LOGS/16-cm_scenarios.log"; then
+		fact "cm_scenarios: $(count ' ok' "$LOGS/16-cm_scenarios.log") ok"
+	else
+		problem "${RC:-1}" "cm_scenarios" "$LOGS/16-cm_scenarios.log"
+	fi
+	p=$((CM_BASE + 20))
+	cm_pair rdma_server "rdma_server: end 0" "rdma_client: end 0" "$CMB/rdma_server -s 127.0.0.1 -p $p" \
+		"$CMB/rdma_client -s 127.0.0.1 -p $p"
+	p=$((CM_BASE + 21))
+	# both ends four connections of 100 messages (the server's default is one: the client's second request was
+	# refused); "test complete" is printed on failure too, "return status 0" only on success
+	cm_pair ucmatose "return status 0" "return status 0" "$CMB/ucmatose -p $p -c 4 -C 100" \
+		"$CMB/ucmatose -s 127.0.0.1 -p $p -c 4 -C 100"
+	p=$((CM_BASE + 22))
+	cm_pair rping "server ping data" "ping data" "$CMB/rping -s -a 127.0.0.1 -p $p -v -C 10" \
+		"$CMB/rping -c -a 127.0.0.1 -p $p -v -C 10"
+	# udaddy has no port option (its -p is the port space, kept for compatibility): it uses 7174, TCP 17174
+	cm_pair udaddy "return status 0" "return status 0" "$CMB/udaddy" "$CMB/udaddy -s 127.0.0.1"
+	# must fail: the manager off at the client
+	mkdir "$SIM/cmoff"
+	run $T_PAIR "$LOGS/16-off-client.log" env RDMANY_CM=0 RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/cmoff:1,2" \
+		"$CMB/rdma_client" -s 127.0.0.1 -p $((CM_BASE + 24))
+	if [ "$RC" != 0 ] && ! grep -q 'rdma_client: end 0' "$LOGS/16-off-client.log"; then
+		fact "RDMANY_CM=0: rdma_client fails as it must"
+	else
+		problem 1 "RDMANY_CM=0: rdma_client did not fail" "$LOGS/16-off-client.log"
+	fi
+fi
+end_step
+
+# 17 ---------------------------------------------------------------------------------------------------
+# Device names (rdmany_names.h). By default a real cable's device is named after its port, rdma_<enX> (stock exo's
+# name; RDMANY_DEVICE_NAMES=position gives rdmany<N> back); a simulated cable has no port and keeps rdmany<N> with no
+# line, which every other step relies on. On the simulated cable a cable end's domain is the one its `position` file gives,
+# 00000000-0000-4000-8000-<port, 12 digits>; NAMES is one map for both ends of cable 1-2 (and of cable 3-4 for the
+# join), each entry by the end's own domain, as one map written for two Macs is.
+devlist() {	# devlist <log of ibv_devices>: the names listed, sorted, on one line (the provider's lines left out)
+	awk 'NF == 2 && length($2) == 16 && $2 ~ /^[0-9a-f]+$/ {print $1}' "$1" | LC_ALL=C sort | tr '\n' ' '
+}
+step "device names over the simulated cable: the default, the words interface and position, a map (RDMANY_DEVICE_NAMES)"
+U=00000000-0000-4000-8000-00000000000
+NAMES="${U}1=rdma_en5,${U}2=rdma_en6,${U}3=rdma_en7,${U}4=rdma_en8"
+# one process, both ends: one end by its domain, the other by its default name; the designated address by name
+mkdir "$SIM/names1"
+run $T_PAIR "$LOGS/17-list.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+	RDMANY_DEVICE_NAMES="${U}1=rdma_en5,rdmany1=rdma_en6" "$B/ibv_devices"
+listed=$(devlist "$LOGS/17-list.log")
+if [ "$RC" != 0 ] || [ "$listed" != "rdma_en5 rdma_en6 " ]; then
+	problem "${RC:-1}" "ibv_devices with the map lists \"$listed\", not rdma_en5 and rdma_en6" "$LOGS/17-list.log"
+else
+	fact "listed: ${listed% }"
+fi
+run $T_PAIR "$LOGS/17-designated.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+	RDMANY_DEVICE_NAMES="$NAMES" RDMANY_DESIGNATED=rdma_en6=10.9.8.7 "$B/ibv_devinfo" -v -d rdma_en6
+if [ "$RC" = 0 ] && grep -q 'GID\[  1\]:.*0000:0000:0000:0000:0000:ffff:0a09:0807' "$LOGS/17-designated.log"; then
+	fact "RDMANY_DESIGNATED=rdma_en6=10.9.8.7 in rdma_en6's GID 1"
+else
+	problem "${RC:-1}" "RDMANY_DESIGNATED by the new name: no ::ffff:10.9.8.7 in rdma_en6's GID 1" "$LOGS/17-designated.log"
+fi
+# RDMANY_DESIGNATED naming a device the process does not list: one line, at the first listing; an entry with no device
+# or naming a listed one: nothing said (rdmany_names.h, rdmany_desig_unlisted)
+run $T_PAIR "$LOGS/17-desig-nosuch.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+	RDMANY_DESIGNATED=nosuch=192.0.2.1 "$B/ibv_devices"
+rc1=$RC
+said=$(count '^rdmany: RDMANY_DESIGNATED: the entry nosuch=192.0.2.1 names a device this process does not have (its devices: rdmany[01], rdmany[01]), so it designates nothing; ' "$LOGS/17-desig-nosuch.log")
+run $T_PAIR "$LOGS/17-desig-listed.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+	RDMANY_DESIGNATED=192.0.2.1,rdmany1=192.0.2.2 "$B/ibv_devices"
+if [ "$rc1" = 0 ] && [ "$RC" = 0 ] && [ "$said" = 1 ] && ! grep -q 'RDMANY_DESIGNATED' "$LOGS/17-desig-listed.log"; then
+	fact "RDMANY_DESIGNATED=nosuch=...: one line; with no device or a listed one: none"
+else
+	problem "${RC:-1}" "RDMANY_DESIGNATED naming no listed device: $said line(s) (1 wanted), or a line for listed ones" \
+		"$LOGS/17-desig-nosuch.log"
+fi
+# an entry both ends of one process select alike: given to none, with a line, both default names
+run $T_PAIR "$LOGS/17-tie.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+	RDMANY_DEVICE_NAMES="${U%-*}=both" "$B/ibv_devices"
+listed=$(devlist "$LOGS/17-tie.log")
+if [ "$RC" = 0 ] && [ "$listed" = "rdmany0 rdmany1 " ] && grep -q 'selects more than one cable alike' "$LOGS/17-tie.log"; then
+	fact "an entry selecting both ends alike: default names, with a line"
+else
+	problem "${RC:-1}" "an entry selecting both ends alike: listed \"$listed\"" "$LOGS/17-tie.log"
+fi
+# the default and the two words: a simulated cable has no port in the registry; its names stay, and nothing is said
+ok=""
+for nm in default interface position; do
+	run $T_PAIR "$LOGS/17-$nm.log" env RDMANY_SIM_GROUP=1,2 RDMANY_SIM="$SIM/names1:1,2" \
+		$([ $nm = default ] || echo RDMANY_DEVICE_NAMES=$nm) "$B/ibv_devices"
+	listed=$(devlist "$LOGS/17-$nm.log")
+	if [ "$RC" = 0 ] && [ "$listed" = "rdmany0 rdmany1 " ] && ! grep -qE '^rdmany: (device |RDMANY_DEVICE_NAMES)' "$LOGS/17-$nm.log"; then
+		ok="$ok $nm"
+	else
+		problem "${RC:-1}" "$nm on the simulated cable: listed \"$listed\", or a naming line" "$LOGS/17-$nm.log"
+	fi
+done
+[ "$ok" = " default interface position" ] && fact "default, interface, position on the simulated cable: rdmany0 rdmany1, no line"
+# by name across two processes
+pair "17-rc-by-name" "RDMANY_DEVICE_NAMES=$NAMES" "$B/ibv_rc_pingpong -d rdma_en5 -s 4096 -n 500 -c" \
+	"$B/ibv_rc_pingpong -d rdma_en6 -s 4096 -n 500 -c"
+[ "$PAIR_CRC" = 0 ] && [ "$PAIR_SRC" = 0 ] && fact "ibv_rc_pingpong between rdma_en5 and rdma_en6"
+# the join by the new names
+if [ -x "$BIN/rdmany_perf" ]; then
+	PAIR_GROUP=1,2,3,4; PAIR_SPORTS=1,3; PAIR_CPORTS=2,4
+	pair "17-join-by-name" "RDMANY_DEVICE_NAMES=$NAMES RDMANY_JOIN_DEVICES=rdma_en5,rdma_en7" \
+		"$BIN/rdmany_perf lat -d rdma_en5" "$BIN/rdmany_perf lat -d rdma_en6 -n 500 -v -s 8,65536" \
+		"RDMANY_JOIN_DEVICES=rdma_en6,rdma_en8"
+	if [ "$PAIR_CRC" = 0 ] && [ "$PAIR_SRC" = 0 ]; then
+		if grep -q '^rdmany: joined rdma_en5+rdma_en7: ' "$PAIR_SLOG" && grep -q '^rdmany: joined rdma_en6+rdma_en8: ' "$PAIR_CLOG" &&
+		   grep -q '^R lat size=65536 .*errors=0 peer_errors=0' "$PAIR_CLOG"; then
+			fact "joined rdma_en5+rdma_en7 and rdma_en6+rdma_en8, payload checked"
+		else
+			problem 1 "the join by name: no \"joined\" line at each end, or no clean 64 KiB line" "$PAIR_CLOG"
+		fi
+	fi
+	PAIR_GROUP=1,2; PAIR_SPORTS=1; PAIR_CPORTS=2
+else
+	problem 1 "no rdmany_perf (step 13)"
+fi
+end_step
+
+# 18 ---------------------------------------------------------------------------------------------------
+# The test builds' switches stay out of every plain build (the coordinator's rule for 0.2, 2026-12-02): the strings of
+# what a plain build installs or hands a user hold no name of the test switches' families and no fault seed. A check by
+# prefix, not by a list of names, so that a new switch is caught the day it appears. The exceptions below are known
+# and each is to go: read by the plain engine and provider outside RDMANY_TESTING (found 2026-12-02 in the Mac
+# library at a0ea5260 and in Linux's at 9d5d0af8); the base's branch rdmany-base-020-testswitches moves them under
+# the testing build for the tag after, and this list must then be empty. An exception no longer found is said, so
+# that it is taken off. Then a name planted in a copy of an installed program must be caught.
+SWITCH_FAMILIES='RDMANY_TEST_[A-Z0-9_]+|RDMANY_TEST_[A-Z0-9_]+|RDFI_TEST_[A-Z0-9_]+|(RDMANY|RDMANY)_FAULT_SEED'
+SWITCH_EXCEPTIONS="RDMANY_TEST_RMA_BYPASS RDMANY_TEST_HDR_VERSION RDMANY_TEST_HDR_LAYOUT RDMANY_TEST_NO_PAGE_WAIT RDMANY_TEST_QPN_INDEX_BITS RDMANY_TEST_NO_OPEN_BRINGUP RDMANY_TEST_RMA_SRC RDMANY_TEST_WEDGE_MS RDMANY_TEST_GLUE_EVENT_COUNT"
+switches_in() {	# switches_in <file...>: "<name> <file>" for every switch name in a file's bytes (grep -a over every
+	# byte: a Mac's strings -a reads a Mach-O file's sections only, and would miss bytes outside them)
+	for _f in "$@"; do
+		LC_ALL=C grep -aoE "$SWITCH_FAMILIES" "$_f" 2> /dev/null | sort -u | sed "s|\$| $_f|"
+	done
+}
+step "the plain build names no test switch (its installed binaries, rdmany_perf, the connection manager's)"
+SCANNED=$({ find "$PREFIX/bin" "$PREFIX/lib" -type f
+	[ -x "$BIN/rdmany_perf" ] && echo "$BIN/rdmany_perf"
+	[ -d "$CMO/lib" ] && find "$CMO/lib" -type f -name '*.dylib'
+	[ -d "$CMB" ] && find "$CMB" -type f -perm -u+x ! -name cm_scenarios ! -path '*.dSYM/*'; } | sort)
+# shellcheck disable=SC2086 # one path a word (no path here has a space)
+switches_in $SCANNED > "$LOGS/18-switches.log"
+nfiles=$(printf '%s\n' "$SCANNED" | grep -c .)
+unknown=$(awk -v ex="$SWITCH_EXCEPTIONS" 'BEGIN { n = split(ex, e, /[ \n]+/); for (i = 1; i <= n; i++) ok[e[i]] = 1 }
+	!($1 in ok)' "$LOGS/18-switches.log")
+known=$(awk -v ex="$SWITCH_EXCEPTIONS" 'BEGIN { n = split(ex, e, /[ \n]+/); for (i = 1; i <= n; i++) ok[e[i]] = 1 }
+	($1 in ok) { print $1 }' "$LOGS/18-switches.log" | sort -u)
+gone=""
+for x in $SWITCH_EXCEPTIONS; do
+	printf '%s\n' "$known" | grep -qx "$x" || gone="$gone $x"
+done
+if [ "$nfiles" -lt 8 ]; then
+	problem 1 "only $nfiles files to read: the install (step 12) or the builds before it are missing"
+elif [ -n "$unknown" ]; then
+	problem 1 "a test switch in a plain build: $(printf '%s\n' "$unknown" | head -n 3 | sed "s|$W/||" | tr '\n' ';')" \
+		"$LOGS/18-switches.log"
+else
+	fact "$nfiles files read: no test switch but $(printf '%s\n' "$known" | grep -c .) known exceptions, each to go"
+fi
+[ -n "$gone" ] && fact "exceptions no longer found, to take off the list:$gone"
+# a planted name is caught
+if [ -f "$PREFIX/bin/ibv_devices" ]; then
+	cp "$PREFIX/bin/ibv_devices" "$W/planted-switch" && printf 'RDMANY_TEST_PLANTED_BY_CHECK\0' >> "$W/planted-switch"
+	if switches_in "$W/planted-switch" | grep -q '^RDMANY_TEST_PLANTED_BY_CHECK '; then
+		fact "a name planted in a copy of ibv_devices is caught"
+	else
+		problem 1 "a name planted in a copy of ibv_devices (RDMANY_TEST_PLANTED_BY_CHECK) was not caught"
+	fi
+	rm -f "$W/planted-switch"
+fi
 end_step
 
 summary

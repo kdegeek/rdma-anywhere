@@ -18,17 +18,16 @@
  * Order of the family's calls. The link core asks: rings started, receive
  * descriptors posted, then paths on (its rule R4: a fresh lane's paths only
  * once its receive ring has a descriptor); and at the end paths off, then
- * rings stopped. From 0.4.2 this back end starts the queues in rings_start
- * and activates the paths in paths_on, as the core asks: no frame of a peer
+ * rings stopped. This back end starts the queues in rings_start and
+ * activates the paths in paths_on, as the core asks: no frame of a peer
  * already sending can land while the claim writes the receive descriptors.
- * Up to 0.4.1 the paths were activated in rings_start, before the queues
- * started; frames then landed during the claim's posting, the core's posts
- * reaped them, and the lane lived with that many receive descriptors fewer
- * (2 to 32 of 255 on the bench). Starting a queue before its paths are
- * active had not been run on the Macs before 0.4.2: if a queue refuses to
- * start then, the paths are activated first for that lane and the start is
- * tried again (0.4.1's order, logged, and shown in INFO's flags). The end
- * keeps the installed extension's order: the paths are deactivated in
+ * With the paths activated in rings_start, before the queues started, frames
+ * landed during the claim's posting, the core's posts reaped them, and the
+ * lane lived with that many receive descriptors fewer (2 to 32 of 255 on the
+ * bench, 2026-11-29). If a queue refuses to start before its paths are
+ * active, the paths are activated first for that lane and the start is tried
+ * again (the paths-first fallback, logged, and shown in INFO's flags). The
+ * end keeps the order measured on the bench: the paths are deactivated in
  * rings_stop, after the queues were stopped and given back (paths_off does
  * nothing). On the Macs that order completes, with the link up and with the
  * link gone.
@@ -76,7 +75,7 @@ bool rtbm_hw_is_gone(struct rtbm_hw *hw)
 	return gone;
 }
 
-/* CHECK (rung 4): the kernel's own loads of both index words, while the link is up. */
+/* CHECK: the kernel's own loads of both index words, while the link is up. */
 bool rtbm_hw_raw_words(struct lcore_lane *ln, uint32_t *tx, uint32_t *rx)
 {
 	struct rtbm_hw *hw = hw_of(ln);
@@ -378,8 +377,12 @@ static int be_lane_alloc(struct lcore_lane *ln)
 	hw->rxLen = (uint64_t)ln->rx_chunks * ln->chunk_bytes;
 	hw->txBuf = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, hw->txLen, 16384);
 	hw->rxBuf = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut | kIOMemoryKernelUserShared, hw->rxLen, 16384);
-	if (!hw->txBuf || !hw->rxBuf)
+	if (!hw->txBuf || !hw->rxBuf || !hw->txBuf->getBytesNoCopy() || !hw->rxBuf->getBytesNoCopy())
 		goto fail;
+	/* zeroed here, whatever the allocator gives: the owner maps them, and whether this allocation always
+	 * comes zero-filled is not something these sources establish */
+	bzero(hw->txBuf->getBytesNoCopy(), (size_t)hw->txLen);
+	bzero(hw->rxBuf->getBytesNoCopy(), (size_t)hw->rxLen);
 	hw->txDma = rtbm_map_for_controller(hw->txMapper, hw->txBuf, hw->txLen, &hw->txDev);
 	hw->rxDma = rtbm_map_for_controller(hw->rxMapper, hw->rxBuf, hw->rxLen, &hw->rxDev);
 	if (!hw->txDma || !hw->rxDma) {
@@ -465,7 +468,7 @@ static bool hw_ctrl_ok(const struct lcore_lane *ln, uint32_t txc, uint32_t rxc)
 
 /* Lane's lock held; may sleep. The queues started (receive, then transmit), the paths left for paths_on (the
  * core's order, R4); then the kernel's view. A queue that refuses to start while the paths are not active yet
- * gets them first, and is started again (0.4.1's order: logged, INFO's RTBM_INFO_PATHS_FIRST). On failure
+ * gets them first, and is started again (the paths-first fallback: logged, INFO's RTBM_INFO_PATHS_FIRST). On failure
  * everything is undone. */
 static int be_rings_start(struct lcore_lane *ln)
 {
@@ -482,7 +485,7 @@ static int be_rings_start(struct lcore_lane *ln)
 		return -ENETDOWN;
 	r = hw_queues_start(hw, &what);
 	if (r != kIOReturnSuccess && !hw->rxActive && !hw->txActive) {
-		RTBM_LOG("lane %u: the %s ring would not start before the lane's paths are active (0x%x): the paths are activated first for this lane, 0.4.1's order (frames of a peer already sending may then land while the receive descriptors are posted)",
+		RTBM_LOG("lane %u: the %s ring would not start before the lane's paths are active (0x%x): the paths are activated first for this lane, the paths-first order (frames of a peer already sending may then land while the receive descriptors are posted)",
 			 ln->id, what, r);
 		hw->pathsFirst = true;
 		if (hw_paths_activate(ln, hw))
@@ -551,13 +554,13 @@ static int be_rings_start(struct lcore_lane *ln)
 	}
 	RTBM_LOG("lane %u: rings started; kernel view mapped; control words 0x%08x and 0x%08x (end-to-end flow control %s, %s), receive frame masks 0x%08x",
 		 ln->id, txc, rxc, txc & RTBM_CTRL_E2E ? "on" : "off", rxc & RTBM_CTRL_E2E ? "on" : "off", rxm);
-	/* Queues started before their paths (0.4.2) whose control words do not say valid, or lack the flow control
-	 * asked: taken as a refused start, as above. The paths are activated first (0.4.1's order, the flag) and the
+	/* Queues started before their paths whose control words do not say valid, or lack the flow control
+	 * asked: taken as a refused start, as above. The paths are activated first (the paths-first order, the flag) and the
 	 * words read again; nothing is stored into a ring's register page before its words say it is valid (a store
 	 * into a ring the controller does not run is not known to be harmless on these Macs). Still not valid: the
-	 * claim fails, as at 0.4.1 (a restart of the queues with the paths up is not tried). */
+	 * claim fails (a restart of the queues with the paths up is not tried). */
 	if (!hw_ctrl_ok(ln, txc, rxc) && !hw->rxActive && !hw->txActive) {
-		RTBM_LOG("lane %u: a ring started before the lane's paths does not say valid or lacks the flow control asked: the paths are activated first for this lane, 0.4.1's order, and its control words read again",
+		RTBM_LOG("lane %u: a ring started before the lane's paths does not say valid or lacks the flow control asked: the paths are activated first for this lane, the paths-first order, and its control words read again",
 			 ln->id);
 		hw->pathsFirst = true;
 		if (hw_paths_activate(ln, hw))
@@ -623,7 +626,7 @@ static int be_paths_off(struct lcore_lane *ln)
 	return 0;
 }
 
-/* RTBM_CLAIM_OLD (interface 3's behaviour: the process holds the descriptors from the start): the claim's receive
+/* RTBM_CLAIM_EAGER (the eager claim: the process holds the descriptors from the start): the claim's receive
  * descriptors written before the paths, as the process would write them (the library's rx_post): descriptor d at
  * receive slot d, d = from .. from + n - 1 modulo the ring, address and zero word before the word, the posted bit
  * only; then a store barrier. The caller stores the index (lcore_kick). Under the lane's bell and rtbm_hw.lock, on a
@@ -752,6 +755,32 @@ static u64 be_slot_addr(struct lcore_lane *ln, bool tx, u32 slot)
 	return (tx ? hw->txDev : hw->rxDev) + (u64)slot * RTBM_FRAME;
 }
 
+/* H4: the link core's clear of a lane's own buffer at an adoption, before the new owner can map it (the core
+ * says when and in which order: linkcore.h, buf_clear). Each buffer is one range of device addresses, txDev or rxDev on,
+ * txLen or rxLen long (be_lane_alloc maps it so), and one range of kernel addresses, its getBytesNoCopy(): the bytes
+ * of [addr, addr + len) that fall in it are zeroed through the latter; len 0 is the whole buffer. Plain memory, no
+ * register access, so the link's state does not matter; it does not sleep. The controller's DMA into this memory is
+ * coherent with the CPU on Apple silicon, as the core's own descriptor writes through the kernel's view assume. */
+static void be_buf_clear(struct lcore_lane *ln, bool tx, u64 addr, u32 len)
+{
+	struct rtbm_hw *hw = hw_of(ln);
+	IOBufferMemoryDescriptor *buf = tx ? hw->txBuf : hw->rxBuf;
+	u64 dev = tx ? hw->txDev : hw->rxDev, blen = tx ? hw->txLen : hw->rxLen, from, to;
+	uint8_t *va = buf ? (uint8_t *)buf->getBytesNoCopy() : nullptr;
+
+	if (!va || !blen)
+		return;
+	if (!len) {
+		bzero(va, (size_t)blen);
+		return;
+	}
+	from = addr > dev ? addr : dev;
+	to = addr + len < dev + blen ? addr + len : dev + blen;
+	if (addr + len < addr || from >= to)
+		return;                 /* outside the buffer (a registration a process aimed a descriptor at): not ours */
+	bzero(va + (from - dev), (size_t)(to - from));
+}
+
 static u32 be_iommu(struct lcore_pos *pos)
 {
 	return RDMANY_TB_IOMMU_TRANSLATED;      /* the port's IOMMU: a wrong descriptor address is a kernel panic */
@@ -772,4 +801,6 @@ const struct lcore_hw_ops rtbm_mac_ops = {
 	be_slot_addr,
 	be_iommu,
 	nullptr,                /* tx_restart: Linux's AMD policy (restart_tx); without it the core restarts no ring */
+	be_buf_clear,           /* buf_clear (H4): without it the core would adopt no lane */
+	nullptr,                /* peer_listens: R1's tie-break never applies; a Mac may send a lane's first frame */
 };

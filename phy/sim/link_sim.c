@@ -20,6 +20,9 @@
  * (files tb-<from>-<to>.<tag>): the lanes of link_stripe.c.
  *
  * Zero copy is modelled so that the backend's side of it runs in the tests:
+ *   RDMANY_SIM_R2_COSTS=1 the link has RDMANY_LINK_CAP_R2_COSTS: stage R2 off by
+ *                          default on it (backend_link.c), as on a join of cables
+ *                          or Apple's Thunderbolt 5 link (tests)
  *   RDMANY_SIM_HWFC=1     the link holds a sender back instead of
  *                          overwriting (the receiver publishes what it has
  *                          read), as a host interface with end-to-end flow
@@ -45,10 +48,40 @@
  *                                order: a lane behind the others, so that units
  *                                come early on them (two host-interface rings
  *                                out of step)
+ * Faults on the frames that reach this end, for the tests of stage R2
+ * (backend_link.c; the lists are rdmany/link_fault.h's, counted over the process's
+ * simulated links):
+ *   RDMANY_SIM_DAMAGE=<list>    such a frame is reported damaged (rx_next,
+ *                                -EBADMSG), as a descriptor that says CRC
+ *   RDMANY_SIM_DROP=<list>      such a frame never arrives
+ * A damaged frame is reported in its place, so the link has RDMANY_LINK_CAP_R2.
+ * Frames of the peer's that were meant for an earlier process of this end, for
+ * the tests of a stale frame in a fresh lane (a lane torn down and made anew
+ * receives what the peer still held for the lane's previous owner):
+ *   RDMANY_SIM_RECORD=<path>    every frame this end receives on a lane is
+ *                                also appended to <path>.<tag> ("-": the plain
+ *                                link), up to LSIM_REC_MAX of them
+ *   RDMANY_SIM_STALE=<path>:<after>[:<count>]  a later process hands out, on
+ *                                the same lane, the last <count> frames kept
+ *                                there (default 8) as if they had just arrived:
+ *                                at its first poll when <after> is 0 (before
+ *                                its hello exchange), else once <after> frames
+ *                                have arrived on the process's simulated links
+ *                                (any lane: a second lane's stale frames then
+ *                                come in the middle of the first one's stream)
+ *                                and the lane has been idle for 2 ms (between
+ *                                two units, never inside one). Said at the open
+ *                                and at the close
+ * The tests' hooks, for a process whose lanes are open already (the peer that
+ * stays): lsim_debug_record_stop() ends RDMANY_SIM_RECORD in the process, and
+ * lsim_debug_stale_arm(path, tag, count) hands out, on the lane of that tag, at
+ * its next idle point (2 ms with nothing, between two units), the last <count>
+ * frames kept in <path>.<tag> (declared by the tests).
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -56,13 +89,24 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
+#include "rdmany/link_fault.h"
 #include "rdmany/link.h"
 
 #define LSIM_MAGIC   0x4C425453u         /* "STBL" */
+
+static struct tbf g_tbs_damage, g_tbs_drop;    /* RDMANY_SIM_DAMAGE, RDMANY_SIM_DROP (read at the first open) */
+static pthread_once_t g_tbs_faults_once = PTHREAD_ONCE_INIT;
+
+static void lsim_faults_read(void)
+{
+	tbf_parse(&g_tbs_damage, "RDMANY_SIM_DAMAGE");
+	tbf_parse(&g_tbs_drop, "RDMANY_SIM_DROP");
+}
 #define LSIM_SLOTS   256u
 #define LSIM_HDR     4096u
 #define LSIM_REGS    64
@@ -97,7 +141,23 @@ struct lsim {
 	uint64_t mute_until;            /* ... until then (CLOCK_MONOTONIC ns; 0: for ever) */
 	uint64_t st_muted;
 	uint64_t lag_ns;                /* RDMANY_SIM_LAG names this lane: what it sends is seen this much later */
+	int rec_fd;                     /* RDMANY_SIM_RECORD: the file this lane's received frames go to; -1: none */
+	uint64_t rec_n;
+	uint8_t *stale;                 /* RDMANY_SIM_STALE: the frames to hand out, RDMANY_LINK_FRAME apart */
+	uint32_t *stale_len;
+	uint32_t stale_n, stale_i;      /* frames loaded, handed out */
+	uint64_t stale_after;           /* after that many frames received by the process (g_tbs_rx_total) */
+	uint64_t idle_since;            /* the lane found empty since then (ns; 0: not empty at the last poll) */
+	unsigned arm_gen;               /* the arming of lsim_debug_stale_arm() this lane has looked at */
 };
+
+#define LSIM_REC_MAX     4096u           /* frames RDMANY_SIM_RECORD keeps per lane */
+static _Atomic uint64_t g_tbs_rx_total;        /* frames received on the process's simulated links (RDMANY_SIM_STALE) */
+static _Atomic int g_tbs_rec_stopped;           /* lsim_debug_record_stop() */
+static _Atomic unsigned g_tbs_arm_gen;          /* lsim_debug_stale_arm(): its arming, read by every lane at its polls */
+static char g_tbs_arm_path[400], g_tbs_arm_tag[16];
+static uint32_t g_tbs_arm_count;
+#define LSIM_STALE_IDLE  2000000ull      /* ns: the lane idle this long before stale frames go in (RDMANY_SIM_STALE) */
 
 static uint64_t lsim_now(void)
 {
@@ -201,15 +261,39 @@ static int cable_of(uint32_t port, uint32_t *peer, uint32_t *cable)
 	return -1;
 }
 
-/* `tag` (the text after "@" in a link's name, or NULL) names one more pair of rings on the same cable. */
+/* A file descriptor could not be had (EMFILE: this process's limit; ENFILE: the system's): one line that names it,
+ * with the limit, and the errno for the caller to pass on, never EIO. Any other errno: returned as it is. */
+static int lsim_fd_short(const char *what, int err)
+{
+	struct rlimit rl;
+
+	if (err != EMFILE && err != ENFILE)
+		return -err;
+	if (getrlimit(RLIMIT_NOFILE, &rl))
+		rl.rlim_cur = 0;
+	if (err == EMFILE)
+		fprintf(stderr, "rdmany: simulated link: %s: %s (EMFILE): this process has no file descriptor left (soft limit %llu, ulimit -n); "
+			"a simulated cable holds none while it is open, it needs one for a moment at its open\n", what, strerror(err), (unsigned long long)rl.rlim_cur);
+	else
+		fprintf(stderr, "rdmany: simulated link: %s: %s (ENFILE): the system has no open file left (fs.file-max)\n", what,
+			strerror(err));
+	return -err;
+}
+
+/* `tag` (the text after "@" in a link's name, or NULL) names one more pair of rings on the same cable. NULL with
+ * errno set: a descriptor that could not be had is said (lsim_fd_short). */
 static struct lsim_ring *ring_open(const char *dir, uint32_t from, uint32_t to, const char *tag)
 {
 	char path[256];
 	snprintf(path, sizeof(path), "%s/tb-%u-%u%s%s", dir, from, to, tag ? "." : "", tag ? tag : "");
 	mkdir(dir, 0700);
 	int fd = open(path, O_RDWR | O_CREAT, 0600);
-	if (fd < 0)
+	if (fd < 0) {
+		int err = errno;
+		lsim_fd_short(path, err);
+		errno = err;
 		return NULL;
+	}
 	flock(fd, LOCK_EX);
 	if (ftruncate(fd, (off_t)ring_bytes())) {
 		close(fd);
@@ -237,8 +321,131 @@ static void lsim_close(struct rdmany_link_end *l)
 	}
 	if (s->rx)
 		munmap(s->rx, ring_bytes());
+	if (s->stale_n)
+		fprintf(stderr, "rdmany: simulated link: %s: %u of %u stale frames handed out (RDMANY_SIM_STALE)\n", s->l.spec,
+			s->stale_i, s->stale_n);
+	if (s->rec_fd >= 0)
+		close(s->rec_fd);
+	free(s->stale);
+	free(s->stale_len);
 	free(s->stage);
 	free(s);
+}
+
+/* RDMANY_SIM_RECORD and RDMANY_SIM_STALE (the file's head): the lane's file name, <path>.<tag> */
+static void lsim_rec_name(char *out, size_t n, const char *path, const char *tag)
+{
+	snprintf(out, n, "%s.%s", path, tag ? tag : "-");
+}
+
+static void lsim_rec_open(struct lsim *s, const char *tag)
+{
+	const char *path = getenv("RDMANY_SIM_RECORD");
+	char name[512];
+
+	s->rec_fd = -1;
+	if (!path || !*path)
+		return;
+	lsim_rec_name(name, sizeof(name), path, tag);
+	s->rec_fd = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+	if (s->rec_fd < 0)
+		fprintf(stderr, "rdmany: simulated link: %s: RDMANY_SIM_RECORD: %s cannot be opened\n", s->l.spec, name);
+}
+
+static void lsim_rec_put(struct lsim *s, const uint8_t *data, uint32_t len)
+{
+	if (s->rec_fd < 0 || s->rec_n >= LSIM_REC_MAX || len > RDMANY_LINK_FRAME ||
+	    atomic_load_explicit(&g_tbs_rec_stopped, memory_order_relaxed))
+		return;
+	uint8_t rec[4 + RDMANY_LINK_FRAME];
+	memcpy(rec, &len, 4);
+	memcpy(rec + 4, data, len);
+	if (write(s->rec_fd, rec, 4 + (size_t)len) == (ssize_t)(4 + len))
+		s->rec_n++;
+}
+
+/* the last <count> frames of the lane's record file <path>.<tag>, handed out once `after` frames have arrived */
+static void lsim_stale_file(struct lsim *s, const char *path, const char *tag, unsigned long after, unsigned long count)
+{
+	char name[512];
+
+	lsim_rec_name(name, sizeof(name), path, tag);
+	FILE *f = fopen(name, "rb");
+	if (!f)
+		return;                         /* nothing kept for this lane */
+	uint32_t *lens = calloc(LSIM_REC_MAX, sizeof(*lens));
+	uint8_t *all = malloc((size_t)LSIM_REC_MAX * RDMANY_LINK_FRAME);
+	uint32_t n = 0, len;
+	while (lens && all && n < LSIM_REC_MAX && fread(&len, 4, 1, f) == 1 && len <= RDMANY_LINK_FRAME &&
+	       fread(all + (size_t)n * RDMANY_LINK_FRAME, 1, len, f) == len)
+		lens[n++] = len;
+	fclose(f);
+	if (!lens || !all || !n) {
+		free(lens);
+		free(all);
+		return;
+	}
+	uint32_t first = count < n ? n - (uint32_t)count : 0;
+	s->stale_n = n - first;
+	s->stale = all;
+	s->stale_len = lens;
+	memmove(all, all + (size_t)first * RDMANY_LINK_FRAME, (size_t)s->stale_n * RDMANY_LINK_FRAME);
+	memmove(lens, lens + first, (size_t)s->stale_n * sizeof(*lens));
+	s->stale_after = after;
+	fprintf(stderr, "rdmany: simulated link: %s: %u stale frames to hand out %s (RDMANY_SIM_STALE)\n", s->l.spec,
+		s->stale_n, after ? "between two units" : "at the next poll");
+}
+
+/* RDMANY_SIM_STALE=<path>:<after>[:<count>] at the open */
+static void lsim_stale_load(struct lsim *s, const char *tag)
+{
+	const char *v = getenv("RDMANY_SIM_STALE"), *colon;
+	char path[400];
+	unsigned long after = 0, count = 8;
+
+	if (!v || !*v || !(colon = strchr(v, ':')) || (size_t)(colon - v) >= sizeof(path))
+		return;
+	memcpy(path, v, (size_t)(colon - v));
+	path[colon - v] = 0;
+	after = strtoul(colon + 1, (char **)&colon, 0);
+	if (*colon == ':')
+		count = strtoul(colon + 1, NULL, 0);
+	lsim_stale_file(s, path, tag, after, count);
+}
+
+void lsim_debug_record_stop(void);
+void lsim_debug_stale_arm(const char *path, const char *tag, uint32_t count);
+
+void lsim_debug_record_stop(void)
+{
+	atomic_store(&g_tbs_rec_stopped, 1);
+}
+
+void lsim_debug_stale_arm(const char *path, const char *tag, uint32_t count)
+{
+	snprintf(g_tbs_arm_path, sizeof(g_tbs_arm_path), "%s", path);
+	snprintf(g_tbs_arm_tag, sizeof(g_tbs_arm_tag), "%s", tag ? tag : "-");
+	g_tbs_arm_count = count;
+	atomic_fetch_add_explicit(&g_tbs_arm_gen, 1, memory_order_release);
+}
+
+/* a lane's poll: an arming of lsim_debug_stale_arm() for this lane's tag, not looked at yet */
+static void lsim_stale_armed(struct lsim *s)
+{
+	const char *at = strchr(s->l.spec, '@');
+	unsigned gen = atomic_load_explicit(&g_tbs_arm_gen, memory_order_acquire);
+
+	if (gen == s->arm_gen)
+		return;
+	s->arm_gen = gen;
+	if (strcmp(at ? at + 1 : "-", g_tbs_arm_tag) || s->stale_i < s->stale_n)
+		return;
+	free(s->stale);
+	free(s->stale_len);
+	s->stale = NULL;
+	s->stale_len = NULL;
+	s->stale_n = s->stale_i = 0;
+	lsim_stale_file(s, g_tbs_arm_path, at ? at + 1 : NULL, 1, g_tbs_arm_count);     /* between two units */
 }
 
 static int lsim_open(const char *spec, struct rdmany_link_end **out)
@@ -250,6 +457,7 @@ static int lsim_open(const char *spec, struct rdmany_link_end **out)
 
 	if (!s)
 		return -ENOMEM;
+	s->rec_fd = -1;
 	if (!sim_env(dir, sizeof(dir)) || cable_of(port, &peer, &cable)) {
 		fprintf(stderr, "rdmany: simulated link: port %u has no cable in RDMANY_SIM_GROUP\n", port);
 		free(s);
@@ -280,16 +488,24 @@ static int lsim_open(const char *spec, struct rdmany_link_end **out)
 	s->posted = (v = getenv("RDMANY_SIM_POSTED")) && *v ? (uint32_t)strtoul(v, NULL, 0) : 31;
 	/* rings that add (link.h): the lanes of link_stripe.c are held and used at both ends, so that the suites run
 	 * the two-lane path */
-	s->l.caps = RDMANY_LINK_CAP_RAW | RDMANY_LINK_CAP_PLACE | RDMANY_LINK_CAP_RINGS_ADD | (s->hwfc ? RDMANY_LINK_CAP_HWFC : 0);
+	s->l.caps = RDMANY_LINK_CAP_RAW | RDMANY_LINK_CAP_PLACE | RDMANY_LINK_CAP_RINGS_ADD | (s->hwfc ? RDMANY_LINK_CAP_HWFC : 0) | RDMANY_LINK_CAP_R2;
+	if ((v = getenv("RDMANY_SIM_R2_COSTS")) && atoi(v))
+		s->l.caps |= RDMANY_LINK_CAP_R2_COSTS;  /* tests: a link on which stage R2 is off by default (link.h) */
+	pthread_once(&g_tbs_faults_once, lsim_faults_read);
+	errno = 0;
 	s->tx = ring_open(dir, port, peer, tag);
-	s->rx = ring_open(dir, peer, port, tag);
+	if (s->tx)
+		s->rx = ring_open(dir, peer, port, tag);
+	int err = errno;
 	s->stage = malloc(RDMANY_LINK_BURST_MAX);
 	if (!s->tx || !s->rx || !s->stage) {
 		lsim_close(&s->l);
-		return -EIO;
+		return err == EMFILE || err == ENFILE ? -err : -EIO;
 	}
 	s->rd = atomic_load(&s->rx->prod);      /* what was sent before this process listened is lost */
 	atomic_store(&s->rx->cons, s->rd);
+	lsim_rec_open(s, tag);
+	lsim_stale_load(s, tag);
 	atomic_store(&s->tx->writer_pid, (uint32_t)getpid());
 	*out = &s->l;
 	return 0;
@@ -443,7 +659,24 @@ static void lsim_rx_place(struct rdmany_link_end *l, uint8_t *va, uint32_t n)
 static int lsim_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint32_t *len)
 {
 	struct lsim *s = (struct lsim *)l;
-	uint64_t p = atomic_load_explicit(&s->rx->prod, memory_order_acquire);
+	uint64_t p;
+again:
+	if (__builtin_expect(atomic_load_explicit(&g_tbs_arm_gen, memory_order_relaxed) != s->arm_gen, 0))
+		lsim_stale_armed(s);
+	p = atomic_load_explicit(&s->rx->prod, memory_order_acquire);
+	if (s->stale_i < s->stale_n && atomic_load_explicit(&g_tbs_rx_total, memory_order_relaxed) >= s->stale_after) {
+		/* RDMANY_SIM_STALE: at the first poll, or between two units (the lane idle for a while) */
+		uint64_t now = lsim_now();
+		if (p != s->rd)
+			s->idle_since = 0;
+		else if (!s->idle_since)
+			s->idle_since = now;
+		if (!s->stale_after || (p == s->rd && now - s->idle_since >= LSIM_STALE_IDLE)) {
+			*data = s->stale + (size_t)s->stale_i * RDMANY_LINK_FRAME;
+			*len = s->stale_len[s->stale_i++];
+			return 1;
+		}
+	}
 	if (p == s->rd)
 		return 0;
 	if (p - s->rd > LSIM_SLOTS) {
@@ -456,12 +689,27 @@ static int lsim_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint32_
 		return 0;                       /* on its way still (RDMANY_SIM_LAG at the sender) */
 	*data = slot_of(s->rx, s->rd);
 	*len = s->rx->len[s->rd % LSIM_SLOTS];
+	if (g_tbs_drop.on || g_tbs_damage.on) {
+		/* the faults of the tests (RDMANY_SIM_DROP, RDMANY_SIM_DAMAGE): the frame's place is taken either way */
+		int drop = tbf_hit(&g_tbs_drop, *data, *len), bad = !drop && tbf_hit(&g_tbs_damage, *data, *len);
+		if (drop || bad) {
+			s->rd++;
+			if (s->place_n && s->rd - s->place_first >= s->place_n)
+				s->place_n = 0;
+			atomic_store_explicit(&s->rx->cons, s->rd, memory_order_release);
+			if (drop)
+				goto again;
+			return -EBADMSG;
+		}
+	}
 	if (s->place_n && s->rd >= s->place_steer && s->rd - s->place_first < s->place_n) {
 		/* a frame steered into the caller's memory */
 		uint8_t *dst = s->place_va + (size_t)(s->rd - s->place_first) * RDMANY_LINK_FRAME;
 		memcpy(dst, *data, *len);
 		*data = dst;
 	}
+	lsim_rec_put(s, *data, *len);
+	atomic_fetch_add_explicit(&g_tbs_rx_total, 1, memory_order_relaxed);
 	s->rd++;
 	if (s->place_n && s->rd - s->place_first >= s->place_n)
 		s->place_n = 0;

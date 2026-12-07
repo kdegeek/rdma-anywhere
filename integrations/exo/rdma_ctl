@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
+#
+# rdma_ctl - NOT Apple's rdma_ctl. A stand-in that rdma-anywhere's exo launcher (exo-node.sh) puts first in
+# PATH for the exo process only, from a private folder; it is never installed in a system path.
+#
+# Why it exists: stock exo uses RDMA between two Macs only when `rdma_ctl status` says "enabled" on both
+# (exo a60b956: src/exo/utils/info_gatherer/info_gatherer.py:219-233, src/exo/shared/apply.py:82-90). Apple's RDMA
+# over Thunderbolt does not exist on these Macs (M1 Macs) or is not the transport in use here: rdma-anywhere drives the
+# cables with its own kernel extension (rdmany_tb) and verbs library. So this answers for rdma-anywhere, not for Apple.
+#
+# What it checks: "enabled" only when rdma-anywhere's verbs library lists at least one device (which needs both the
+# library and the extension's lane services); "disabled" otherwise. It never answers for Apple's RDMA, whose own tool
+# (macOS 26.2 and later) stays where macOS put it and is not called.
+#   RDMANY_STANDIN_BIN   folder holding the library's ibv_devices (required; set by the launcher)
+# Only "status" is answered; anything else exits 64 with a line saying what this is.
+case "${1:-}" in
+status)
+	bin=${RDMANY_STANDIN_BIN:-}
+	n=0
+	if [ -n "$bin" ] && [ -x "$bin/ibv_devices" ]; then
+		n=$("$bin/ibv_devices" 2>/dev/null | awk '$2 ~ /^[0-9a-f]+$/ && length($2) == 16 { c++ } END { print c + 0 }')
+	fi
+	if [ "$n" -gt 0 ]; then
+		echo "enabled (rdma-anywhere stand-in, not Apple's RDMA: $n rdma-anywhere device(s))"
+	else
+		echo "disabled (rdma-anywhere stand-in, not Apple's RDMA: no rdma-anywhere device)"
+	fi
+	exit 0 ;;
+*)
+	echo "rdma_ctl: this is rdma-anywhere's stand-in for stock exo, not Apple's tool; it answers only 'status'." >&2
+	echo "Apple's own rdma_ctl (macOS 26.2 and later) is elsewhere on the system PATH and is not called." >&2
+	exit 64 ;;
+esac

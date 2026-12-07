@@ -5,7 +5,7 @@
 # (phy/thunderbolt/linux/kernel/) and the software cable (phy/soft/linux/).
 # docs/kernel-module-split.md says what two modules would need.
 obj-m := rdmany_tb.o
-rdmany_tb-y := main.o linkcore.o hw_soft.o hw_tb.o ibdev.o
+rdmany_tb-y := main.o linkcore.o hw_soft.o hw_tb.o ibdev.o hands.o
 
 ccflags-y += -I$(src)
 
@@ -13,3 +13,12 @@ ccflags-y += -I$(src)
 # device) once host interfaces need not be PCI functions: probe the header.
 tb-header := $(srctree)/include/linux/thunderbolt.h
 ccflags-y += $(shell grep -q 'struct pci_dev \*pdev;' $(tb-header) 2>/dev/null && echo -DRDMANYK_NHI_HAS_PDEV)
+
+# The registration operation takes a DMA handle (struct ib_dmah) from the kernel that added it on, not in 6.12:
+# probe the header (Debian keeps it in the common headers, $(srctree)).
+ib-header := $(srctree)/include/rdma/ib_verbs.h
+ccflags-y += $(shell grep -q 'struct ib_dmah' $(ib-header) 2>/dev/null && echo -DRDMANYK_HAS_DMAH)
+
+# The testing form (make TESTING=1, which passes RDMANYK_TESTING=1): test-only switches (RDMANY_TESTING), never in the
+# plain build.
+ccflags-y += $(if $(filter 1,$(RDMANYK_TESTING)),-DRDMANY_TESTING)

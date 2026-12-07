@@ -1,10 +1,13 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0 OR Linux-OpenIB
 #
-# build.sh - build the rdmany_tb kernel extension (0.4.2) on a Mac with Xcode, at user level. Produces
+# build.sh - build the rdmany_tb kernel extension (0.2.0) on a Mac with Xcode, at user level. Produces
 # build/rdmany_tb.kext (signed ad hoc) and build/rdmany_tb.sha256 (the checksum of its executable, which an
-# install script checks), checks the property list, and lists the undefined symbols. Nothing is installed,
-# nothing is loaded. Stops at the first error.
+# install script checks), checks the property list, and lists the undefined symbols. Then, beside them, the two
+# programs about macOS's Thunderbolt Bridge (tools/macos/build-tb-bridge.sh): build/rdmany_tb_bridge, which
+# install.sh runs to take this Mac's Thunderbolt ports out of that bridge, and build/rdmany_bridge_state, which
+# only reads and shows what the library sees of it. Nothing is installed, nothing is loaded. Stops at the first
+# error.
 #
 # Variables (all optional):
 #   FAMILY_HEADER_DIR  the directory of AppleTBFamily.h (default: this directory)
@@ -24,8 +27,10 @@ CORE_DIR=${CORE_DIR:-$HERE/../../../../rdmany/linkcore}
 KHDRS_DIR=${KHDRS_DIR:-$HERE/../../../../rdmany/sys/linux/uapi}
 INFO_PLIST=${INFO_PLIST:-$HERE/Info.plist}
 LIB_ABI_HEADER=${LIB_ABI_HEADER:-$HERE/../user/rdmany_tb-macos-abi.h}
+BRIDGE_BUILD=$HERE/../../../../tools/macos/build-tb-bridge.sh
 
 [ -f "$FAMILY_HEADER_DIR/AppleTBFamily.h" ] || { echo "build.sh: no AppleTBFamily.h in FAMILY_HEADER_DIR" >&2; exit 1; }
+[ -f "$BRIDGE_BUILD" ] || { echo "build.sh: no $BRIDGE_BUILD (the bridge tool's build)" >&2; exit 1; }
 [ -f "$CORE_DIR/linkcore.c" ] && [ -f "$CORE_DIR/linkcore.h" ] || { echo "build.sh: no linkcore.c and linkcore.h in $CORE_DIR" >&2; exit 1; }
 [ -f "$KHDRS_DIR/rdmany-abi.h" ] || { echo "build.sh: no rdmany-abi.h in $KHDRS_DIR" >&2; exit 1; }
 [ -f "$INFO_PLIST" ] || { echo "build.sh: no property list at $INFO_PLIST" >&2; exit 1; }
@@ -85,4 +90,27 @@ kmutil libraries -p build/rdmany_tb.kext --undef-symbols > build/undefined-symbo
 	exit 1
 }
 echo "kmutil libraries: $(wc -l < build/undefined-symbols.txt | tr -d ' ') lines in build/undefined-symbols.txt"
-echo "built: build/rdmany_tb.kext ($(cat build/rdmany_tb.sha256))"
+
+# The bridge tool and its read-only companion, in build/ beside the bundle, where install.sh looks for the tool
+sh "$BRIDGE_BUILD" build
+
+# No test switch in what is installed (the rule of 0.2, 2026-12-02; check-macos.sh's step 18 for the library): the
+# strings of the executable, its property list and the two bridge tools hold no name of the test switches' families
+# and no fault seed. No exception here. A name planted in a copy of the executable must be caught.
+FAMILIES='RDMANY_TEST_[A-Z0-9_]+|RDMANY_TEST_[A-Z0-9_]+|RDFI_TEST_[A-Z0-9_]+|RTBM_TEST_[A-Z0-9_]+|(RDMANY|RDMANY)_FAULT_SEED'
+# grep -a over every byte, not strings(1): a Mac's strings -a reads a Mach-O file's sections only, and would miss bytes
+# outside them (the planted name below, appended, went unseen that way on 2026-12-02)
+for f in build/rdmany_tb build/rdmany_tb.kext/Contents/Info.plist build/rdmany_tb_bridge build/rdmany_bridge_state; do
+	if LC_ALL=C grep -aqE "$FAMILIES" "$f"; then
+		echo "build.sh: $f names a test switch: $(LC_ALL=C grep -aoE "$FAMILIES" "$f" | sort -u | tr '\n' ' ')" >&2
+		exit 1
+	fi
+done
+cp build/rdmany_tb build/obj/planted && printf 'RTBM_TEST_PLANTED_BY_BUILD\0' >> build/obj/planted
+if ! LC_ALL=C grep -aqE "$FAMILIES" build/obj/planted; then
+	echo "build.sh: a test switch's name planted in a copy of the executable was not caught" >&2
+	exit 1
+fi
+rm -f build/obj/planted
+echo "no test switch named in the executable, its property list or the bridge tools (a planted name is caught)"
+echo "built: build/rdmany_tb.kext ($(cat build/rdmany_tb.sha256)), build/rdmany_tb_bridge, build/rdmany_bridge_state"

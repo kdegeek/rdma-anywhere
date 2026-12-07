@@ -64,14 +64,16 @@
  *   probe  once the peer holds it: only copies of this end's last hello go on
  *          it (behind the sequence wherever they land, so a lane that holds one
  *          back or loses it costs nothing). The backend's hellos, then copies
- *          of this driver's own, 20 ms apart doubling to 1 s, sixteen at most;
+ *          of this driver's own, 20 ms apart doubling to 1 s, 32 at most and
+ *          for 30 s at most, one at a time: none while the last still waits on
+ *          the lane;
  *   on     once the peer's word says it has heard this end on it: data may go.
  * A receiver that first hears the peer on a lane sends a copy of its last hello
  * (the new word) on lane 0: a report, which the peer reads and drops as behind
  * the sequence. Copies and reports go only to a peer whose hello carried the
- * word: an older build's backend would take a stale hello for lost frames. A
- * peer whose hello carries no word (an older build, or an end at one lane,
- * which is a plain link) gets everything on lane 0.
+ * word: a plain link's backend would take a stale hello for lost frames. A
+ * peer whose hello carries no word (an end at one lane, which is a plain
+ * link) gets everything on lane 0.
  *
  * How many lanes toward this peer. A second ring pair pays only for a sender
  * whose rings add (each has a ceiling of its own: an AMD host router; the
@@ -91,14 +93,21 @@
  *     the peer then probes them), and lets go of the others: two such ends
  *     keep one lane each.
  * A lane let go has carried nothing in either direction (nobody sends on a
- * lane before both ends hold it), so closing the lower link is all it takes:
- * on the Linux module its paths were never asked of the router (that happens
- * at a lane's first frame), and its release frees its rings without a word to
- * the router, on an AMD host interface too. No lane is opened late: every
- * lane is opened with the link, before the first hello. A peer whose hello
- * carries no word decides nothing: every lane stays open and listened on, as
- * an older striped peer may send on all of its own. One line per link says
- * how many lanes it holds toward the peer and why.
+ * lane before both ends hold it). It leaves the stripe at the next receive
+ * poll, and its lower link is closed with the link, not then: that poll holds
+ * the backend's lock on the message path, and a lane's close may take tens of
+ * milliseconds (a Mac's extension tears a lane down in 82 to 92 ms, measured
+ * on 2026-12-01). Closed there, at both ends one after the other, it held the
+ * first messages of ibv_rc_pingpong between two Mac minis about 175 ms. Left
+ * open, the lane costs its claim until the link closes and nothing else: no
+ * frame goes on it either way, as on the lanes a peer at one lane leaves open
+ * (below). On the Linux module its paths were never asked of the router (that
+ * happens at a lane's first frame), and its release frees its rings without a
+ * word to the router, on an AMD host interface too. No lane is opened late:
+ * every lane is opened with the link, before the first hello. A peer whose
+ * hello carries no word (a plain link) decides nothing: every lane stays open
+ * and listened on. One line per link says how many lanes it holds toward the
+ * peer and why.
  *
  * Starting, and a peer that starts again. Frames sent before the other end
  * listens are lost, lane by lane, so a count of units cannot be trusted
@@ -128,7 +137,9 @@
  * "-,11" (the plain link and the ring pair of tag 11), cut to what lane 0's
  * driver advises (struct rdmany_link_end lanes_dflt: one ring pair on an AMD host
  * interface whose module does not tear a second lane down at its owner's
- * release), then kept toward the peer as above.
+ * release), then kept toward the peer as above. Whatever the list, no more
+ * than lane 0's driver allows (struct rdmany_link_end lanes_max: the module's attribute
+ * lanes_max, where root set one): asked for more, one line.
  *
  * Several cables (RDMANY_LANES_JOIN, or the provider's RDMANY_JOIN_DEVICES, which
  * names the cables in the spec "<cable>+<cable>"): the lanes are every cable with
@@ -137,6 +148,25 @@
  * provider's. The lane word names each cable (its `fabric`); a cable whose
  * name differs from the peer's cable of the same rank goes to another host and
  * is never sent on.
+ *
+ * Stage R2 (backend_link.c). The link has RDMANY_LINK_CAP_R2 when every lane has it. A
+ * damaged frame inside a unit being handed out is passed to the backend in
+ * its place (rx_next, -EBADMSG); one where a unit begins cannot be placed in
+ * the order and is passed at once, the lane's next frames that begin no unit
+ * passing as strays. When the backend gives up what came after a unit and
+ * waits for it to be sent again it says so (rx_rewind): that unit is the next
+ * one again. A unit sent again goes on the home lane (the backend says so
+ * with tx_want, and this driver offers a space of its size there); at the
+ * receiver, a unit that reaches any lane's head out of turn after a rewind is
+ * dropped until a unit is taken from the home lane: it was in flight before
+ * what is sent again, go-back-N sends it again, and held it would hide what
+ * comes behind it on its lane (a lane is first in, first out): the unit sent
+ * again on the home lane, a request to send again on another. A unit missing
+ * for LSTRIPE_R2_GAP_NS while a later one waits is reported lost when both ends
+ * run stage R2 (their hellos say so), as a damaged frame would be; the
+ * backend then asks for it and rewinds. Frames outside the sequence (TBW_F_NOSEQ: acknowledgements, requests
+ * to send again) are handed out as soon as they reach a lane's head, and
+ * count nothing on the way out.
  *
  * Not done here: zero copy (tx_raw, rx_place). Raw operations still work,
  * each whole on one lane (the raw frames follow their burst). Spreading one
@@ -167,10 +197,6 @@
  *   RDMANY_LANES_HOME=N        frames not yet acknowledged under which a unit
  *                             stays on the home lane (default 16; 0: the lanes
  *                             in turn, unit by unit)
- *   RDMANY_LANES_LEGACY=1      the driver as it was before the lane word: a
- *                             hello on every lane, the lanes in turn, a lane
- *                             that does not open fails the link (A/B runs, and
- *                             an older build's stand-in in the tests)
  *   RDMANY_LANES_JOIN=1        every cable the lower driver lists goes to the
  *                             same host: one link over the lanes of all
  *   RDMANY_LANES_UNIT=N        frames of a burst in the rounds of a store
@@ -181,9 +207,8 @@
  *   RDMANY_LANES_POLL=N        receive: a lane that carried none of the last
  *                             LSTRIPE_ACTIVE units is polled at one empty call in N
  *                             (every lane while one holds an early unit); 1:
- *                             every lane at every call; 0: as before these
- *                             words, the lane of the last unit polled twice per
- *                             empty call. Default: the first lane's driver's
+ *                             every lane at every call; 0: the lane of the last
+ *                             unit polled twice per empty call. Default: the first lane's driver's
  *                             advice (struct rdmany_link_end rx_poll_every: the Mac link),
  *                             else 1
  *   RDMANY_LANES_AHEAD=N       receive: while a unit is awaited, up to N frames
@@ -210,20 +235,26 @@
 #define LSTRIPE_UNIT_HDR    (sizeof(struct rdmany_wire_bhdr) + sizeof(struct rdmany_wire_op))        /* what a burst carries beside its share of a store */
 #define LSTRIPE_UNIT_FREE   (16u * RDMANY_LINK_FRAME)       /* the space offered when no store is planned and several lanes take data */
 #define LSTRIPE_HELLO_GAP_NS 30000000ull
+#define LSTRIPE_R2_GAP_NS   5000000ull              /* stage R2: a unit missing this long while a later one waits is lost */
 #define LSTRIPE_PROBE_FIRST_NS 20000000ull          /* a probe lane's copies: 20 ms apart, doubling ... */
 #define LSTRIPE_PROBE_LAST_NS  1000000000ull        /* ... to 1 s */
+#define LSTRIPE_PROBE_SAY   8u                      /* copies that left a lane the peer still has not said it heard: one line
+						 * (about 2.3 s after the first) */
 #define LSTRIPE_PROBE_MAX   32u                     /* copies on a lane the peer has not heard, per session, at most ... */
 #define LSTRIPE_PROBE_GIVEUP_NS 30000000000ull      /* ... and for this long at most: a stalled AMD ring sends again
 						 * within about 13 s, at its next credit sync (as measured) */
 #define LSTRIPE_FAR_BEHIND  (1u << 30)              /* a hello this many frames old is not copied (fseq compares wrap) */
 #define LSTRIPE_ACTIVE      16u                     /* a lane that delivered one of the last this many units is polled at every call */
 #define LSTRIPE_AHEAD_MAX   1024u                   /* RDMANY_LANES_AHEAD at most: 4 MiB per lane */
+#define LSTRIPE_WEDGE_NS    15000000000ull          /* a frame of this end standing on a lane the peer has not heard this end
+						 * on, while the peer's units keep coming: past one credit sync (a stalled
+						 * AMD ring sends again within about 13 s), a ring pair that takes nothing */
 
 /* Frames of one lane taken out of its ring ahead of their turn (RDMANY_LANES_AHEAD), oldest first, and the copy of the
  * lane's head made before the first of them was taken. */
 struct lstripe_store {
 	uint32_t cap, first, n;         /* slots; the oldest frame kept, and how many */
-	uint32_t *len;
+	uint32_t *len;                  /* 0: a frame the lane reported damaged (stage R2), reported in its turn */
 	uint8_t *buf;                   /* cap slots of RDMANY_LINK_FRAME bytes */
 	uint8_t hbuf[RDMANY_LINK_FRAME];
 };
@@ -234,6 +265,9 @@ struct lstripe_head {
 	uint32_t fseq, stag, frames;
 	uint16_t kind;
 	int have;
+	int noseq;                      /* stage R2, handed out at once whatever the order: 1, a frame outside the sequence
+					 * (TBW_F_NOSEQ); 2, a checked unit behind the sequence (sent again, taken
+					 * before), which the backend lets pass and acknowledges at once */
 };
 
 /* Which lanes data goes on, of those the peer has heard (RDMANY_LANES_SPREAD) */
@@ -245,7 +279,7 @@ enum {
 
 /* How the lanes after a cable's first are kept toward the peer (lstripe_decide) */
 enum {
-	LSTRIPE_DECIDE_NONE,                /* as opened: RDMANY_LANES given, or RDMANY_LANES_LEGACY */
+	LSTRIPE_DECIDE_NONE,                /* as opened: RDMANY_LANES given */
 	LSTRIPE_DECIDE_PEER,                /* this end's rings do not add: held where the peer's rings add and it holds them */
 	LSTRIPE_DECIDE_SELF,                /* this end's rings add: held where the peer holds them */
 };
@@ -259,7 +293,7 @@ struct lstripe {
 	uint8_t rank[LSTRIPE_MAX_LANES];    /* the rank of its cable */
 	unsigned count, ncables, ntags; /* entries of the lane list; cables; ring pairs of each cable in it */
 	uint8_t cable_name[RDMANY_WIRE_LW_CABLES];
-	int verbose, stats, legacy;
+	int verbose, stats;
 	int spread;                     /* data on: LSTRIPE_SPREAD_* */
 	uint32_t home_frames;
 
@@ -269,13 +303,22 @@ struct lstripe {
 	int decided;                    /* once per link */
 	int said, said_plain;           /* the line that says how many lanes and why; the one for a peer with no word */
 	uint32_t m_offer;               /* lanes this end holds for the peer: its word's `held`, and the only ones it sends on */
-	uint32_t m_letgo;               /* lanes decided against, closed at the next receive poll (lstripe_compact) */
+	uint32_t m_letgo;               /* lanes out of the stripe at the next receive poll (lstripe_compact) */
+	uint32_t m_park;                /* of those, the lanes decided against: left open, idle, until the link closes */
+	unsigned nparked;
+	struct rdmany_link_end *parked[LSTRIPE_MAX_LANES];      /* the lanes let go, closed with the link (lstripe_close) */
 
 	/* the peer's lanes, as masks over lane[] (bit i: lane[i]) */
 	int peer_aware;                 /* its hello of the current session carried a lane word */
 	uint32_t m_peer_held, m_peer_heard;
 	uint32_t m_bad;                 /* lanes on a cable that is not the peer's: never sent on */
 	uint32_t m_dup;                 /* lanes that copies of a hello go on: lane 0 and those the peer holds */
+	/* the lanes as they stood when the peer departed (lstripe_peer_departed), for the closing statistics while it has not
+	 * been heard again: a goodbye handled before them (during a drain under stage R2) must not make a lane that carried
+	 * the session read as never held */
+	int gone_valid;
+	uint32_t gone_dup, gone_heard;
+	unsigned gone_nd;               /* the data lanes then (nd) */
 	uint8_t data[LSTRIPE_MAX_LANES];    /* lanes data may go on, the home lane first */
 	unsigned nd;
 	unsigned cable_said;            /* cables already reported as not the peer's (bits) */
@@ -288,7 +331,16 @@ struct lstripe {
 	unsigned probes[LSTRIPE_MAX_LANES];
 	uint64_t probe_since[LSTRIPE_MAX_LANES];    /* the first probe of the lane in this session */
 	uint32_t probe_said;
+	uint32_t hello_owed;            /* lanes not heard yet that a hello skipped (one waited there): its copy is owed */
+	/* a frame of this end standing on a lane not heard yet (lstripe_lane_clear): since when, the lane's count of frames
+	 * gone then, units_out then; and the lanes already said to take nothing, in this session */
+	uint64_t wait_since[LSTRIPE_MAX_LANES], wait_left[LSTRIPE_MAX_LANES], wait_units[LSTRIPE_MAX_LANES];
+	uint32_t wedge_said;
+	uint64_t wedge_ns;              /* LSTRIPE_WEDGE_NS; the tests' RDMANY_TEST_WEDGE_MS shortens it */
 	uint64_t probe_due, probe_gap;
+	uint64_t probe_first, probe_last;       /* LSTRIPE_PROBE_FIRST_NS, LSTRIPE_PROBE_LAST_NS (the suite's RDMANY_TEST_TBS_PROBE_MS
+						 * scales both) */
+	uint32_t unheard_said;          /* lanes said, in this session, to be still unheard after LSTRIPE_PROBE_SAY probes */
 	uint32_t house_polls;
 
 	/* transmit */
@@ -321,7 +373,7 @@ struct lstripe {
 	uint32_t gap_polls;
 	uint64_t gap_since, gap_ns;
 	/* which lanes an empty call polls (RDMANY_LANES_POLL), frames copied out ahead of their turn (RDMANY_LANES_AHEAD) */
-	unsigned poll_every;            /* 0: every lane at every call, the lane of the last unit twice (as before) */
+	unsigned poll_every;            /* 0: every lane at every call, the lane of the last unit twice */
 	uint32_t poll_n;                /* calls that left the quiet lanes out since the last that polled them */
 	uint64_t units_out;             /* units handed out */
 	uint64_t last_unit[LSTRIPE_MAX_LANES];      /* units_out after the lane's last one */
@@ -331,9 +383,27 @@ struct lstripe {
 	uint64_t st_tx_units[LSTRIPE_MAX_LANES], st_tx_frames[LSTRIPE_MAX_LANES];
 	uint64_t st_rx_units[LSTRIPE_MAX_LANES], st_rx_frames[LSTRIPE_MAX_LANES];
 	uint64_t st_probes[LSTRIPE_MAX_LANES];
-	uint64_t st_stale, st_stray, st_resync, st_waits, st_early, st_reports, st_home, st_spread;
+	uint64_t st_probes_held[LSTRIPE_MAX_LANES];      /* looks at a probe lane that found the last copy still in the link */
+	uint64_t st_stale, st_stray, st_resync, st_waits, st_early, st_reports, st_skipped, st_owed, st_home, st_spread;
+	/* the peer's closing hello (it withdraws a receive area one of its hellos of the session gave: its close) copied on a
+	 * later lane already heard, and the reports it raised (lstripe_fill) */
+	int peer_area;                  /* a hello of the peer in this session gave a receive area */
+	uint64_t st_closing, st_closing_reports;
+	uint32_t st_unheard_max;        /* the most frames of this end seen waiting on one lane the peer has not heard (tx_state) */
 	uint64_t st_ahead, st_quiet;    /* frames copied out ahead of their turn; polls of quiet lanes left out */
 	uint64_t st_letgo;              /* lanes let go (lstripe_decide) */
+	uint64_t st_damaged, st_rewinds;        /* stage R2: frames the lanes reported damaged; rewinds asked */
+	uint64_t st_rewound;                    /* units dropped on the home lane while what was sent again came */
+	int rewinding;                          /* since a rewind, no unit taken from the home lane yet (lstripe_rx_rewind) */
+	int r2_mine, r2_peer;                   /* this end's last hello, the peer's, announced stage R2 (RDMANY_WIRE_F_RESEND) */
+	int gap_said;                           /* the missing unit was reported lost (stage R2), and is not here yet */
+	uint64_t st_gaps;                       /* units reported lost so */
+	uint64_t st_behind;                     /* units behind the sequence handed out (noseq 2) */
+	uint64_t dbg_idle_since;                /* RDMANY_DEBUG: nothing handed out since then */
+	uint64_t unit_wait;                     /* stage R2: the rest of the unit being handed out has not come since then */
+	uint64_t st_cut;                        /* frames of a unit given up on so (stage R2) */
+	size_t want_min;                        /* a unit sent again: the next space must hold this much, on the home lane
+						 * (tx_want); 0: any */
 };
 
 static uint64_t lstripe_now(void)
@@ -364,6 +434,15 @@ static int lstripe_is_hello(const uint8_t *d, uint32_t len, struct rdmany_wire_b
 {
 	uint32_t frames;
 	return len == RDMANY_WIRE_HELLO_LEN && lstripe_parse(d, len, h, &frames) && h->kind == TBK_HELLO;
+}
+
+/* The features word of a hello (RDMANY_WIRE_HELLO_LEN bytes at d). */
+static uint32_t lstripe_features(const void *d)
+{
+	struct rdmany_wire_hello m;
+
+	memcpy(&m, (const uint8_t *)d + sizeof(struct rdmany_wire_bhdr), sizeof(m));
+	return m.features;
 }
 
 /* What remains of the unit whose first frame (d, len) was just taken: the bytes of its burst, then those of the raw
@@ -428,10 +507,7 @@ static void lstripe_sets(struct lstripe *z)
 {
 	uint32_t all = (1u << z->n) - 1, data;
 
-	if (z->legacy) {
-		z->m_dup = all;
-		data = all;
-	} else if (!z->peer_aware) {
+	if (!z->peer_aware) {
 		z->m_dup = 1;
 		data = 1;
 	} else {
@@ -484,6 +560,24 @@ static void lstripe_stamp(const struct lstripe *z, uint8_t *dst, const uint8_t *
 	memcpy(dst + sizeof(struct rdmany_wire_bhdr), &m, sizeof(m));
 }
 
+#ifdef RDMANY_TESTING
+/* Tests (RDMANY_TEST_TBS_LETGO_CLOSE=1, the suite's build only): a lane let go is closed at the next receive poll,
+ * under the backend's lock, as before; the suite's scenario of a slow close (stripe-letgo-slow-close) must fail with it */
+static int lstripe_test_letgo_close(void)
+{
+	static int v = -1;
+	int x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+
+	if (x < 0) {
+		const char *e = getenv("RDMANY_TEST_TBS_LETGO_CLOSE");
+
+		x = e && *e && atoi(e) ? 1 : 0;
+		__atomic_store_n(&v, x, __ATOMIC_RELAXED);
+	}
+	return x;
+}
+#endif
+
 /* The lanes after a cable's first, decided once per link from the peer's word (the file's head: "How many lanes
  * toward this peer"). `held`: the lanes of this end the peer holds (bits over lane[]); `final`: the word was written
  * after the peer had read this end's (it follows this end's session and has heard it), so an end whose rings do not
@@ -518,6 +612,11 @@ static void lstripe_decide(struct lstripe *z, const struct rdmany_wire_hello *m,
 	z->decided = 1;
 	z->m_offer = (z->m_offer | keep) & ~go;
 	z->m_letgo |= go;
+	/* left open until the link closes: not closed on the message path (the file's head) */
+#ifdef RDMANY_TESTING
+	if (!lstripe_test_letgo_close())
+#endif
+	z->m_park |= go;
 	if (fresh)
 		z->report_owed = 1;             /* the peer learns at once that this end holds them now: it probes them */
 	if (z->said)
@@ -549,8 +648,6 @@ static void lstripe_take_word(struct lstripe *z, const uint8_t *d)
 {
 	struct rdmany_wire_hello m;
 
-	if (z->legacy)
-		return;
 	memcpy(&m, d + sizeof(struct rdmany_wire_bhdr), sizeof(m));
 	if (!(m.features & RDMANY_WIRE_F_LANES) || RDMANY_WIRE_LW_VERSION(m.lanes) != 1) {
 		if (z->peer_aware && z->verbose)
@@ -560,11 +657,12 @@ static void lstripe_take_word(struct lstripe *z, const uint8_t *d)
 			char a[24];
 
 			z->said_plain = 1;
-			fprintf(stderr, "rdmany: stripe %s: %s held toward this peer, one used: its hello carries no lane word (an "
-				"older build, or a plain link at one lane): everything goes on the first, the others are only "
+			fprintf(stderr, "rdmany: stripe %s: %s held toward this peer, one used: its hello carries no lane word (a "
+				"plain link at one lane): everything goes on the first, the others are only "
 				"listened on\n", z->l.spec, lstripe_lanes(a, sizeof(a), z->n));
 		}
 		z->peer_aware = 0;
+		z->gone_valid = 0;              /* heard again, at one lane */
 		lstripe_sets(z);
 		return;
 	}
@@ -609,14 +707,36 @@ static void lstripe_take_word(struct lstripe *z, const uint8_t *d)
 		fprintf(stderr, "rdmany: stripe %s: the peer holds lanes 0x%02x of %u%s and has heard this end on 0x%02x\n",
 			z->l.spec, pheld, pcount, m.features & RDMANY_WIRE_F_RINGS_ADD ? ", its rings add," : "", ours ? pheard : 0);
 	z->peer_aware = 1;
+	z->gone_valid = 0;
 	z->m_peer_held |= held;
 	z->m_peer_heard |= heard;
+	z->hello_owed &= ~z->m_peer_heard;
 	lstripe_sets(z);
 	if (z->m_dup & ~was_dup) {
 		/* lanes the peer holds that this end had not sent on: probe them now */
-		z->probe_gap = LSTRIPE_PROBE_FIRST_NS;
+		z->probe_gap = z->probe_first;
 		z->probe_due = 0;
 	}
+}
+
+static void lstripe_peer_reset(struct lstripe *z);
+
+/* The backend's peer has departed (link.h, peer_departed): its goodbye, or taken for lost. Nothing is known of it
+ * any more: no probes, no reports, hellos on lane 0 alone, until its hello (or its next process's) is heard. */
+static void lstripe_peer_departed(struct rdmany_link_end *l)
+{
+	struct lstripe *z = (struct lstripe *)l;
+
+	if (z->peer_aware && z->verbose)
+		fprintf(stderr, "rdmany: stripe %s: the peer has departed: nothing of this driver's own goes toward it until it "
+			"is heard again\n", z->l.spec);
+	if (z->peer_aware) {
+		z->gone_valid = 1;
+		z->gone_dup = z->m_dup;
+		z->gone_heard = z->m_peer_heard;
+		z->gone_nd = z->nd;
+	}
+	lstripe_peer_reset(z);
 }
 
 /* The peer of a new session: nothing known of its lanes but lane 0. */
@@ -627,10 +747,30 @@ static void lstripe_peer_reset(struct lstripe *z)
 	z->m_peer_heard = 1;
 	z->ack_known = 0;
 	z->probe_said = 0;
+	z->hello_owed = 0;
 	memset(z->probes, 0, sizeof(z->probes));
 	memset(z->probe_since, 0, sizeof(z->probe_since));
+	memset(z->wait_since, 0, sizeof(z->wait_since));
+	z->wedge_said = 0;
+	z->unheard_said = 0;
 	z->report_owed = 0;
+	z->peer_area = 0;
 	lstripe_sets(z);
+}
+
+/* Lane i answered -ENOLINK (link.h): it is given up without having ever carried a frame either way (on Linux, a lane
+ * whose previous owner's frames never left: tb_link_linux.c, tbx_rc_pending). A lane after the first is let go at the
+ * next receive poll (lstripe_compact), with one line, and the link goes on with the others, as when such a lane could not
+ * be opened at all; the home lane, lane 0, is the link's own: its error is the link's. 1 when the lane is let go. */
+static int lstripe_never_had(struct lstripe *z, unsigned i)
+{
+	if (!i)
+		return 0;
+	if (!(z->m_letgo & (1u << i)))
+		fprintf(stderr, "rdmany: stripe %s: lane %s never had its ring pair and is given up (its previous owner's frames "
+			"did not leave): the link goes on without it\n", z->l.spec, lstripe_name(z, i));
+	z->m_letgo |= 1u << i;
+	return 1;
 }
 
 /* Send a copy of this end's last hello, with the word of now, on lane i. 0, -EAGAIN, or the lane's error. */
@@ -651,14 +791,79 @@ static int lstripe_copy(struct lstripe *z, unsigned i)
 	return rc;
 }
 
-/* Called at each receive poll: the report owed, and the probes of the lanes the peer has not heard. */
+/* Whether nothing of this end waits on lane i (the lane's tx_state); 1 too where the lane cannot tell. A lane the peer
+ * has not heard this end on takes one frame at a time (lstripe_house, lstripe_tx_ctl). */
+static int lstripe_lane_clear(const struct lstripe *z, unsigned i)
+{
+	uint64_t left;
+	uint32_t pending;
+
+	if (!z->lops->tx_state || z->lops->tx_state(z->lane[i], &left, &pending))
+		return 1;
+	return pending == 0;
+}
+
+/* lstripe_lane_clear for a probe, at most once a second (lstripe_house), and while something waits there, how long it has
+ * stood: past wedge_ns (LSTRIPE_WEDGE_NS) with none of the lane's frames gone, while the peer's units kept coming on the
+ * other lanes, the ring pair takes nothing (one credit sync clears a ring that only waited for the peer's credits): one
+ * line per lane and session. The lane is one the peer holds and has not heard this end on, so nothing but this end's
+ * one probe or hello copy waits there. */
+static int lstripe_lane_watch(struct lstripe *z, unsigned i, uint64_t now)
+{
+	uint64_t left;
+	uint32_t pending;
+
+	if (!z->lops->tx_state || z->lops->tx_state(z->lane[i], &left, &pending))
+		return 1;
+	if (!pending) {
+		z->wait_since[i] = 0;
+		return 1;
+	}
+	if (!z->wait_since[i] || left != z->wait_left[i]) {
+		z->wait_since[i] = now;
+		z->wait_left[i] = left;
+		z->wait_units[i] = z->units_out;
+	} else if (!(z->wedge_said & (1u << i)) && now - z->wait_since[i] > z->wedge_ns && z->units_out != z->wait_units[i]) {
+		z->wedge_said |= 1u << i;
+		fprintf(stderr, "rdmany: stripe %s: lane %s: %u frame%s of this end %s stood on it for %llu ms, taken by nothing, "
+			"while the peer's frames keep coming on the other lanes and it has not heard this end on this one: the "
+			"ring pair takes nothing. Past one credit sync (about 13 s) this is not the peer's flow control: on an AMD "
+			"host router it is a wedged ring, which does not clear by itself (the kernel log of rdmany_tb names the "
+			"ring; its automatic reset, auto_reset=2, or root's recipe clears it: unbind the host interface from the "
+			"thunderbolt driver, reset its PCI function, bind it again). The link goes on with the other lanes\n",
+			z->l.spec, lstripe_name(z, i), pending, pending == 1 ? "" : "s", pending == 1 ? "has" : "have",
+			(unsigned long long)((now - z->wait_since[i]) / 1000000ull));
+	}
+	return 0;
+}
+
+/* Called at each receive poll: the report owed, and the probes of the lanes the peer has not heard. A probe goes on a
+ * lane only while nothing of this end waits there, as the backend's hellos toward a peer not known yet go one at a time
+ * (backend_link.c, tb_tx_clear): the next once the last has left. Such a lane carries no data, so what waits there is a
+ * probe or a hello its far end has not taken: a peer that holds the lane and died before hearing this end on it, or a
+ * ring pair that does not send. More copies behind it would tell the peer nothing the first will not, and frames left
+ * waiting toward a peer that departed are what wedges an AMD router. Before, a copy left at every turn of the schedule
+ * whatever waited (os-read-amd-cap saw 7 waiting on the second lane 2.5 s after its peer died; up to 16, the Linux
+ * link's slots for single frames). A lane whose far end takes nothing keeps its one copy, and is given up as before.
+ * A hello that lstripe_tx_ctl did not copy onto such a lane (one waited there) is owed to it: once the lane is clear, a copy
+ * of the last hello goes there at the next call, whatever the probes' schedule, so that the latest word and session
+ * follow the frame that waited. Nothing goes once the peer has departed (lstripe_peer_departed) until it is heard again.
+ */
 static void lstripe_house(struct lstripe *z)
 {
-	if (z->legacy || !z->peer_aware || !z->have_hello)
+	if (!z->peer_aware || !z->have_hello)
 		return;
 	if (z->report_owed && lstripe_copy(z, 0) == 0) {
 		z->report_owed = 0;
 		z->st_reports++;
+	}
+	uint32_t owed = z->hello_owed & z->m_dup & ~z->m_peer_heard;
+	z->hello_owed = owed;
+	for (unsigned i = 1; owed && i < z->n; i++) {
+		if ((owed & (1u << i)) && lstripe_lane_clear(z, i) && lstripe_copy(z, i) == 0) {
+			z->hello_owed &= ~(1u << i);
+			z->st_owed++;
+		}
 	}
 	uint32_t probe = z->m_dup & ~z->m_peer_heard & ~z->probe_said;
 	if (!probe || (++z->house_polls & 15))
@@ -667,7 +872,8 @@ static void lstripe_house(struct lstripe *z)
 	if (now < z->probe_due)
 		return;
 	if (!z->probe_gap)
-		z->probe_gap = LSTRIPE_PROBE_FIRST_NS;
+		z->probe_gap = z->probe_first;
+	int sent = 0, held = 0;
 	for (unsigned i = 1; i < z->n; i++) {
 		if (!(probe & (1u << i)))
 			continue;
@@ -681,13 +887,37 @@ static void lstripe_house(struct lstripe *z)
 				(unsigned long long)((now - z->probe_since[i]) / 1000000ull));
 			continue;
 		}
+		if (!lstripe_lane_watch(z, i, now)) {
+			z->st_probes_held[i]++;
+			held = 1;
+			continue;               /* its last copy has not left yet: one at a time */
+		}
 		if (lstripe_copy(z, i) == 0) {
 			z->probes[i]++;
 			z->st_probes[i]++;
+			sent = 1;
+			/* Each of these copies left the lane (one at a time: lstripe_lane_watch), and the peer, which holds the lane,
+			 * has said nothing of hearing this end there: no data of this end goes on it meanwhile. Said once per
+			 * lane and session, whatever the cause: a peer that heard and whose word saying so was lost (before
+			 * lstripe_fill sent its report again, often for the rest of the session; under stage R2 a damaged frame can
+			 * be that word), or one whose receive side of the lane takes frames and reads none. */
+			if (z->probes[i] == LSTRIPE_PROBE_SAY && !(z->unheard_said & (1u << i))) {
+				z->unheard_said |= 1u << i;
+				fprintf(stderr, "rdmany: stripe %s: lane %s: the peer holds it and has not said it heard this end "
+					"there after %u hellos in %llu ms that left the lane: until it does, this end's data goes on "
+					"the other lanes alone (%u of %u carry it)\n", z->l.spec, lstripe_name(z, i), z->probes[i],
+					(unsigned long long)((now - z->probe_since[i]) / 1000000ull), z->nd, z->n);
+			}
 		}
 	}
+	/* Held back and nothing sent: looked at again at the next pass, not a whole period later. A copy that waits a
+	 * moment behind another (the backend's hello, sent while the peer's end of the lane was not listening yet) must not
+	 * put the lane's first probe off by 20 ms: a peer that exchanged its messages and left in that time would find it
+	 * sent just before its goodbye, and leave it in the link. */
+	if (held && !sent)
+		return;
 	z->probe_due = now + z->probe_gap;
-	z->probe_gap = z->probe_gap * 2 > LSTRIPE_PROBE_LAST_NS ? LSTRIPE_PROBE_LAST_NS : z->probe_gap * 2;
+	z->probe_gap = z->probe_gap * 2 > z->probe_last ? z->probe_last : z->probe_gap * 2;
 }
 
 /* The fseq after the unit whose header is h. */
@@ -751,12 +981,23 @@ static uint8_t *lstripe_tx_get(struct rdmany_link_end *l, size_t *cap)
 	} else {
 		start = z->tx_next;
 	}
-	for (unsigned k = 0; k < z->nd; k++) {
+	if (z->want_min > want)
+		want = z->want_min;             /* a unit sent again (stage R2): it cannot be cut, and goes on the home lane */
+	for (unsigned k = 0; k < (z->want_min ? 1u : z->nd); k++) {
 		unsigned i = z->data[(start + k) % z->nd];
+		if (z->want_min)
+			i = z->data[0];
+		if (z->want_min && z->lops->tx_want)
+			z->lops->tx_want(z->lane[i], z->want_min);
 		uint8_t *b = z->lops->tx_get(z->lane[i], &c);
 		if (!b)
 			continue;
+		if (c < z->want_min) {
+			z->lops->tx_put(z->lane[i], b, 0);
+			continue;
+		}
 		z->tx_cur = (int)i;
+		z->want_min = 0;
 		*cap = c < want ? c : want;
 		return b;
 	}
@@ -825,13 +1066,30 @@ static int lstripe_tx_ctl(struct rdmany_link_end *l, const void *data, size_t le
 	if (z->tx_raw_left)
 		return -EAGAIN;                         /* the receiver takes what comes now on that lane for raw data */
 	int hello = len <= RDMANY_LINK_FRAME && lstripe_is_hello(data, (uint32_t)len, &h);
+	if (z->want_min && !hello) {
+		/* a unit of one frame sent again (stage R2: tx_want): on the home lane, behind what went there before
+		 * (lstripe_rx_rewind at the peer) */
+		int rc = z->lops->tx_ctl(z->lane[z->data[0]], data, len);
+		if (rc == 0) {
+			z->want_min = 0;
+			z->st_tx_units[z->data[0]]++;
+			z->st_tx_frames[z->data[0]]++;
+			if (len >= sizeof(h)) {
+				memcpy(&h, data, sizeof(h));
+				if (h.magic == RDMANY_WIRE_MAGIC && !(h.flags & TBW_F_NOSEQ))
+					lstripe_note_sent(z, &h);
+			}
+		}
+		return rc;
+	}
 	if (hello || (len <= RDMANY_LINK_FRAME && z->l.keep_frame_us && len <= RDMANY_WIRE_HELLO_LEN)) {
 		/* a hello on lane 0 and on every lane the peer holds: whichever of those lanes the peer listens on,
 		 * it learns this end and its sequence. And every single frame on those lanes when the lanes doze
 		 * without frames (keep_frame_us): the backend's frame per period then reaches each ring. The
 		 * receiver hands out the first copy and drops the others as behind the sequence */
 		const void *out = data;
-		if (hello && !z->legacy) {
+		if (hello) {
+			z->r2_mine = (lstripe_features(data) & RDMANY_WIRE_F_RESEND) != 0;
 			lstripe_stamp(z, buf, data);
 			out = buf;
 		}
@@ -839,12 +1097,21 @@ static int lstripe_tx_ctl(struct rdmany_link_end *l, const void *data, size_t le
 		for (unsigned i = 0; i < z->n; i++) {
 			if (!(z->m_dup & (1u << i)))
 				continue;
+			if (i && !(z->m_peer_heard & (1u << i)) && !lstripe_lane_clear(z, i)) {
+				/* a lane the peer has not heard this end on, where a frame of this end still waits: one at a
+				 * time (lstripe_house). A hello skipped there is owed: its last copy follows once the lane is clear */
+				if (hello) {
+					z->hello_owed |= 1u << i;
+					z->st_skipped++;
+				}
+				continue;
+			}
 			int rc = z->lops->tx_ctl(z->lane[i], out, len);
 			if (rc == 0) {
 				sent++;
 				sent0 |= i == 0;
 				z->st_tx_frames[i]++;
-			} else if (rc != -EAGAIN) {
+			} else if (rc != -EAGAIN && !(rc == -ENOLINK && lstripe_never_had(z, i))) {
 				return rc;
 			}
 		}
@@ -852,17 +1119,15 @@ static int lstripe_tx_ctl(struct rdmany_link_end *l, const void *data, size_t le
 			return -EAGAIN;
 		if (hello) {
 			lstripe_note_sent(z, &h);
-			if (!z->legacy) {
-				memcpy(z->hello, data, RDMANY_WIRE_HELLO_LEN);   /* the hello that left, kept for the copies */
-				z->have_hello = 1;
-				z->my_stag = h.stag;
-				if (sent0)
-					z->report_owed = 0;     /* it carried the word of now on lane 0 */
-			}
+			memcpy(z->hello, data, RDMANY_WIRE_HELLO_LEN);   /* the hello that left, kept for the copies */
+			z->have_hello = 1;
+			z->my_stag = h.stag;
+			if (sent0)
+				z->report_owed = 0;             /* it carried the word of now on lane 0 */
 		} else if (len >= sizeof(h)) {
 			memcpy(&h, data, sizeof(h));
-			if (h.magic == RDMANY_WIRE_MAGIC)
-				lstripe_note_sent(z, &h);
+			if (h.magic == RDMANY_WIRE_MAGIC && !(h.flags & TBW_F_NOSEQ))
+				lstripe_note_sent(z, &h);   /* (a frame outside the sequence counts nothing) */
 		}
 		return 0;
 	}
@@ -872,7 +1137,7 @@ static int lstripe_tx_ctl(struct rdmany_link_end *l, const void *data, size_t le
 	for (unsigned k = 0; k < z->nd; k++) {
 		unsigned i = z->data[(start + k) % z->nd];
 		int rc = z->lops->tx_ctl(z->lane[i], data, len);
-		if (rc == -EAGAIN)
+		if (rc == -EAGAIN || (rc == -ENOLINK && lstripe_never_had(z, i)))
 			continue;
 		if (rc == 0) {
 			z->st_tx_units[i]++;
@@ -880,7 +1145,7 @@ static int lstripe_tx_ctl(struct rdmany_link_end *l, const void *data, size_t le
 			z->ctl_next = ((start + k) % z->nd + 1) % z->nd;
 			if (len >= sizeof(h)) {
 				memcpy(&h, data, sizeof(h));
-				if (h.magic == RDMANY_WIRE_MAGIC)
+				if (h.magic == RDMANY_WIRE_MAGIC && !(h.flags & TBW_F_NOSEQ))
 					lstripe_note_sent(z, &h);
 			}
 		}
@@ -939,8 +1204,13 @@ static void lstripe_sync(struct lstripe *z, unsigned i)
 	z->st_resync++;
 	if (other)
 		lstripe_peer_reset(z);
-	if (z->head[i].kind == TBK_HELLO && z->head[i].len == RDMANY_WIRE_HELLO_LEN)
+	if (z->head[i].kind == TBK_HELLO && z->head[i].len == RDMANY_WIRE_HELLO_LEN) {
 		lstripe_take_word(z, z->head[i].data);
+		/* the hello that starts the sequence says whether the peer runs stage R2 as well as its copies do: it
+		 * may be the only one this driver sees (its copies on the other lanes waited there, and are dropped
+		 * below), and without it a lost unit was waited for until the link was given up (the Macs, one lane) */
+		z->r2_peer = (lstripe_features(z->head[i].data) & RDMANY_WIRE_F_RESEND) != 0;
+	}
 	/* what waits on the other lanes was sent before this hello */
 	for (unsigned k = 0; k < z->n; k++) {
 		if (k == i || !z->head[k].have)
@@ -962,7 +1232,7 @@ static int lstripe_lane_rx(struct lstripe *z, unsigned i, const uint8_t **d, uin
 		*len = s->len[s->first];
 		s->first = (s->first + 1) % s->cap;
 		s->n--;
-		return 1;
+		return *len ? 1 : -EBADMSG;
 	}
 	return z->lops->rx_next(z->lane[i], d, len);
 }
@@ -1008,16 +1278,67 @@ static int lstripe_ahead(struct lstripe *z, unsigned i)
 		uint32_t len;
 		int rc = z->lops->rx_next(z->lane[i], &d, &len);
 
-		if (rc <= 0)
+		if (rc == -EBADMSG)
+			len = 0;                /* a damaged frame keeps its place in the lane's order (stage R2) */
+		else if (rc <= 0)
 			return rc;
 		uint32_t at = (s->first + s->n) % s->cap;
-		memcpy(s->buf + (size_t)at * RDMANY_LINK_FRAME, d, len);
+		if (len)
+			memcpy(s->buf + (size_t)at * RDMANY_LINK_FRAME, d, len);
 		s->len[at] = len;
 		s->n++;
 		z->st_ahead++;
 	}
 	return 0;
 }
+
+#ifdef RDMANY_TESTING
+/* Tests (RDMANY_TEST_TBS_REPORT_R1=1, the suite's build only): a hello on a later lane already heard asks for the report
+ * again under stage R1 as well, the earlier rule; the suite's scenario of the peer's closing hello
+ * (stripe-closing-hello-r1) must fail with it */
+static int lstripe_test_report_r1(void)
+{
+	static int v = -1;
+	int x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+
+	if (x < 0) {
+		const char *e = getenv("RDMANY_TEST_TBS_REPORT_R1");
+
+		x = e && *e && atoi(e) ? 1 : 0;
+		__atomic_store_n(&v, x, __ATOMIC_RELAXED);
+	}
+	return x;
+}
+
+/* Tests (RDMANY_TEST_TBS_NO_REPORT_AGAIN=1, the suite's build only): a probe on a later lane already heard asks for no
+ * report again (lstripe_fill), as before; the suite's scenario of a lost report (stripe-report-lost) must fail with it */
+static int lstripe_test_no_report_again(void)
+{
+	static int v = -1;
+	int x = __atomic_load_n(&v, __ATOMIC_RELAXED);
+
+	if (x < 0) {
+		const char *e = getenv("RDMANY_TEST_TBS_NO_REPORT_AGAIN");
+
+		x = e && *e && atoi(e) ? 1 : 0;
+		__atomic_store_n(&v, x, __ATOMIC_RELAXED);
+	}
+	return x;
+}
+
+/* Tests (RDMANY_TEST_TBS_ONE_HELLO=1, the suite's build only): the peer's hellos after the one the sequence starts
+ * with tell this driver nothing of stage R2, as when they are not seen (the Macs: one lane, the hello's other copy
+ * dropped at the sync, the peer established at once) */
+static int lstripe_test_one_hello(void)
+{
+	static int v = -1;
+	if (v < 0) {
+		const char *e = getenv("RDMANY_TEST_TBS_ONE_HELLO");
+		v = e && *e && atoi(e) != 0;
+	}
+	return v;
+}
+#endif
 
 /* Make lane i show the first frame of its next unit that may still count. 1: head[i] is set; 0: nothing now; <0. */
 static int lstripe_fill(struct lstripe *z, unsigned i)
@@ -1028,6 +1349,21 @@ static int lstripe_fill(struct lstripe *z, unsigned i)
 		struct rdmany_wire_bhdr h;
 		int rc = lstripe_lane_rx(z, i, &d, &len);
 
+		if (rc == -EBADMSG) {
+			/* a damaged frame on this lane (stage R2): in the rest of a unit dropped, one more of it; where a
+			 * unit begins, its place in the order cannot be known: the backend learns of it now (it asks the
+			 * peer to send again from what it lacks), and the lane's next frames that begin no unit pass as
+			 * strays */
+			z->st_damaged++;
+			if (z->skip[i]) {
+				lstripe_next(&z->skip_burst[i], &z->skip_raw[i]);
+				z->skip[i]--;
+				continue;
+			}
+			return rc;
+		}
+		if (rc == -ENOLINK && lstripe_never_had(z, i))
+			return 0;
 		if (rc <= 0)
 			return rc;
 		z->st_rx_frames[i]++;
@@ -1056,15 +1392,106 @@ static int lstripe_fill(struct lstripe *z, unsigned i)
 				continue;
 			}
 		} else {
+			/*
+			 * The peer's hello again on a later lane where this end has heard it already: a probe (lstripe_house), so
+			 * the peer has not learned that this end heard it there. The report that said so is one copy of this
+			 * end's hello on lane 0, and can be lost (a damaged frame where a unit begins, stage R2); then only the
+			 * backend's next hello carried this end's word again (every 20 ms until the peer answers, then at a new
+			 * session, a change of its receive area or its close), and until then the peer probed on and kept the
+			 * lane out of its data: often the whole session. The report goes again (report_owed: lstripe_house, at the
+			 * next poll). A copy of the backend's own hello on that lane asks one too: one more frame on lane 0, at
+			 * a hello.
+			 *
+			 * Only under stage R2 at both ends. Under stage R1 a frame that comes damaged gives an established link
+			 * up (backend_link.c, tb_rx_n), and before that the two backends' hellos go on, each carrying this end's
+			 * word, until both know each other: a lost report is made good without sending it again. A report sent
+			 * again under R1 would only answer a copy of the peer's hello, its closing one among them, after which
+			 * nothing holds the peer (no drain at its close, tb_close): it would be a frame of this end left with
+			 * its controller after the peer released its lane, on an end that may not send first (an AMD host
+			 * router) what the quiet rule exists to avoid. Under stage R2 the peer's close waits until this end has
+			 * acknowledged what it sent, the closing hello included.
+			 */
+			int hello = h.kind == TBK_HELLO && len == RDMANY_WIRE_HELLO_LEN, closing = 0;
+			if (hello) {
+				struct rdmany_wire_hello m;
+
+				memcpy(&m, d + sizeof(struct rdmany_wire_bhdr), sizeof(m));
+				closing = !m.area_log2 && z->peer_area;
+				if (m.area_log2)
+					z->peer_area = 1;
+			}
+			if (i && z->joined[i] && hello) {
+				int r2 = z->r2_mine & z->r2_peer;
+#ifdef RDMANY_TESTING
+				r2 |= lstripe_test_report_r1();
+				if (lstripe_test_no_report_again())
+					r2 = 0;
+#endif
+				z->st_closing += closing;
+				if (r2) {
+					z->st_closing_reports += closing && !z->report_owed;
+					z->report_owed = 1;
+				}
+			}
 			lstripe_heard(z, i, &h);
-			if (h.kind == TBK_HELLO && len == RDMANY_WIRE_HELLO_LEN)
+			if (h.kind == TBK_HELLO && len == RDMANY_WIRE_HELLO_LEN) {
 				lstripe_take_word(z, d);    /* a copy behind the sequence is read before it is dropped */
+#ifdef RDMANY_TESTING
+				if (!lstripe_test_one_hello())
+#endif
+				z->r2_peer = (lstripe_features(d) & RDMANY_WIRE_F_RESEND) != 0;
+			}
+			if ((h.flags & TBW_F_NOSEQ) && frames == 1) {
+				/* a frame outside the sequence (stage R2): handed out at once, whatever the order */
+				z->head[i] = (struct lstripe_head){ d, len, h.fseq, h.stag, frames, h.kind, 1, 1 };
+				return 1;
+			}
+			if ((int32_t)(h.fseq - z->expect) < 0 && (h.flags & TBW_F_SUM)) {
+				/* a unit sent again and taken before (stage R2): the backend is told, so that it says
+				 * again how far it is (its acknowledgement may have been lost, and the peer would send
+				 * this again and again); hello copies, which carry no check, are dropped below */
+				z->head[i] = (struct lstripe_head){ d, len, h.fseq, h.stag, frames, h.kind, 1, 2 };
+				return 1;
+			}
+			if (z->rewinding && h.fseq != z->expect) {
+				/* in flight before what is sent again (lstripe_rx_rewind) */
+				lstripe_drop(z, i, d, len, frames, &z->st_rewound);
+				continue;
+			}
 			if ((int32_t)(h.fseq - z->expect) < 0) {
 				lstripe_drop(z, i, d, len, frames, &z->st_stale);   /* behind the sequence: a hello's other copy */
 				continue;
 			}
 		}
-		z->head[i] = (struct lstripe_head){ d, len, h.fseq, h.stag, frames, h.kind, 1 };
+		z->head[i] = (struct lstripe_head){ d, len, h.fseq, h.stag, frames, h.kind, 1, 0 };
+		return 1;
+	}
+	return 0;
+}
+
+/* A frame outside the sequence, or a unit behind it (lstripe_head, noseq), waits at the head of a lane: handed out now.
+ * 1, or 0: none. */
+static int lstripe_noseq_out(struct lstripe *z, const uint8_t **data, uint32_t *len)
+{
+	for (unsigned i = 0; i < z->n; i++) {
+		struct lstripe_head *hd = &z->head[i];
+		if (!hd->have || !hd->noseq)
+			continue;
+		if (hd->noseq == 2) {
+			/* a unit behind the sequence: its later frames follow on its lane; expect stays */
+			z->rx_cur = i;
+			z->rx_left = hd->frames - 1;
+			z->unit_wait = 0;
+			lstripe_rest(hd->data, hd->len, &z->rx_burst, &z->rx_raw);
+			z->st_behind++;
+		}
+		hd->have = 0;
+		hd->noseq = 0;
+		*data = hd->data;
+		*len = hd->len;
+		z->st_rx_units[i]++;
+		z->last_unit[i] = ++z->units_out;       /* an active lane (RDMANY_LANES_POLL), as an acknowledgement in the
+							 * sequence makes it under stage R1 */
 		return 1;
 	}
 	return 0;
@@ -1080,9 +1507,11 @@ static uint32_t lstripe_remap(uint32_t m, const int *map, unsigned n)
 	return r;
 }
 
-/* The lanes decided against (lstripe_decide) are closed and the others take their places, in order. Done at the head of
- * a receive poll, where no caller holds a lane's index; the lanes closed have carried nothing, so nothing of theirs
- * is in the state carried over. */
+/* The lanes let go leave the stripe and the others take their places, in order. Done at the head of a receive poll,
+ * where no caller holds a lane's index; the lanes let go have carried nothing, so nothing of theirs is in the state
+ * carried over. Those decided against (lstripe_decide) are left open, idle, and closed with the link (lstripe_close): this poll
+ * holds the backend's lock on the message path, and a close may take tens of milliseconds. A lane given up
+ * (lstripe_never_had) is closed here. */
 static void lstripe_compact(struct lstripe *z)
 {
 	int map[LSTRIPE_MAX_LANES];
@@ -1090,9 +1519,20 @@ static void lstripe_compact(struct lstripe *z)
 
 	for (unsigned i = 0; i < n; i++) {
 		if (z->m_letgo & (1u << i)) {
-			if (z->verbose)
+			int park = (z->m_park & (1u << i)) != 0;
+
+			if (z->verbose && park)
+				fprintf(stderr, "rdmany: stripe %s: lane %s let go: it carries nothing toward this peer (the line "
+					"above says why: the two ends' rings do not add, or the peer does not hold it), and it is held "
+					"open and idle until the link closes, so a list of this process's lanes still shows it. Closed "
+					"here, in a receive poll under the backend's lock, it would stop the link for as long as a "
+					"lane's close takes: about 85 ms on a Mac\n", z->l.spec, lstripe_name(z, i));
+			else if (z->verbose)
 				fprintf(stderr, "rdmany: stripe %s: lane %s let go\n", z->l.spec, lstripe_name(z, i));
-			z->lops->close(z->lane[i]);
+			if (park)
+				z->parked[z->nparked++] = z->lane[i];
+			else
+				z->lops->close(z->lane[i]);
 			z->lane[i] = NULL;
 			if (z->store[i]) {
 				/* never made for a lane that carried nothing; freed all the same */
@@ -1117,6 +1557,9 @@ static void lstripe_compact(struct lstripe *z)
 			z->joined[k] = z->joined[i];
 			z->probes[k] = z->probes[i];
 			z->probe_since[k] = z->probe_since[i];
+			z->wait_since[k] = z->wait_since[i];
+			z->wait_left[k] = z->wait_left[i];
+			z->wait_units[k] = z->wait_units[i];
 			z->last_unit[k] = z->last_unit[i];
 			z->store[k] = z->store[i];
 			z->st_tx_units[k] = z->st_tx_units[i];
@@ -1124,6 +1567,7 @@ static void lstripe_compact(struct lstripe *z)
 			z->st_rx_units[k] = z->st_rx_units[i];
 			z->st_rx_frames[k] = z->st_rx_frames[i];
 			z->st_probes[k] = z->st_probes[i];
+			z->st_probes_held[k] = z->st_probes_held[i];
 		}
 		k++;
 	}
@@ -1134,20 +1578,28 @@ static void lstripe_compact(struct lstripe *z)
 		z->joined[i] = 0;
 		z->probes[i] = 0;
 		z->probe_since[i] = 0;
+		z->wait_since[i] = 0;
 		z->last_unit[i] = 0;
 		z->store[i] = NULL;             /* moved to its lane's new place, or freed above */
 		z->st_tx_units[i] = z->st_tx_frames[i] = z->st_rx_units[i] = z->st_rx_frames[i] = z->st_probes[i] = 0;
+		z->st_probes_held[i] = 0;
 	}
 	z->m_offer = lstripe_remap(z->m_offer, map, n);
 	z->m_peer_held = lstripe_remap(z->m_peer_held, map, n);
 	z->m_peer_heard = lstripe_remap(z->m_peer_heard, map, n);
+	z->gone_dup = lstripe_remap(z->gone_dup, map, n);
+	z->gone_heard = lstripe_remap(z->gone_heard, map, n);
 	z->m_bad = lstripe_remap(z->m_bad, map, n);
 	z->probe_said = lstripe_remap(z->probe_said, map, n);
+	z->hello_owed = lstripe_remap(z->hello_owed, map, n);
+	z->wedge_said = lstripe_remap(z->wedge_said, map, n);
+	z->unheard_said = lstripe_remap(z->unheard_said, map, n);
 	z->rx_cur = map[z->rx_cur] >= 0 ? (unsigned)map[z->rx_cur] : 0;
 	if (z->tx_cur >= 0)
 		z->tx_cur = map[z->tx_cur];
 	z->tx_pin = map[z->tx_pin] >= 0 ? (unsigned)map[z->tx_pin] : 0;
 	z->m_letgo = 0;
+	z->m_park = 0;
 	z->n = k;
 	lstripe_sets(z);
 }
@@ -1164,15 +1616,41 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 		/* inside a unit: its lane only */
 		struct rdmany_wire_bhdr h;
 		int rc = lstripe_lane_rx(z, z->rx_cur, data, len);
+		if (rc == -EBADMSG) {
+			/* one frame of the unit came damaged (stage R2): its place is taken, the backend is told */
+			z->st_damaged++;
+			z->rx_left--;
+			z->unit_wait = 0;
+			lstripe_next(&z->rx_burst, &z->rx_raw);
+			return rc;
+		}
+		if (rc == 0 && (z->r2_mine & z->r2_peer)) {
+			/* Stage R2: the rest of the unit does not come on its lane (a frame of it was lost on the way, and
+			 * nothing follows to show it). While this driver waits here it reads no other lane, where what is
+			 * sent again and the peer's requests come: after LSTRIPE_R2_GAP_NS the missing frames are given to the
+			 * backend as damaged ones, one per call, and it finishes the unit as lost and asks for it. A frame
+			 * of it that comes later passes as a stray. */
+			uint64_t now = lstripe_now();
+			if (!z->unit_wait) {
+				z->unit_wait = now;
+			} else if (now - z->unit_wait > LSTRIPE_R2_GAP_NS) {
+				z->st_cut++;
+				z->rx_left--;
+				lstripe_next(&z->rx_burst, &z->rx_raw);
+				return -EBADMSG;
+			}
+			return 0;
+		}
 		if (rc <= 0)
 			return rc;
+		z->unit_wait = 0;
 		z->st_rx_frames[z->rx_cur]++;
 		if (*len != lstripe_next(&z->rx_burst, &z->rx_raw) && lstripe_is_hello(*data, *len, &h) && h.stag != z->stag) {
 			/* the peer died inside the unit and another process took its place: the hello starts over.
 			 * The backend gets it in place of the frame it waits for and judges (a plain link shows it
 			 * the same thing) */
 			z->rx_left = 0;
-			z->head[z->rx_cur] = (struct lstripe_head){ *data, *len, h.fseq, h.stag, 1, h.kind, 1 };
+			z->head[z->rx_cur] = (struct lstripe_head){ *data, *len, h.fseq, h.stag, 1, h.kind, 1, 0 };
 			z->joined[z->rx_cur] = 1;
 			lstripe_sync(z, z->rx_cur);
 			z->head[z->rx_cur].have = 0;
@@ -1193,6 +1671,8 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 			if (!rc && z->poll_every)
 				polled = (int)i;        /* nothing there now: not polled a second time below */
 		}
+		if (hd->have && hd->noseq)
+			return lstripe_noseq_out(z, data, len);
 		if (hd->have && hd->stag == z->stag && hd->fseq == z->expect) {
 			pick = (int)i;
 			goto take;
@@ -1212,7 +1692,7 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 	}
 	for (unsigned i = 0; i < z->n; i++) {
 		struct lstripe_head *hd = &z->head[i];
-		if (hd->have && z->synced && hd->stag == z->stag && (int32_t)(hd->fseq - z->expect) < 0) {
+		if (hd->have && z->synced && !hd->noseq && hd->stag == z->stag && (int32_t)(hd->fseq - z->expect) < 0) {
 			/* it waited here while its other copy was handed out from another lane (a hello) */
 			hd->have = 0;
 			lstripe_drop(z, i, hd->data, hd->len, hd->frames, &z->st_stale);
@@ -1227,6 +1707,8 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 		if (rc < 0)
 			return rc;
 	}
+	if (lstripe_noseq_out(z, data, len))
+		return 1;
 	for (unsigned i = 0; i < z->n && pick < 0; i++) {
 		struct lstripe_head *hd = &z->head[i];
 		if (!hd->have)
@@ -1252,11 +1734,36 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 		/* a unit came before an earlier one on another lane: usual for the time a frame takes */
 		if (!z->gap_polls++)
 			z->st_early++;
-		if (!(z->gap_polls & 63)) {
+		if (!(z->gap_polls & 63) || z->r2_mine & z->r2_peer) {
 			uint64_t now = lstripe_now();
 			if (!z->gap_since) {
 				z->gap_since = now;
 				z->st_waits++;
+			} else if ((z->r2_mine & z->r2_peer) && !z->gap_said && early >= 0 &&
+				   (z->n == 1 || now - z->gap_since > LSTRIPE_R2_GAP_NS)) {
+				/* Stage R2 between the two ends: the unit is lost, not late (at once on a single lane: a later
+				 * unit on the only lane shows it). The backend learns of it as of a damaged frame where a unit
+				 * begins: it asks for it again, and rewinds this driver. The units held out of turn are dropped
+				 * here already, as the rewind would (go-back-N sends them again): a backend that already waits
+				 * for a resend asks again but does not rewind, and a unit held at a lane's head hides what
+				 * comes behind it there, the unit sent again among it (the Macs: one lane, the link given up
+				 * after 2 s) */
+				z->gap_said = 1;
+				z->st_gaps++;
+				z->rewinding = 1;
+				for (unsigned k = 0; k < z->n; k++) {
+					struct lstripe_head *hk = &z->head[k];
+					if (hk->have && !hk->noseq && hk->stag == z->stag && hk->fseq != z->expect) {
+						hk->have = 0;
+						lstripe_drop(z, k, hk->data, hk->len, hk->frames, &z->st_rewound);
+					}
+				}
+				return -EBADMSG;
+			} else if ((z->r2_mine & z->r2_peer) && z->gap_said && now - z->gap_since > z->gap_ns) {
+				/* Stage R2: still nothing of it after the backend was told. The backend's retries decide
+				 * when the link is given up, not this driver: it is told again */
+				z->gap_said = 0;
+				z->gap_since = now;
 			} else if (early_hello >= 0 && now - z->gap_since > LSTRIPE_HELLO_GAP_NS) {
 				pick = early_hello;     /* hellos may be lost while the ends meet: the backend judges the jump */
 				lstripe_sync(z, (unsigned)pick);
@@ -1281,15 +1788,36 @@ static int lstripe_rx_next(struct rdmany_link_end *l, const uint8_t **data, uint
 					return rc;
 			}
 		}
+		if (z->verbose) {
+			/* debugging: what the lanes hold when nothing has been handed out for a while */
+			uint64_t now = lstripe_now();
+			if (!z->dbg_idle_since)
+				z->dbg_idle_since = now;
+			else if (now - z->dbg_idle_since > 1000000000ull) {
+				z->dbg_idle_since = now;
+				fprintf(stderr, "rdmany: stripe %s: nothing handed out for 1 s: expect %u, rewinding %d, gap %llu ms",
+					z->l.spec, z->expect, z->rewinding,
+					z->gap_since ? (unsigned long long)((now - z->gap_since) / 1000000ull) : 0ull);
+				for (unsigned k = 0; k < z->n; k++)
+					fprintf(stderr, "; lane %u: head %s fseq %u frames %u, skip %u", k, z->head[k].have ? "held" : "none",
+						z->head[k].fseq, z->head[k].frames, z->skip[k]);
+				fputc('\n', stderr);
+			}
+		}
 		return 0;
 	}
+	z->dbg_idle_since = 0;
 take:;
 	struct lstripe_head *hd = &z->head[pick];
 	hd->have = 0;
+	if (pick == 0)
+		z->rewinding = 0;               /* the home lane is in turn again */
+	z->gap_said = 0;
 	*data = hd->data;
 	*len = hd->len;
 	z->rx_cur = (unsigned)pick;
 	z->rx_left = hd->frames - 1;
+	z->unit_wait = 0;
 	lstripe_rest(hd->data, hd->len, &z->rx_burst, &z->rx_raw);
 	z->expect = hd->fseq + hd->frames;
 	z->gap_polls = 0;
@@ -1297,6 +1825,50 @@ take:;
 	z->st_rx_units[pick]++;
 	z->last_unit[pick] = ++z->units_out;
 	return 1;
+}
+
+/* Stage R2 (link.h, rx_rewind): the backend gave up what came after the unit that begins at frame fseq and waits
+ * for the peer to send again from there. That unit is the next one again; the rest of a unit being handed out is
+ * dropped on its lane, and units behind it waiting at the lanes' heads are dropped at the next look. */
+static void lstripe_rx_rewind(struct rdmany_link_end *l, uint32_t fseq)
+{
+	struct lstripe *z = (struct lstripe *)l;
+
+	if (!z->synced)
+		return;
+	if (z->rx_left) {
+		unsigned i = z->rx_cur;
+		z->skip[i] = z->rx_left;
+		z->skip_burst[i] = z->rx_burst;
+		z->skip_raw[i] = z->rx_raw;
+		z->rx_left = 0;
+	}
+	z->expect = fseq;
+	z->gap_polls = 0;
+	z->gap_since = 0;
+	z->st_rewinds++;
+	/* What is sent again comes on the home lane, in order, behind what was in flight there. Until a unit is taken
+	 * from that lane again, a unit that reaches any lane's head out of turn is dropped (go-back-N sends it again),
+	 * so that it hides neither the unit sent again behind it on the home lane nor, on another lane, the frames
+	 * outside the sequence behind it (the peer's requests to send again: each end's could wait behind the other
+	 * end's early unit). */
+	z->rewinding = 1;
+	for (unsigned k = 0; k < z->n; k++) {
+		struct lstripe_head *hd = &z->head[k];
+		if (hd->have && !hd->noseq && hd->fseq != fseq) {
+			hd->have = 0;
+			lstripe_drop(z, k, hd->data, hd->len, hd->frames, &z->st_rewound);
+		}
+	}
+}
+
+/* Stage R2 (link.h, tx_want): the next space must hold `bytes`, a unit sent again, whatever this driver's own sizes
+ * (a planned store's shares). */
+static void lstripe_tx_want(struct rdmany_link_end *l, size_t bytes)
+{
+	struct lstripe *z = (struct lstripe *)l;
+
+	z->want_min = bytes;
 }
 
 static int lstripe_peer_gone(struct rdmany_link_end *l)
@@ -1328,6 +1900,8 @@ static int lstripe_tx_state(struct rdmany_link_end *l, uint64_t *left, uint32_t 
 			return -1;
 		sum_left += lf;
 		sum_pending += pd;
+		if (i && !(z->m_peer_heard & (1u << i)) && pd > z->st_unheard_max)
+			z->st_unheard_max = pd;         /* one at a time there (lstripe_house, lstripe_tx_ctl): at most 1 */
 	}
 	*left = sum_left;
 	*pending = sum_pending;
@@ -1352,24 +1926,43 @@ static void lstripe_close(struct rdmany_link_end *l)
 	struct lstripe *z = (struct lstripe *)l;
 
 	if (z->verbose || z->stats) {
+		/* a peer that departed and was not heard again: its lanes as they stood then, and said so */
+		int gone = !z->peer_aware && z->gone_valid;
+		uint32_t dup = gone ? z->gone_dup : z->m_dup, heard = gone ? z->gone_heard : z->m_peer_heard;
+
 		for (unsigned i = 0; i < z->n; i++)
 			fprintf(stderr, "rdmany: stripe %s: lane %s: sent units=%llu frames=%llu, received units=%llu frames=%llu, "
-				"probes=%llu, %s\n", z->l.spec, lstripe_name(z, i), (unsigned long long)z->st_tx_units[i],
-				(unsigned long long)z->st_tx_frames[i], (unsigned long long)z->st_rx_units[i],
-				(unsigned long long)z->st_rx_frames[i], (unsigned long long)z->st_probes[i],
-				z->legacy ? "legacy" : (z->m_bad & (1u << i)) ? "on a cable that is not the peer's" :
+				"probes=%llu (%llu looks found the one before still in the link), %s%s\n", z->l.spec, lstripe_name(z, i),
+				(unsigned long long)z->st_tx_units[i], (unsigned long long)z->st_tx_frames[i],
+				(unsigned long long)z->st_rx_units[i], (unsigned long long)z->st_rx_frames[i],
+				(unsigned long long)z->st_probes[i], (unsigned long long)z->st_probes_held[i],
+				(z->m_bad & (1u << i)) ? "on a cable that is not the peer's" :
 				!(z->m_offer & (1u << i)) ? "not offered to the peer" :
-				!(z->m_dup & (1u << i)) ? "not held by the peer" :
-				!(z->m_peer_heard & (1u << i)) ? "held by the peer, not heard by it" : "heard by the peer");
+				!(dup & (1u << i)) ? "not held by the peer" :
+				!(heard & (1u << i)) ? "held by the peer, not heard by it" : "heard by the peer",
+				gone ? "; the peer has departed since" : "");
 		fprintf(stderr, "rdmany: stripe %s: sequences started=%llu, frames behind the sequence dropped=%llu, strays dropped=%llu, "
 			"units that came early=%llu, of which waited long=%llu; units on the home lane=%llu, on the others=%llu; "
-			"reports=%llu; data lanes %u of %u%s; frames copied out ahead of their turn=%llu (at most %u a lane), "
+			"reports=%llu (the peer's closing hello on a later lane heard: %llu, reports it raised: %llu); hellos skipped on lanes not heard=%llu, owed copies sent=%llu, the most frames waiting on one "
+			"lane not heard=%u; data lanes %u of %u%s; frames copied out ahead of their turn=%llu (at most %u a lane), "
 			"polls of quiet lanes left out=%llu (one empty call in %u polls them); lanes let go=%llu\n", z->l.spec,
 			(unsigned long long)z->st_resync, (unsigned long long)z->st_stale, (unsigned long long)z->st_stray,
 			(unsigned long long)z->st_early, (unsigned long long)z->st_waits, (unsigned long long)z->st_home,
-			(unsigned long long)z->st_spread, (unsigned long long)z->st_reports, z->nd, z->n,
-			z->peer_aware || z->legacy ? "" : " (the peer said nothing of its lanes)", (unsigned long long)z->st_ahead,
+			(unsigned long long)z->st_spread, (unsigned long long)z->st_reports, (unsigned long long)z->st_closing,
+			(unsigned long long)z->st_closing_reports, (unsigned long long)z->st_skipped, (unsigned long long)z->st_owed,
+			z->st_unheard_max, gone ? (z->gone_nd < z->n ? z->gone_nd : z->n) : z->nd, z->n,
+			gone ? " (when the peer departed)" : z->peer_aware ? "" : " (the peer said nothing of its lanes)",
+			(unsigned long long)z->st_ahead,
 			z->ahead, (unsigned long long)z->st_quiet, z->poll_every ? z->poll_every : 1, (unsigned long long)z->st_letgo);
+		if (z->st_damaged || z->st_rewinds || z->st_gaps || z->st_cut || (z->r2_mine & z->r2_peer))
+			fprintf(stderr, "rdmany: stripe %s: stage R2 (%s): %llu frames came damaged on the lanes, %llu rewinds to a unit "
+				"sent again, %llu units out of turn dropped meanwhile, %llu units reported lost after %llu ms, %llu "
+				"units behind the sequence handed out, %llu frames of a unit that did not come given up\n", z->l.spec,
+				(z->r2_mine & z->r2_peer) ? "both ends" : z->r2_mine ? "this end only, as far as this driver knows" :
+				z->r2_peer ? "the peer only" : "neither end",
+				(unsigned long long)z->st_damaged, (unsigned long long)z->st_rewinds, (unsigned long long)z->st_rewound,
+				(unsigned long long)z->st_gaps, LSTRIPE_R2_GAP_NS / 1000000ull, (unsigned long long)z->st_behind,
+				(unsigned long long)z->st_cut);
 	}
 	for (unsigned i = 0; i < z->n; i++) {
 		if (z->lane[i])
@@ -1380,6 +1973,8 @@ static void lstripe_close(struct rdmany_link_end *l)
 			free(z->store[i]);
 		}
 	}
+	for (unsigned i = 0; i < z->nparked; i++)
+		z->lops->close(z->parked[i]);   /* the lanes let go (lstripe_compact) */
 	free(z);
 }
 
@@ -1444,8 +2039,8 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 {
 	char tags[LSTRIPE_MAX_LANES][16], cables[LSTRIPE_MAX_LANES][RDMANY_SPEC_MAX], copy[RDMANY_SPEC_MAX], name[RDMANY_SPEC_MAX];
 	const char *v;
-	int legacy = (v = getenv("RDMANY_LANES_LEGACY")) && atoi(v), given, ncab = 0;
-	int ntags = lstripe_tags(tags, LSTRIPE_MAX_LANES, legacy ? "10,11" : "-,11", &given);
+	int given, ncab = 0;
+	int ntags = lstripe_tags(tags, LSTRIPE_MAX_LANES, "-,11", &given);
 	struct rdmany_link_end *first;
 	int rc;
 
@@ -1465,13 +2060,24 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 	if ((rc = lower->open(name, &first)))
 		return rc;
 	int cut = 0;
-	if (!given && !legacy && first->lanes_dflt && (unsigned)ntags > first->lanes_dflt) {
+	if (first->lanes_max && (unsigned)ntags > first->lanes_max) {
+		/* the module holds this end to lanes_max ring pairs per cable (rdmany_tb's attribute): no claim beyond it.
+		 * Asked for by RDMANY_LANES: one line; the driver's default: the one-lane line below says it */
+		if (given)
+			fprintf(stderr, "rdmany: stripe %s: %d ring pairs per cable asked (RDMANY_LANES) where the module allows "
+				"%u at this position (its lanes_max): %u opened; root raises it with the RDMA device's attribute "
+				"lanes_max\n", spec, ntags,
+				first->lanes_max, first->lanes_max);
+		ntags = (int)first->lanes_max;
+		cut = 2;
+	}
+	if (!given && first->lanes_dflt && (unsigned)ntags > first->lanes_dflt) {
 		if (getenv("RDMANY_DEBUG") && atoi(getenv("RDMANY_DEBUG")))
 			fprintf(stderr, "rdmany: stripe %s: %u ring pair%s per cable on this host interface (its driver's "
 				"default; RDMANY_LANES asks for more)\n", spec, first->lanes_dflt, first->lanes_dflt == 1 ? "" : "s");
 		ntags = (int)first->lanes_dflt;
 		cut = 1;
-	} else if (given && first->lanes_dflt && (unsigned)ntags > first->lanes_dflt) {
+	} else if (given && cut != 2 && first->lanes_dflt && (unsigned)ntags > first->lanes_dflt) {
 		fprintf(stderr, "rdmany: stripe %s: %d ring pairs per cable asked (RDMANY_LANES) where this host interface's "
 			"default is %u: on AMD a second ring pair is a default only where the module says it has keep_one (a "
 			"second lane kept toward a peer that keeps nothing blocked a router's first); opened as "
@@ -1485,7 +2091,8 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 	if (ncab * ntags == 1) {
 		/* one lane: the lower driver's link itself, nothing in between, under the name asked for (the
 		 * provider knows its links by that name) */
-		fprintf(stderr, "rdmany: stripe %s: one lane toward this peer: %s\n", spec, cut ?
+		fprintf(stderr, "rdmany: stripe %s: one lane toward this peer: %s\n", spec, cut == 2 ?
+			"the module allows one ring pair per cable at this position (its lanes_max)" : cut ?
 			"this host interface's driver advises one ring pair per cable (RDMANY_LANES asks for more)" :
 			"RDMANY_LANES names one");
 		snprintf(first->spec, sizeof(first->spec), "%s", spec);
@@ -1500,14 +2107,24 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 	}
 	z->lops = lower;
 	z->tx_cur = -1;
-	z->legacy = legacy;
 	z->count = (unsigned)(ncab * ntags);
 	z->ncables = (unsigned)ncab;
 	z->ntags = (unsigned)ntags;
 	z->rings_add = (first->caps & RDMANY_LINK_CAP_RINGS_ADD) && !(first->caps & RDMANY_LINK_CAP_RATE_SHARED);
-	z->decide = legacy || given ? LSTRIPE_DECIDE_NONE : z->rings_add ? LSTRIPE_DECIDE_SELF : LSTRIPE_DECIDE_PEER;
+	z->decide = given ? LSTRIPE_DECIDE_NONE : z->rings_add ? LSTRIPE_DECIDE_SELF : LSTRIPE_DECIDE_PEER;
 	z->verbose = (v = getenv("RDMANY_DEBUG")) && atoi(v);
 	z->stats = (v = getenv("RDMANY_LANES_STATS")) && atoi(v);
+	z->wedge_ns = (v = getenv("RDMANY_TEST_WEDGE_MS")) && *v ? strtoull(v, NULL, 0) * 1000000ull : LSTRIPE_WEDGE_NS;
+	z->probe_first = LSTRIPE_PROBE_FIRST_NS;
+	z->probe_last = LSTRIPE_PROBE_LAST_NS;
+#ifdef RDMANY_TESTING
+	/* the suite's build only: the probes' first gap in ms, the last 50 times that (20 and 1000 ms otherwise), for a
+	 * scenario that runs many sessions (stripe-report-lost) */
+	if ((v = getenv("RDMANY_TEST_TBS_PROBE_MS")) && *v && strtoull(v, NULL, 0)) {
+		z->probe_first = strtoull(v, NULL, 0) * 1000000ull;
+		z->probe_last = 50 * z->probe_first;
+	}
+#endif
 	z->gap_ns = ((v = getenv("RDMANY_LANES_GAP_MS")) && *v ? strtoull(v, NULL, 0) : 2000ull) * 1000000ull;
 	unsigned long unit = (v = getenv("RDMANY_LANES_UNIT")) && *v ? strtoul(v, NULL, 0) : 2;
 	if (unit < RDMANY_LINK_BURST_MIN / RDMANY_LINK_FRAME)
@@ -1516,18 +2133,17 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 		unit = RDMANY_LINK_BURST_MAX / RDMANY_LINK_FRAME;
 	z->unit = (size_t)unit * RDMANY_LINK_FRAME;
 	z->split_min = (v = getenv("RDMANY_LANES_SPLIT_MIN")) && *v ? (size_t)strtoull(v, NULL, 0) : RDMANY_LINK_FRAME;
-	z->home_frames = legacy ? 0 : (v = getenv("RDMANY_LANES_HOME")) && *v ? (uint32_t)strtoul(v, NULL, 0) : 16;
-	z->spread = legacy ? LSTRIPE_SPREAD_ALL : (v = getenv("RDMANY_LANES_SPREAD")) && *v ?
+	z->home_frames = (v = getenv("RDMANY_LANES_HOME")) && *v ? (uint32_t)strtoul(v, NULL, 0) : 16;
+	z->spread = (v = getenv("RDMANY_LANES_SPREAD")) && *v ?
 		    (atoi(v) ? LSTRIPE_SPREAD_ALL : LSTRIPE_SPREAD_HOME) : z->rings_add ? LSTRIPE_SPREAD_ALL : LSTRIPE_SPREAD_CABLES;
-	/* receive: the first lane's driver advises (struct rdmany_link_end); the older driver (legacy) polled every lane twice and
-	 * copied nothing out */
-	z->poll_every = legacy ? 0 : (v = getenv("RDMANY_LANES_POLL")) && *v ? (unsigned)strtoul(v, NULL, 0) :
+	/* receive: the first lane's driver advises (struct rdmany_link_end) */
+	z->poll_every = (v = getenv("RDMANY_LANES_POLL")) && *v ? (unsigned)strtoul(v, NULL, 0) :
 			first->rx_poll_every ? first->rx_poll_every : 1;
-	unsigned long ahead = legacy ? 0 : (v = getenv("RDMANY_LANES_AHEAD")) && *v ? strtoul(v, NULL, 0) : first->rx_ahead;
+	unsigned long ahead = (v = getenv("RDMANY_LANES_AHEAD")) && *v ? strtoul(v, NULL, 0) : first->rx_ahead;
 	z->ahead = ahead > LSTRIPE_AHEAD_MAX ? LSTRIPE_AHEAD_MAX : (unsigned)ahead;
 	z->l.ops = self;
 	snprintf(z->l.spec, sizeof(z->l.spec), "%s", spec);
-	z->l.caps = RDMANY_LINK_CAP_HWFC | RDMANY_LINK_CAP_KEEPS_RX;
+	z->l.caps = RDMANY_LINK_CAP_HWFC | RDMANY_LINK_CAP_KEEPS_RX | RDMANY_LINK_CAP_R2;
 	z->l.caps |= first->caps & RDMANY_LINK_CAP_NO_SEND_FIRST;      /* the position's right, as its first lane has it */
 	z->l.rx_window = UINT32_MAX;
 	for (int c = 0; c < ncab; c++) {
@@ -1537,11 +2153,6 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 			if (x == 0) {
 				ln = first;
 			} else if (lstripe_lane_name(name, cables[c], tags[t]) || (rc = lower->open(name, &ln))) {
-				if (legacy) {
-					fprintf(stderr, "rdmany: stripe %s: lane %s did not open (%s)\n", spec, name, strerror(-rc));
-					lstripe_close(&z->l);
-					return rc;
-				}
 				fprintf(stderr, "rdmany: stripe %s: lane %s did not open (%s): the link goes on without it\n", spec, name,
 					strerror(-rc));
 				continue;
@@ -1572,8 +2183,7 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 		char a[24];
 
 		z->said = 1;
-		fprintf(stderr, "rdmany: stripe %s: %s toward this peer: %s\n", spec, lstripe_lanes(a, sizeof(a), z->n), legacy ?
-			"the striped link of before the lane word (RDMANY_LANES_LEGACY)" :
+		fprintf(stderr, "rdmany: stripe %s: %s toward this peer: %s\n", spec, lstripe_lanes(a, sizeof(a), z->n),
 			"RDMANY_LANES asks for them, whatever the two host interfaces");
 	}
 	for (unsigned i = 0; i < z->n; i++) {
@@ -1583,7 +2193,14 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 			z->l.caps &= ~RDMANY_LINK_CAP_HWFC;     /* one lane without its own flow control: the backend's window for all */
 		if (!(z->lane[i]->caps & RDMANY_LINK_CAP_KEEPS_RX))
 			z->l.caps &= ~RDMANY_LINK_CAP_KEEPS_RX; /* the hello says it only where every lane's ring is kept */
+		if (!(z->lane[i]->caps & RDMANY_LINK_CAP_R2))
+			z->l.caps &= ~RDMANY_LINK_CAP_R2;       /* stage R2 where every lane reports a damaged frame in place */
 	}
+	/* Stage R2 off by default where this link joins cables (link.h, RDMANY_LINK_CAP_R2_COSTS: between two Mac minis on two
+	 * cables, at the default unit, about 35 % of the throughput at 4 MiB and 30 % at 64 KiB); a stripe of one
+	 * cable's lanes keeps it on (none measured) */
+	if (z->ncables > 1 && (z->l.caps & RDMANY_LINK_CAP_R2))
+		z->l.caps |= RDMANY_LINK_CAP_R2_COSTS;
 	/* the backend's window counts frames whatever their lane: all of them may sit on one, with a hello's copies */
 	z->l.rx_window = z->l.rx_window > 64 ? z->l.rx_window - 8 : z->l.rx_window;
 	/* a lane's keeper says what it keeps awake (link.h): of the lanes that keep the same thing, the first
@@ -1611,9 +2228,9 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 		fprintf(stderr, "), a store in rounds of bursts of %zu frames, receive window %u frames%s; data %s%s; receive: quiet "
 			"lanes polled at one empty call in %u, up to %u frames of a lane copied out ahead of their turn\n",
 			z->unit / RDMANY_LINK_FRAME, z->l.rx_window, z->l.caps & RDMANY_LINK_CAP_HWFC ? ", the lanes hold frames back themselves" : "",
-			z->legacy ? "on every lane (RDMANY_LANES_LEGACY)" : z->spread == LSTRIPE_SPREAD_ALL ? "on every lane the peer has heard" :
+			z->spread == LSTRIPE_SPREAD_ALL ? "on every lane the peer has heard" :
 			z->spread == LSTRIPE_SPREAD_CABLES && z->ncables > 1 ? "on each cable's first lane (this end's ring pairs do not add, "
-			"its cables do)" : "on the home lane (this end's rings do not add)", z->legacy ? "" :
+			"its cables do)" : "on the home lane (this end's rings do not add)",
 			", small units on the home lane while idle",
 			z->poll_every ? z->poll_every : 1, z->ahead);
 	}
@@ -1628,6 +2245,8 @@ static int lstripe_open(const struct rdmany_link_ops *lower, const struct rdmany
 		.name = "stripe", .enumerate = NAME##_enumerate, .open = NAME##_open, .close = lstripe_close, \
 		.tx_get = lstripe_tx_get, .tx_put = lstripe_tx_put, .tx_ctl = lstripe_tx_ctl, .rx_next = lstripe_rx_next, \
 		.peer_gone = lstripe_peer_gone, .tx_plan = lstripe_tx_plan, .tx_state = lstripe_tx_state, .peer_keeps_rx = lstripe_peer_keeps_rx, \
+		.peer_departed = lstripe_peer_departed, \
+		.rx_rewind = lstripe_rx_rewind, .tx_want = lstripe_tx_want, \
 	};
 
 LSTRIPE_DRIVER(rdmany_link_stripe_sim, rdmany_link_sim)
@@ -1635,5 +2254,5 @@ LSTRIPE_DRIVER(rdmany_link_stripe_sim, rdmany_link_sim)
 LSTRIPE_DRIVER(rdmany_link_stripe_tb_linux, rdmany_link_tb_linux)
 #endif
 #ifdef __APPLE__
-LSTRIPE_DRIVER(rdmany_link_stripe_tb_macos, rdmany_link_tb_macos)           /* lanes "<cable>@<hop>": the cable's two services, extension 0.3.0 */
+LSTRIPE_DRIVER(rdmany_link_stripe_tb_macos, rdmany_link_tb_macos)           /* lanes "<cable>@<hop>": the cable's two services, channels 0 and 1 */
 #endif
