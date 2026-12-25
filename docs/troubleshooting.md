@@ -190,6 +190,28 @@ not taken".**
   and check an install with `ibv_devinfo` or `rdmany_devinfo`, which hold no
   lane.
 
+**On an AMD USB4 host router, IP over the same cable receives but nothing it
+sends arrives (`thunderbolt_net` beside this module, Linux).**
+- *Cause:* the router has two data ring pairs, and a drained lane is kept
+  there after its owner exits (`keep_paths`, on by default on these routers).
+  Such a lane, `state parked` and `owner none` in
+  `/sys/class/infiniband/<device>/lanes`, still occupies a ring pair. Seen on
+  one host: ping lost every packet, with no kernel error.
+- *Remedy:* only if that lane shows `tx_pending 0`, tear it down as root, then
+  turn the keeping off for that device:
+
+  ```sh
+  cat /sys/class/infiniband/<device>/lanes
+  sudo build/provider-linux/rdmany_devtest teardown <device> <hop>
+  echo 0 | sudo tee /sys/class/infiniband/<device>/keep_paths
+  ```
+
+  The write is refused (`EBUSY`) while the device holds any lane, so the
+  teardown comes first. A drained lane is then torn down when its owner
+  releases it. The setting lasts until the module is loaded again; the module
+  parameter `keep_paths=0` sets it for every device at load. On that host, IP
+  and RDMA then both worked on the cable.
+
 
 **The process stops with a message about a lost link (exit status 74 on
 macOS; an abort on Linux).**

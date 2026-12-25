@@ -369,6 +369,8 @@ For latency and throughput, `rdmany_perf` (`docs/building.md`, "Running";
   `echo 2 | sudo tee /sys/class/infiniband/$DEV/auto_reset`). That took 8
   to 9 s on the bench, and it drops every link of that host interface
   (`SECURITY.md`). It is off by default.
+- **IP over the same cable** (`thunderbolt_net`) can fail to send while a
+  drained lane is kept: `docs/troubleshooting.md`, "While running".
 
 ## 11. Intel Thunderbolt controllers
 
